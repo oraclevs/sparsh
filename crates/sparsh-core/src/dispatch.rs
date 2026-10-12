@@ -333,3 +333,128 @@ mod tests {
         assert_eq!(classify("   ", &session), Dispatch::Empty);
     }
 }
+
+/// Splits a command line at its top-level `;`, `&&` and `||` into segments, each tagged with how it
+/// is joined to the one before it. Quotes, escapes, `$(..)`, `${..}` and `(..)` hide operators.
+/// A line that uses anything this scanner does not model (backticks, here-documents, `|>`,
+/// unbalanced quoting) is returned as `None`, and the caller runs it as one plan.
+pub(crate) fn split_command_list(text: &str) -> Option<Vec<(spar_command::Join, String)>> {
+    use spar_command::Join;
+    let bytes = text.as_bytes();
+    let mut segments: Vec<(Join, String)> = Vec::new();
+    let (mut single, mut double, mut depth) = (false, false, 0usize);
+    let mut join = Join::Always;
+    let mut start = 0usize;
+    let mut index = 0usize;
+    let mut push = |segments: &mut Vec<(Join, String)>, join: Join, from: usize, to: usize| -> bool {
+        let piece = text[from..to].trim();
+        if piece.is_empty() {
+            return false;
+        }
+        segments.push((join, piece.to_string()));
+        true
+    };
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if single {
+            single = byte != b'\'';
+            index += 1;
+            continue;
+        }
+        match byte {
+            b'\\' => index += 1,
+            b'\'' if !double => single = true,
+            b'"' => double = !double,
+            b'`' => return None,
+            b'<' if !double && bytes.get(index + 1) == Some(&b'<') => return None,
+            b'|' if !double && depth == 0 && bytes.get(index + 1) == Some(&b'>') => return None,
+            b'(' if !double || (index > 0 && bytes[index - 1] == b'$') => depth += 1,
+            b')' if !double || depth > 0 => depth = depth.checked_sub(1)?,
+            b'{' if index > 0 && bytes[index - 1] == b'$' => depth += 1,
+            b'}' if depth > 0 && !double => depth -= 1,
+            b';' | b'&' | b'|' if !double && depth == 0 => {
+                let doubled = bytes.get(index + 1) == Some(&byte);
+                let next = match (byte, doubled) {
+                    (b';', false) => Some(Join::Always),
+                    (b'&', true) => Some(Join::OnSuccess),
+                    (b'|', true) => Some(Join::OnFailure),
+                    (b';', true) => return None,
+                    _ => None,
+                };
+                if let Some(next) = next {
+                    // `>&`, `&>` and a lone `|` or `&` belong to the segment (redirection, pipe, background).
+                    if !push(&mut segments, join, start, index) && !(segments.is_empty() && byte == b';') {
+                        return None;
+                    }
+                    join = next;
+                    index += usize::from(doubled);
+                    start = index + 1;
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    if single || double || depth != 0 {
+        return None;
+    }
+    if !push(&mut segments, join, start, bytes.len()) && join != Join::Always {
+        return None;
+    }
+    (segments.len() > 1).then_some(segments)
+}
+
+#[cfg(test)]
+mod list_tests {
+    use super::split_command_list;
+    use spar_command::Join;
+
+    fn split(text: &str) -> Option<Vec<(Join, String)>> {
+        split_command_list(text)
+    }
+
+    #[test]
+    fn splits_at_top_level_operators_only() {
+        let parts = split("export A=1; echo $A && ls | wc -l || echo no").unwrap();
+        let texts: Vec<&str> = parts.iter().map(|(_, t)| t.as_str()).collect();
+        assert_eq!(texts, ["export A=1", "echo $A", "ls | wc -l", "echo no"]);
+        assert_eq!(parts[0].0, Join::Always);
+        assert_eq!(parts[1].0, Join::Always);
+        assert_eq!(parts[2].0, Join::OnSuccess);
+        assert_eq!(parts[3].0, Join::OnFailure);
+    }
+
+    #[test]
+    fn quotes_escapes_and_substitutions_hide_operators() {
+        assert!(split("echo 'a; b' \"c && d\" e\\; f").is_none(), "every operator is hidden");
+        assert!(split("echo 'a; b' \"c && d\"; echo $?").is_some_and(|p| p.len() == 2));
+        assert!(split("echo $(a; b) ${x} done").is_none(), "no operator at top level");
+        assert!(split("echo $(a; b); echo $?").is_some_and(|p| p.len() == 2 && p[0].1 == "echo $(a; b)"));
+        assert!(split("echo \"$(a && b)\"; echo $?").is_some_and(|p| p.len() == 2));
+    }
+
+    #[test]
+    fn redirections_background_and_pipes_stay_inside_a_segment() {
+        let parts = split("cmd 2>&1 | tee x &> y; echo $?").unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].1, "cmd 2>&1 | tee x &> y");
+        let parts = split("sleep 1 & echo $!").is_none();
+        assert!(parts);
+    }
+
+    #[test]
+    fn unsupported_shapes_fall_back_to_one_plan() {
+        assert!(split("echo `a`; b").is_none());
+        assert!(split("cat <<EOF; echo $?").is_none());
+        assert!(split("ls |> take(count: 1); echo $?").is_none());
+        assert!(split("echo 'unterminated; echo $?").is_none());
+        assert!(split("a;; b").is_none());
+        assert!(split("echo $?").is_none(), "a single segment is not a list");
+    }
+
+    #[test]
+    fn a_trailing_semicolon_is_not_an_empty_segment() {
+        assert_eq!(split("false; echo $?;").unwrap().len(), 2);
+        assert!(split("; echo $?").is_some_and(|p| p.len() == 1) || split("; echo $?").is_none());
+    }
+}

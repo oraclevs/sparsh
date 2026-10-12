@@ -38,7 +38,25 @@ def measure(binary, home, args):
     return statistics.median(times), times[max(0, int(len(times) * 0.95) - 1)]
 
 
-def main():
+def def cold_after_upgrade():
+    """First start with no usable generation (what an upgrade or a first run does): compile in a
+    worker process, publish, restore. One fresh HOME per run."""
+    binaries = [arg.split("=", 1) for arg in sys.argv[1:]]
+    cells = []
+    for label, binary in binaries:
+        times = []
+        for _ in range(max(5, RUNS // 3)):
+            home = home_with_config(True)
+            start = time.perf_counter()
+            subprocess.run([binary, "-c", "true"], env=env_for(home), capture_output=True)
+            times.append((time.perf_counter() - start) * 1000)
+        times.sort()
+        cells.append(f"{statistics.median(times):9.1f} / {times[max(0, int(len(times) * 0.95) - 1)]:9.1f} ms ")
+    print(f"{'first start, real config, no generation (cold)':46}" + "".join(f"{c:>24}" for c in cells))
+
+
+main()
+cold_after_upgrade():
     binaries = [arg.split("=", 1) for arg in sys.argv[1:]]
     scenarios = [
         ("start, minimal config (cache hit)", False, ["-c", "true"], False),
@@ -51,6 +69,11 @@ def main():
         ("help page as text", False, ["-c", "help abbr"], False),
         ("help page as record + to json", False, ["-c", "help abbr |> to json"], True),
         ("config generations (3 retained)", False, ["-c", "config generations"], True),
+        ("commands after reload: reload; true", False, ["-c", "reload; true"], False),
+        ("config rollback + back (2 swaps)", False, ["-c", "config rollback 1; config rollback 3"], True),
+        ("prompt status under -c (no config prompt)", False, ["-c", "prompt status"], True),
+        ("prompt profile list under -c (real config)", True, ["-c", "prompt profile list"], True),
+        ("start, hanging source already recorded (fallback)", "hang", ["-c", "true"], True),
     ]
     print(f"{'scenario':46}" + "".join(f"{label:>24}" for label, _ in binaries))
     for name, real, args, new_only in scenarios:
@@ -59,8 +82,13 @@ def main():
             if new_only and label != binaries[-1][0]:
                 cells.append(f"{'n/a':>24}")
                 continue
-            home = home_with_config(True) if real else (tempfile.mkdtemp(prefix="sparsh-bench-") if real is None else home_with_config())
-            if "config generations" in name:
+            home = home_with_config(True) if real is True else (tempfile.mkdtemp(prefix="sparsh-bench-") if real is None else home_with_config())
+            if real == "hang":
+                open(os.path.join(home, ".sparsh", "src", "config.spar"), "w").write(
+                    CONFIG.replace("return SparshConfig(); }", "while true { } return SparshConfig(); }", 1))
+                env = dict(env_for(home), SPARSH_CONFIG_TIMEOUT_SECS="1")
+                subprocess.run([binary, "-c", "true"], env=env, capture_output=True)  # records the failure once
+            if "config generations" in name or "rollback" in name:
                 for i in range(3):
                     open(os.path.join(home, ".sparsh", "src", "config.spar"), "a").write(f"// {i}\n")
                     subprocess.run([binary, "-c", "reload"], env=env_for(home), capture_output=True)

@@ -12,7 +12,7 @@ Legend: [x] done and verified, [~] done with a stated limit, [ ] not done.
 - [x] `completions doctor|debug` are `Report`s (text for pipes, record for terminals).
 - [x] Audit: matrix below, enforced by `every_builtin_has_one_output_contract_and_each_probe_feeds_a_pipeline`.
 - [x] Help: `HelpPage` for every builtin (test enforces details and examples), `to_value()` record, completion derived from the same usage lines (hard-coded `abbr`/`completions` arms removed), widths 40/60/100 and colors tested.
-- [~] `prompt` is a terminal-only host command (needs the live prompt engine); not available under `-c`.
+- [x] `prompt` queries and diagnostics run under `-c` and ssh remote commands (`tests/prompt_noninteractive.rs`, `tests/tty/prompt_noninteractive.py`); preview/use/enable/disable are refused explicitly without a terminal.
 - [~] `BuiltinError` text errors (older builtins) are still `name: message` lines; only new/migrated commands use `Diagnostic`.
 - [~] Streaming: external commands stream bytes; builtins buffer their (small) output.
 
@@ -81,7 +81,7 @@ Also: `prompt` (profile/theme/module/status/doctor/timings/inspect: tables and r
 - [x] Three validated generations, manifests, locked atomic publish, rollback/roll-forward, interrupted/failed write tests, immediate pruning of excess manifests, artifacts after a 60 s age floor.
 - [x] `config status|generations|rollback|disable|enable|doctor` work in safe mode and noninteractive runs.
 - [x] SSH tested through a private loopback sshd (`tests/tty/ssh_recovery.py`): remote command, exit status, stdin script, `-tt` PTY, safe mode, `-sparsh` login invocation, nested start, corrupt artifacts.
-- [~] No watchdog for a hanging configuration load; native ABI code is not sandboxed (see the recovery design).
+- [x] Hanging or crashing configuration compile is contained by a worker process with a deadline, and start-up as a whole by a watchdog that restarts the shell (see the recovery design). Native ABI code is still not sandboxed.
 - [~] No configurable startup-failure policy: a failing `startup()` always reports and continues.
 - [~] Real `chsh`/system login shell never touched, by instruction; the `-sparsh` argv0 path is exercised instead.
 
@@ -91,7 +91,7 @@ Also: `prompt` (profile/theme/module/status/doctor/timings/inspect: tables and r
 - [x] Fix: callables match by position (3 places in `typechecker.rs`); names in a function type only label explicit calls. Arity and types still checked. Commit `9974651` in spar (only these hunks; the working tree has 97 unrelated uncommitted files).
 - [x] 10 tests (`spar/tests/callable_params.rs`): custom names, inferred params, named functions, explicit calls via types, returned closures, nesting/shadowing, snapshot capture, repeated calls, arity/type errors, error inside a closure.
 - [x] Documented in `spar-docs` (Callables and closures) with checked examples.
-- [~] Captures are snapshots; assigning to a captured `var mut` inside a closure silently affects only that call. Pinned by a test and documented, not rejected.
+- [x] Captures are by value; assigning to a captured local inside a closure is a compile error (`tests/closure_capture.rs` in spar). Module-level `var mut` is shared state.
 - [~] No `outer(a)(b)` call chaining; untyped `Record` fields need `.asBool()/.asStr()/.asInt()`.
 
 ## G/H/I/J

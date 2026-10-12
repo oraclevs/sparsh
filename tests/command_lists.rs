@@ -143,3 +143,41 @@ fn rollback_then_commands() {
     let (out, _, _) = home.sh("config rollback; echo after-rollback");
     assert!(out.ends_with("after-rollback\n"), "{out}");
 }
+
+#[test]
+fn output_before_a_failing_reload_is_not_lost() {
+    let home = Home::new();
+    home.sh("true");
+    fs::write(home.path().join(".sparsh/src/config.spar"), "this is not spar {{{\n").unwrap();
+    let (out, err, _) = home.sh("echo a; reload; echo b");
+    assert_eq!(out, "a\nb\n", "{err}");
+    assert!(err.contains("error"), "{err}");
+    let (out, _, _) = home.sh("echo a; reload; echo $?");
+    assert_eq!(out, "a\n1\n");
+}
+
+#[test]
+fn later_commands_see_the_state_earlier_ones_left() {
+    let home = Home::new();
+    for (line, expected) in [
+        ("false; echo $?", "1\n"),
+        ("export SPARSH_T=1; echo $SPARSH_T", "1\n"),
+        ("cd /usr && echo $PWD", "/usr\n"),
+        ("false && echo no || echo $?", "1\n"),
+        ("true; echo $?; false; echo $?", "0\n1\n"),
+        ("echo \"x;y\"; echo $?", "x;y\n0\n"),
+        ("echo a; /bin/sh -c 'exit 3'; echo $?", "a\n3\n"),
+    ] {
+        let (out, err, code) = home.sh(line);
+        assert_eq!(out, expected, "{line}: {err}");
+        assert_eq!(code, 0, "{line}");
+    }
+}
+
+#[test]
+fn the_exit_status_of_a_list_with_expansions_is_the_last_command_that_ran() {
+    let home = Home::new();
+    assert_eq!(home.sh("echo $HOME > /dev/null; false").2, 1);
+    assert_eq!(home.sh("false || echo $HOME > /dev/null").2, 0);
+    assert_eq!(home.sh("true && false; echo $? > /dev/null && exit 4").2, 4);
+}

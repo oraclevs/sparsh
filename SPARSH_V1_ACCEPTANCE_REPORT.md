@@ -1,3 +1,5 @@
+> Superseded in part by [SPARSH_V1_FINAL_STABILITY_REPORT.md](SPARSH_V1_FINAL_STABILITY_REPORT.md), which fixes limitations 1-5 listed below.
+
 # Sparsh v1 release candidate: acceptance report (2026-10-12)
 
 **Status: release candidate for a supervised 2-3 day daily-driver trial. Not declared stable.** Everything below was run; where something was not, it says so. The new binaries are installed (`sparsh`, `spar`, `spar-ls` in `~/.cargo/bin`, previous versions kept as `*.pre-v1rc`). Nothing was pushed. The system login shell and sshd were not touched.

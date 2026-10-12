@@ -797,6 +797,14 @@ impl ShellSession {
                     .clone(),
             )),
             Dispatch::Command(command) => {
+                // `$VAR` and `$?` are expanded when a plan is built. In `a; b` the second command
+                // must see what the first did, so a list with expansions is planned step by step.
+                let segments = (command.contains('$') && heredoc_input.is_none())
+                    .then(|| crate::dispatch::split_command_list(command))
+                    .flatten();
+                if let Some(segments) = segments {
+                    self.run_command_segments(command, segments)
+                } else {
                 let literal = if command.contains(['$', '\\']) {
                     None
                 } else {
@@ -813,10 +821,71 @@ impl ShellSession {
                 };
                 plan.map_err(|errors| ShellError::from_spar(errors, command))
                     .and_then(|plan| self.run_plan_list(plan, heredoc_input))
+                }
             }
         };
 
         self.finish_submission(result)
+    }
+
+    /// Runs `a; b && c || d` one segment at a time, expanding each against the state the earlier
+    /// ones left (`$?`, exported variables, the directory). Earlier segments are finished here, so
+    /// their requests apply and their output is written in order; the last executed segment's
+    /// result is returned for the caller to finish like any other.
+    fn run_command_segments(
+        &mut self,
+        whole: &str,
+        segments: Vec<(spar_command::Join, String)>,
+    ) -> Result<ShellResult, ShellError> {
+        use spar_command::Join;
+        let total = segments.len();
+        let mut success = true;
+        for (index, (join, text)) in segments.into_iter().enumerate() {
+            let should_run = match join {
+                Join::Always => true,
+                Join::OnSuccess => success,
+                Join::OnFailure => !success,
+            };
+            if !should_run {
+                continue;
+            }
+            let cwd = self.services.directories.current().to_path_buf();
+            let environment = self.services.environment.snapshot();
+            let plan = match spar::parse_shell_plan(&text).ok().filter(|_| !text.contains(['$', '\\'])) {
+                Some(plan) => plan,
+                None => self
+                    .spar
+                    .eval_shell_plan_with_context(&text, &cwd, &environment, Some(self.last_status))
+                    .map_err(|errors| ShellError::from_spar(errors, whole))?,
+            };
+            let result = self.run_plan_list(plan, None)?;
+            if index + 1 == total {
+                return Ok(result);
+            }
+            if matches!(result, ShellResult::Exit(_)) {
+                return Ok(result);
+            }
+            match self.finish_submission(Ok(result)) {
+                Ok(ShellResult::Builtin(output)) => {
+                    let _ = io::stdout().write_all(&output.stdout);
+                    let _ = io::stdout().flush();
+                    let _ = io::stderr().write_all(&output.stderr);
+                }
+                Ok(ShellResult::CommandStatus { diagnostic: Some(CommandDiagnostic::NotFound { program, suggestions }), .. }) => {
+                    let _ = writeln!(io::stderr(), "error: {}", ShellError::CommandNotFound { program, suggestions });
+                }
+                Ok(_) => {}
+                Err(error) => eprintln!("error: {error}"),
+            }
+            success = self.last_status == 0;
+        }
+        Ok(ShellResult::Process(spar::ShellPlanOutcome {
+            success,
+            exit_code: self.last_status,
+            signal: None,
+            pid: 0,
+            pipeline: Vec::new(),
+        }))
     }
 
     /// Runs a command list. `reload`, `source`, `theme` and `exec` need the session, so the
@@ -1045,6 +1114,17 @@ impl ShellSession {
         &mut self,
         result: Result<ShellResult, ShellError>,
     ) -> Result<ShellResult, ShellError> {
+        let finished = self.finish_submission_inner(result);
+        if let Err(error) = &finished {
+            self.last_status = error.status();
+        }
+        finished
+    }
+
+    fn finish_submission_inner(
+        &mut self,
+        result: Result<ShellResult, ShellError>,
+    ) -> Result<ShellResult, ShellError> {
         match result {
             Ok(ShellResult::ExecRequest { words, template }) => {
                 self.replace_with_command(words, *template)
@@ -1068,8 +1148,13 @@ impl ShellSession {
                     output.stderr.extend_from_slice(
                         format!("sparsh: configuration not reloaded ({reason}); restart to apply\n").as_bytes(),
                     );
+                } else if let Err(error) = self.reload_config() {
+                    // What the list printed before the reload must not vanish with the error.
+                    let _ = io::stdout().write_all(&output.stdout);
+                    let _ = io::stdout().flush();
+                    let _ = io::stderr().write_all(&output.stderr);
+                    return Err(error);
                 } else {
-                    self.reload_config()?;
                     self.print_config_notices();
                 }
                 self.last_status = output.status;

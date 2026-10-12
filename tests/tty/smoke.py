@@ -255,9 +255,11 @@ def theme_source(base):
 
 def theme_checks(cwd):
     with tempfile.TemporaryDirectory() as home:
-        src = os.path.join(home, ".sparsh", "src")
-        os.makedirs(os.path.join(src, ".generated"))
-        active = os.path.join(src, ".generated", "theme.generated.spar")
+        # The live theme file is ~/.sparsh/.compiled/theme.generated.spar; the old
+        # src/.generated copy is only migrated once, so rewrites must target the live file.
+        compiled = os.path.join(home, ".sparsh", ".compiled")
+        os.makedirs(compiled)
+        active = os.path.join(compiled, "theme.generated.spar")
         with open(active, "w") as target:
             target.write(theme_source(200))
 
