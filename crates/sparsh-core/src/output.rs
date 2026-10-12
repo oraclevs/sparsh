@@ -63,6 +63,76 @@ pub fn table(rows: Vec<Row>, columns: &[&str]) -> Result<Value, String> {
     Ok(Value::Table(TableValue::with_schema(rows, schema).into()))
 }
 
+
+/// What one builtin produces, written down so the audit cannot rot: a test
+/// checks that every registered builtin has exactly one row and that each
+/// `probe` really feeds a `|>` pipeline.
+pub struct OutputContract {
+    pub name: &'static str,
+    /// The data it produces: `table`, `record`, `scalar`, `text`, `empty` (effect only),
+    /// `stream` (bytes written as they arrive) or `control` (changes the session).
+    pub shape: &'static str,
+    /// A command line that is a `|>` source, or "" when it is not one.
+    pub probe: &'static str,
+    /// How a failure is reported: `diagnostic` (typed, with code and help) or `text` (`name: message`, status).
+    pub error: &'static str,
+    /// What a script or `-c` run prints when the command stands alone.
+    pub script: &'static str,
+}
+
+const fn c(name: &'static str, shape: &'static str, probe: &'static str, error: &'static str, script: &'static str) -> OutputContract {
+    OutputContract { name, shape, probe, error, script }
+}
+
+pub const BUILTIN_OUTPUT: &[OutputContract] = &[
+    c("cd", "empty", "", "text", "nothing"),
+    c("z", "table", "", "text", "text (`z --list` is a table at a terminal)"),
+    c("repl", "control", "", "text", "terminal only"),
+    c("pwd", "scalar", "pwd", "text", "the path"),
+    c("pushd", "text", "", "text", "the stack"),
+    c("popd", "text", "", "text", "the stack"),
+    c("dirs", "table", "dirs", "text", "text lines"),
+    c("alias", "table", "alias", "text", "text lines"),
+    c("unalias", "empty", "", "text", "nothing"),
+    c("export", "table", "export", "text", "text lines"),
+    c("unset", "empty", "", "text", "nothing"),
+    c("path", "table", "path", "text", "text lines"),
+    c("hash", "table", "hash", "text", "text lines"),
+    c("type", "record", "type ls", "text", "text lines"),
+    c("which", "record", "which sh", "text", "the path"),
+    c("command", "stream", "", "text", "the program's bytes"),
+    c("builtin", "stream", "", "text", "the builtin's output"),
+    c("jobs", "table", "jobs", "text", "text lines"),
+    c("fg", "control", "", "text", "the job's bytes"),
+    c("bg", "empty", "", "text", "nothing"),
+    c("wait", "empty", "", "text", "nothing"),
+    c("disown", "empty", "", "text", "nothing"),
+    c("kill", "empty", "", "text", "nothing"),
+    c("history", "table", "history", "text", "text lines"),
+    c("stealth", "scalar", "", "text", "the mode"),
+    c("echo", "stream", "", "text", "bytes as given"),
+    c("ls", "table", "ls", "text", "the external ls (bytes)"),
+    c("ll", "table", "ll", "text", "the external ls (bytes)"),
+    c("printf", "stream", "", "text", "bytes as given"),
+    c("read", "control", "", "text", "nothing"),
+    c("umask", "scalar", "", "text", "the mask"),
+    c("ulimit", "text", "", "text", "text lines"),
+    c("help", "table", "help", "text", "a table (no name) or a page"),
+    c("source", "control", "", "text", "the sourced file's output"),
+    c("exec", "control", "", "text", "the program replaces the shell"),
+    c("logout", "control", "", "text", "nothing"),
+    c("deactivate", "empty", "", "text", "nothing"),
+    c("srepl", "control", "", "text", "terminal only"),
+    c("pkg", "text", "", "text", "text lines"),
+    c("completions", "record", "completions doctor", "text", "a record as JSON"),
+    c("completion", "record", "completion doctor", "text", "a record as JSON"),
+    c("abbr", "table", "abbr", "text", "text lines"),
+    c("theme", "table", "theme", "text", "text lines"),
+    c("config", "table", "config status", "diagnostic", "a table as JSON lines"),
+    c("reload", "empty", "", "text", "nothing"),
+    c("exit", "control", "", "text", "nothing"),
+];
+
 /// An ordered record: `name: value` pairs that stay in the order written.
 pub fn record(fields: Vec<(&str, Value)>) -> Value {
     Value::Object(fields.into_iter().map(|(name, value)| (name.to_string(), value)).collect::<IndexMap<_, _>>().into())

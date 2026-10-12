@@ -80,14 +80,23 @@ pub fn completion_doctor(home: Option<&Path>, path_env: Option<&std::ffi::OsStr>
     let deleted = running.as_ref().is_some_and(|p| p.to_string_lossy().ends_with(" (deleted)"));
     report.field("running binary", exe.as_deref().map_or("?".into(), |p| p.display().to_string()));
     report.field("version", format!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")));
-    let running_hash = exe.as_deref().filter(|_| !deleted).and_then(sha256_of);
-    if let Some(hash) = &running_hash {
-        report.field("running sha256", hash[..16].to_string());
+    let identity = |path: &Path| std::fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()));
+    let running_id = exe.as_deref().filter(|_| !deleted).and_then(identity);
+    if let Some((len, _)) = running_id {
+        report.field("running size", format!("{len} bytes"));
     }
     if let Some(installed) = on_path("sparsh", path_env) {
-        let installed_hash = sha256_of(&installed);
         report.field("sparsh on PATH", installed.display().to_string());
-        if deleted || (running_hash.is_some() && installed_hash.is_some() && running_hash != installed_hash) {
+        // Different length or an identical mtime settles it; only equal-length files with
+        // different mtimes (a plain copy) are compared by content, because hashing is slow.
+        let differs = match (running_id, identity(&installed)) {
+            (Some((a, ta)), Some((b, tb))) if a == b && ta != tb => {
+                exe.as_deref().and_then(sha256_of) != sha256_of(&installed)
+            }
+            (Some((a, _)), Some((b, _))) => a != b,
+            _ => false,
+        };
+        if deleted || differs {
             report.field("WARNING", "this session runs an older sparsh than the one installed. Open a new shell (exit and start sparsh again) to get current completion.");
         } else {
             report.field("up to date", "this session runs the installed binary");

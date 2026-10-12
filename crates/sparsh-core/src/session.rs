@@ -629,41 +629,17 @@ impl ShellSession {
                 return self.finish_submission(Ok(result));
             }
         }
-        // `z --list` is a table like `ls`; non-interactive runs get the plain text.
-        if self.mode == SessionMode::InteractiveTty
-            && input
-                .trim()
-                .trim_end_matches(';')
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                == ["z", "--list"]
-        {
-            if let Some(history) = self.services.history.clone() {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |elapsed| elapsed.as_secs());
-                let visits = history
-                    .directories()
-                    .map_err(|message| ShellError::Process { message, status: 1 })?;
-                let aliases = history
-                    .dir_aliases()
-                    .map_err(|message| ShellError::Process { message, status: 1 })?;
-                let result = match crate::zdir::listing_table(&visits, &aliases, now) {
-                    Ok(value) => ShellResult::Structured(spar::InteractiveRuntimeValue {
-                        value,
-                        stream_preview: false,
-                        truncated: false,
-                        presentation: spar::InteractivePresentation::Pipeline,
-                    }),
-                    Err(message) => listing_error(message),
-                };
-                return self.finish_submission(Ok(result));
-            }
-        }
-        if self.mode == SessionMode::InteractiveTty && self.allows_native_listing(input) {
+        // `ls |> stages` is a value pipeline in every mode; a bare `ls` is a table only at a terminal.
+        let native_listing = self.allows_native_listing(input);
+        let scripted_listing = native_listing
+            && input.contains("|>")
+            && input.split_whitespace().next() != Some("_");
+        if native_listing && (self.mode == SessionMode::InteractiveTty || scripted_listing) {
             if let Some(result) = self.value_pipeline_from_structured_source(input, &cwd) {
                 return self.finish_submission(result);
             }
+        }
+        if self.mode == SessionMode::InteractiveTty && native_listing {
             if let Some(request) = crate::listing::parse_request(input) {
                 let result = match crate::listing::list(&request, &cwd) {
                     Ok(value) => ShellResult::Structured(spar::InteractiveRuntimeValue {
@@ -1375,22 +1351,36 @@ impl ShellSession {
                 (self.last_interactive_value.clone()?, stages.trim())
             };
         if let Some(format) = crate::listing::encode_stage(stages) {
-            let registry = spar::StructuredFormatRegistry::builtin();
-            let Some(descriptor) = registry.descriptor(format) else {
-                return Some(Ok(listing_error(format!(
-                    "to: unknown format `{format}`; try json, yaml, toml, csv, tsv, jsonl, lines or text"
-                ))));
-            };
-            self.last_interactive_value = Some(value.clone());
-            return Some(Ok(ShellResult::Structured(spar::InteractiveRuntimeValue {
-                value,
-                stream_preview: false,
-                truncated: false,
-                presentation: spar::InteractivePresentation::Encoded(descriptor.name()),
-            })));
+            return Some(Ok(self.encoded_result(value, format)));
         }
         self.last_interactive_value = Some(value);
+        self.ensure_data_prelude();
         Some(self.submit_spar(&format!("_ |> {stages}")))
+    }
+
+    /// `value |> to FORMAT`: the value shown encoded, and kept as `_`.
+    fn encoded_result(&mut self, value: spar::Value, format: &str) -> ShellResult {
+        let registry = spar::StructuredFormatRegistry::builtin();
+        let Some(descriptor) = registry.descriptor(format) else {
+            return listing_error(format!(
+                "to: unknown format `{format}`; try json, yaml, toml, csv, tsv, jsonl, lines or text"
+            ));
+        };
+        self.last_interactive_value = Some(value.clone());
+        ShellResult::Structured(spar::InteractiveRuntimeValue {
+            value,
+            stream_preview: false,
+            truncated: false,
+            presentation: spar::InteractivePresentation::Encoded(descriptor.name()),
+        })
+    }
+
+    /// Terminals get `where`, `take`, ... and table results from the start; a
+    /// script or `-c` run gets them the first time a builtin feeds a pipeline.
+    fn ensure_data_prelude(&mut self) {
+        if self.mode != SessionMode::InteractiveTty {
+            configure_terminal_session(&mut self.spar);
+        }
     }
 
     pub fn compiled_config_status(&self) -> String {
@@ -1997,6 +1987,51 @@ impl ShellSession {
         }))
     }
 
+    /// `type`/`which`: what each name means. One name is a record, several a table.
+    fn resolution_value(&mut self, describe_all: bool, names: &[&str]) -> Result<spar::Value, String> {
+        use crate::output::{record, table, text};
+        let cwd = self.services.directories.current().to_path_buf();
+        let mut rows: Vec<crate::output::Row> = Vec::new();
+        for name in names {
+            let mut kinds: Vec<(&'static str, String)> = Vec::new();
+            let expanded = match self.services.aliases.get(name) {
+                Some(_) => {
+                    let words = self.services.aliases.expand(name, &[])?;
+                    kinds.push(("alias", words.join(" ")));
+                    words
+                }
+                None => vec![(*name).to_string()],
+            };
+            let target = expanded.first().cloned().unwrap_or_default();
+            if self.builtins.find(&target).is_some() {
+                kinds.push(("builtin", target.clone()));
+            } else {
+                let resolved = self.services.resolver.external(&target, &self.services.path, &cwd)?;
+                kinds.push(("external", resolved.display().to_string()));
+            }
+            // `which` answers with the program only; `type` with everything the name can mean.
+            if !describe_all {
+                kinds.retain(|(kind, _)| *kind == "external");
+                if kinds.is_empty() {
+                    return Err(format!("{target}: not an external program"));
+                }
+            }
+            let (kind, target_text) = kinds.last().cloned().expect("at least one meaning");
+            let via_alias = kinds.iter().find(|(kind, _)| *kind == "alias").map(|(_, words)| words.clone());
+            rows.push(vec![
+                ("name", text(*name)),
+                ("kind", text(kind)),
+                ("target", text(target_text)),
+                ("alias", via_alias.map_or(spar::Value::Void, text)),
+            ]);
+        }
+        if rows.len() == 1 {
+            let row = rows.remove(0);
+            return Ok(record(row));
+        }
+        table(rows, &["name", "kind", "target", "alias"])
+    }
+
     /// Every abbreviation in effect, and whether it comes from the managed
     /// `abbr` store (which wins) or from the SPA configuration.
     fn abbreviation_table(&self) -> Result<spar::Value, String> {
@@ -2082,12 +2117,11 @@ impl ShellSession {
                 Err(message) => return Some(Ok(listing_error(message))),
             }
         };
-        self.last_interactive_value = Some(value);
-        // Terminals get `where`, `take`, ... and table results from the start; a
-        // script or `-c` run gets them the first time a builtin feeds a pipeline.
-        if self.mode != SessionMode::InteractiveTty {
-            configure_terminal_session(&mut self.spar);
+        if let Some(format) = crate::listing::encode_stage(stages) {
+            return Some(Ok(self.encoded_result(value, format)));
         }
+        self.last_interactive_value = Some(value);
+        self.ensure_data_prelude();
         Some(self.submit_spar(&format!("_ |> {stages}")))
     }
 
@@ -2126,6 +2160,24 @@ impl ShellSession {
             ("help", [topic]) => {
                 let page = crate::help_page(topic, &self.builtins)?;
                 return Some(page.to_value());
+            }
+            ("z", ["--list"]) => {
+                let history = self.services.history.clone()?;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |elapsed| elapsed.as_secs());
+                let visits = match history.directories() {
+                    Ok(visits) => visits,
+                    Err(message) => return Some(Err(message)),
+                };
+                let aliases = match history.dir_aliases() {
+                    Ok(aliases) => aliases,
+                    Err(message) => return Some(Err(message)),
+                };
+                return Some(crate::zdir::listing_table(&visits, &aliases, now));
+            }
+            ("type" | "which", names) if !names.is_empty() => {
+                return Some(self.resolution_value(*name == "type", names));
             }
             _ => {}
         }
@@ -2179,7 +2231,10 @@ impl ShellSession {
                 )
             }
             ("history", rest) => {
-                let history = self.services.history.clone()?;
+                // A session without a history store (a script, a test) has nothing to list.
+                let Some(history) = self.services.history.clone() else {
+                    return Some(table(Vec::new(), &["line", "when", "command", "directory", "kind"]));
+                };
                 let records = match rest {
                     [] => history.records(None),
                     [count] => history.records(Some(count.parse::<usize>().ok()?)),
@@ -5942,5 +5997,29 @@ function greet(name: str) -> str { return helper::suffix(value: name); };"#,
         // Plain display of the same builtin is still text outside a terminal.
         let ShellResult::Builtin(output) = session.submit("abbr").unwrap() else { panic!("text builtin expected") };
         assert!(String::from_utf8_lossy(&output.stdout).contains("gs"));
+    }
+
+    #[test]
+    fn every_builtin_has_one_output_contract_and_each_probe_feeds_a_pipeline() {
+        let registry = crate::BuiltinRegistry::new();
+        let names: Vec<_> = registry.metadata().map(|m| m.name).collect();
+        for name in &names {
+            let rows = crate::output::BUILTIN_OUTPUT.iter().filter(|row| row.name == *name).count();
+            assert_eq!(rows, 1, "`{name}` needs exactly one row in output::BUILTIN_OUTPUT");
+        }
+        for row in crate::output::BUILTIN_OUTPUT {
+            assert!(names.contains(&row.name), "`{}` is not a registered builtin", row.name);
+        }
+        let home = tempfile::tempdir().unwrap();
+        let mut session = session_with_home(home.path());
+        for row in crate::output::BUILTIN_OUTPUT.iter().filter(|row| !row.probe.is_empty()) {
+            // Tables are sliced; a record or scalar is encoded, which any value supports.
+            let stage = if row.shape == "table" { "take(count: 1)" } else { "to json" };
+            let result = session.submit(&format!("{} |> {stage}", row.probe));
+            match result {
+                Ok(ShellResult::Structured(_)) => {}
+                other => panic!("`{}` (shape {}) should feed a pipeline, got {other:?}", row.probe, row.shape),
+            }
+        }
     }
 }
