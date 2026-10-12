@@ -50,8 +50,8 @@ Interactive start to first prompt with a copy of the real `~/.sparsh` (warm cach
 | --- | --- | --- | --- |
 | 1 | missing config | `recovery.rs` | shell works |
 | 2 | invalid syntax | `recovery.rs`, PTY, SSH | error on stderr, defaults, stdout clean |
-| 3 | missing package | session tests, `recovery` ladder | falls to last-known-good/defaults |
-| 4 | invalid package export | same | same |
+| 3 | missing package | `recovery.rs` | error on stderr, defaults, `config` still works |
+| 4 | invalid export | `recovery.rs` | same |
 | 5 | throwing `startup()` | `recovery_pty.py` | error printed, prompt appears; skipped in safe mode |
 | 6 | hanging optional callback | `isolated_prompt.py` (deadline kill) | module fails, shell continues |
 | 7 | crashing callback worker | `isolated_prompt.py` (SIGKILL, reaped, restarted) | recovers |

@@ -332,3 +332,18 @@ fn a_store_that_cannot_be_written_costs_the_cache_not_the_shell() {
     let (out, _, status) = home.sh("echo works");
     assert_eq!((out.as_str(), status), ("works\n", 0));
 }
+
+#[test]
+fn a_missing_package_or_a_bad_export_reports_and_degrades() {
+    for (label, source) in [
+        ("missing package", "import pkg { thing } from \"no-such-package\";\nfunction configuration() -> int { return 1; };\n"),
+        ("bad export", "import { nope } from \"missing-file.spar\";\n"),
+    ] {
+        let Some(home) = Home::with_config(source) else { return };
+        let (out, err, status) = home.sh("echo alive");
+        assert_eq!((out.as_str(), status), ("alive\n", 0), "{label}: {err}");
+        assert!(err.contains("built-in defaults"), "{label}: {err}");
+        let (_, _, safe) = home.sh("config status");
+        assert_eq!(safe, 0, "{label}: config still works to repair it");
+    }
+}
