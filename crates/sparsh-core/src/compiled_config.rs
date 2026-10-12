@@ -94,8 +94,19 @@ fn hash(bytes: &[u8]) -> String {
     hex(&digest(bytes))
 }
 
+/// Content digest of an input. The running executable is the exception: hashing
+/// its ~28 MB on every start cost more than the rest of a cached startup, so it
+/// is identified by length and modification time. A replaced binary gets a new
+/// mtime, which only ever invalidates the cache (the safe direction).
 fn file_hash(path: &Path) -> Result<String, String> {
-    fs::read(path).map(|bytes| hash(&bytes)).map_err(|error| format!("{}: {error}", path.display()))
+    let fail = |error: std::io::Error| format!("{}: {error}", path.display());
+    if std::env::current_exe().ok().and_then(|exe| exe.canonicalize().ok()).is_some_and(|exe| exe == path) {
+        let meta = fs::metadata(path).map_err(fail)?;
+        let nanos = meta.modified().ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+        return Ok(hash(format!("exe:{}:{nanos}", meta.len()).as_bytes()));
+    }
+    fs::read(path).map(|bytes| hash(&bytes)).map_err(fail)
 }
 
 fn normalized(path: &Path) -> Result<PathBuf, String> {
