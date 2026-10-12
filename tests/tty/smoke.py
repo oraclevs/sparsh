@@ -256,8 +256,8 @@ def theme_source(base):
 def theme_checks(cwd):
     with tempfile.TemporaryDirectory() as home:
         src = os.path.join(home, ".sparsh", "src")
-        os.makedirs(src)
-        active = os.path.join(src, "theme.generated.spar")
+        os.makedirs(os.path.join(src, ".generated"))
+        active = os.path.join(src, ".generated", "theme.generated.spar")
         with open(active, "w") as target:
             target.write(theme_source(200))
 
@@ -319,10 +319,10 @@ def theme_menu_check(cwd):
         with open(os.path.join(src, "config.spar"), "w") as target:
             target.write('''import { SparshConfig, SparshThemeKind, SparshTheme } from "./sparsh-types.spar";
 var configuration: SparshConfig = SparshConfig(
-    themes: some(value: [
+    themes: [
         SparshThemeKind(name: "gruvbox", theme: SparshTheme()),
         SparshThemeKind(name: "royal", theme: SparshTheme()),
-    ]),
+    ],
 );
 ''')
         screen = run(["theme set ", "\t"], cwd, wait=1.0, home=home)[-1]
@@ -385,6 +385,27 @@ def main():
     results += theme_checks(d)
     results += theme_menu_check(d)
     results += startup_builtin_check(d)
+    results += [
+        check_screen("abbreviation expands visibly on Space",
+                     ["abbr add gs 'echo hi'\r", "gs "], d,
+                     lambda screen: prompt_line(screen) == "echo hi"),
+        check_screen("command-specific abbreviation expands after git",
+                     ["abbr add --command git co checkout\r", "git co "], d,
+                     lambda screen: prompt_line(screen) == "git checkout"),
+        check_screen("git option completes from command spec",
+                     ["git --ver", "\t"], d,
+                     lambda screen: prompt_line(screen) == "git --version"),
+        check_screen("history search uses Sparsh bordered menu",
+                     ["echo first\r", "draft", "\x12", "fir"], d,
+                     lambda screen: "╭" in screen and "╯" in screen
+                     and "echo first" in screen and "▶" in screen),
+        check_screen("history Escape restores original buffer",
+                     ["echo first\r", "draft", "\x12", "fir", "\x1b"], d,
+                     lambda screen: prompt_line(screen) == "draft"),
+        check_screen("history Enter inserts without executing",
+                     ["echo first\r", "\x12", "fir", "\r"], d,
+                     lambda screen: prompt_line(screen) == "echo first"),
+    ]
     sys.exit(0 if all(results) else 1)
 
 

@@ -1,0 +1,18 @@
+// Copy to ~/.sparsh/src/completions.spar and edit the command names.
+// This source takes priority over bundled and manual-page completions.
+var customFlag: str = "--region";
+
+#[emit]
+var completions: Record = {
+    mytool: {
+        options: [
+            { name: customFlag; description: "Deployment region"; takes_value: true; values: ["east", "west"]; },
+        ];
+        subcommands: [
+            { name: "deploy"; description: "Deploy the current project"; },
+        ];
+    };
+    "mytool.deploy": {
+        options: [{ name: "--dry-run"; description: "Preview the deployment"; }];
+    };
+};

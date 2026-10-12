@@ -1,0 +1,57 @@
+.TH SPARSH 1 "October 2026" "Sparsh" "User Commands"
+.SH NAME
+sparsh \- the interactive Spar shell
+.SH SYNOPSIS
+.B sparsh
+.RI [ options ]
+.SH DESCRIPTION
+Run an interactive Sparsh shell, execute a command, or manage its active theme.
+.SH OPTIONS
+.TP
+.BI "-c " command
+Execute one command and exit.
+.TP
+.B --login
+Start as a login shell.
+.TP
+.BI "--remote-command " command
+Execute a remote command.
+.TP
+.B --help
+Show command line help.
+.TP
+.B --version
+Show the installed version.
+.SH COMMANDS
+.TP
+.B theme
+Manage the active shell theme without starting an interactive session.
+.SH BUILTINS
+.TP
+.B completions update [COMMAND]
+Scan installed manual pages and regenerate command, subcommand and option completions.
+.TP
+.B completions list | inspect COMMAND | clear-cache
+Inspect or clear generated completion specifications.
+.TP
+.B theme list | set NAME | set default
+List or change the active shell theme.
+.TP
+.B starship enable | disable | status | doctor
+Manage the Starship prompt integration.
+.TP
+.B starship config sync
+Compile ~/.sparsh/src/starship.spar into Starship TOML.
+.TP
+.B starship theme list | use NAME | preview NAME | current
+Manage Starship presets.
+.SH FILES
+.TP
+.I ~/.sparsh/src/config.spar
+Main shell configuration.
+.TP
+.I ~/.sparsh/.compiled/
+Generated theme, Starship configuration, manual pages and completion specifications.
+.SH SEE ALSO
+.BR spar (1),
+.BR starship (1)

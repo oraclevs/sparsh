@@ -1,0 +1,12 @@
+// Place this in ~/.sparsh/src/config.spar after installing the three packages.
+import pkg { SparshConfig, SparshPrompt } from "sparsh";
+import pkg { promptMinimal } from "sparshThemes";
+import pkg { rustModule } from "sparshDetectors";
+
+fn configuration() -> SparshConfig {
+    return SparshConfig(prompt: some(value: SparshPrompt(
+        modules: [rustModule()],
+        enabled: ["sparsh-detectors/rust"],
+        theme: promptMinimal,
+    )));
+};

@@ -347,7 +347,10 @@ function startup() -> ShellResult<int, str> {
 There is intentionally no `startup.commands` config field. Static environment
 configuration belongs in `environment`; imperative or dynamically computed
 startup work belongs in `startup()`. The startup hook is not run for `sparsh -c`, remote commands, or piped
-noninteractive stdin.
+noninteractive stdin. Each new interactive process runs its own hook once.
+Configuration compilation, prompt redraws, theme/profile switching, and `reload`
+do not run it again. Keep required startup work lightweight: long-running
+commands delay the first prompt.
 
 `environment` entries use `value` for fixed variables. `PATH` additionally
 supports `prepend` and `append`, which preserve the inherited PATH, expand
@@ -562,7 +565,7 @@ Completion depends on the command and on the Spar code around the cursor.
 - Argument kinds are per command. `cat`, `less` and `head` offer files only.
   `cd`, `pushd` and `rmdir` offer directories only. `cp`, `mv`, `rm`, `ls` and
   unknown commands offer both. `echo`, `printf`, `kill`, `which` and `type`
-  offer nothing. Options like `-n` are skipped. The context restarts after
+  offer nothing. Command-specific options come from built-in, user, or cached manual-page specifications. The context restarts after
   `;`, `&&`, `|`, `~ ` and `{`. `VAR=val cmd` and `/bin/cat` work, and
   redirections offer files and directories.
 - `import { | } from "file.spar"` and `import pkg { | } from "std/fs"` list the
@@ -713,6 +716,147 @@ sparsh --remote-command 'pwd'
 
 ## Verification status
 
-The current assembly environment cannot run Rust. Before treating a generated
-patch as verified, run the exact compiler/test/build/PTy checklist in the
-project-root `VERIFY.md` on a machine with the pinned Rust toolchain.
+The source tree can be built and tested with the pinned Rust toolchain. See
+`VERIFY.md` for the full release checklist.
+
+### Native SPA prompt
+
+Sparsh reads `configuration() -> SparshConfig` from `~/.sparsh/src/config.spar`. Put modules, profiles, themes, and prompt settings in its `prompt: SparshPrompt(...)` field. These are values from the public `sparsh` SDK. If the native configuration cannot load, Sparsh uses its built-in prompt.
+
+The [Phase 4 profile example](examples/prompt-profiles-phase4.spar) defines Minimal, Powerline, Developer, Gruvbox, and Modern Minimal profiles. Copy it into your configuration package, import `shellPromptConfig`, and use its result as `SparshConfig(prompt: some(value: shellPromptConfig()))`. The official `sparsh-detectors` package supplies Git, language, directory, status, duration, time, and environment modules. Register its path dependency with `spar add sparshDetectors path:/path/to/sparsh-detectors`.
+
+Use `prompt profile list` to see profiles, `prompt profile current` for the active name, and `prompt profile use NAME` to switch for the current session. `prompt profile save NAME` also stores the choice in `~/.sparsh/.compiled/prompt-profile`. A saved choice takes precedence over `activeProfile` in SPA. `prompt profile preview NAME [THEME]` renders the current directory and status without changing the active profile. `reload` reads edited SPA files and rebuilds the prompt. A saved choice still applies after reload when that profile exists.
+
+Use `prompt timings` for module times and cache hits. The [native prompt API](PROMPT_API.md) describes module callbacks, layouts, themes, and limits.
+
+### Abbreviations
+
+Abbreviations change the visible edit buffer on Space or Enter. They do not
+change command resolution like aliases. For example, run
+`abbr add gco 'git checkout'`, then type `gco `: the editor displays
+`git checkout ` before execution. `abbr list|show NAME|remove NAME|rename OLD NEW`
+and `abbr set NAME EXPANSION` manage definitions. `abbr add --command git co checkout` expands `co` only after `git`. `--anywhere` on `add` or
+`set` also expands outside command positions. Ctrl+Space inserts a literal
+space without expanding. Undo can restore the typed abbreviation. Literal rules are supported; cursor markers and regex rules are not yet available.
+
+Definitions persist as SPA in `~/.sparsh/src/abbreviations.spar`. They may also
+be supplied through `configuration.abbreviations` with `name`,
+`expansion`, and optional `anywhere` or `command` fields. A managed-file definition wins
+when names match. Quoted strings, comments, and noninteractive scripts do not
+expand. `abbr` refuses to rewrite a custom SPA file, so custom expressions
+remain intact.
+
+### Command completion and interactive history
+
+Tab opens the completion menu; Shift+Tab moves backward, arrows select, Enter
+inserts, and Escape cancels. Bundled command specifications cover common tools.
+Write native SPA completion records in `~/.sparsh/src/completions.spar`. These take
+priority over bundled specifications and generated manual-page completions.
+The file can use SPA imports and variables. For example:
+
+```spar
+var flag: str = "--region";
+#[emit] var completions: Record = {
+    mytool: {
+        options: [{ name: flag; description: "Deployment region"; takes_value: true; values: ["east", "west"]; }];
+        subcommands: [{ name: "deploy"; description: "Deploy the project"; }];
+    };
+    "mytool.deploy": { options: [{ name: "--dry-run"; }]; };
+};
+```
+
+The command name is the record key; use `command.subcommand` for nested flags.
+Changes are picked up automatically. `completions update` validates the SPA
+source and reports errors. Existing JSON specifications can still go in
+`$XDG_CONFIG_HOME/sparsh/completions/COMMAND.json` with `options` and
+`subcommands` arrays. Each option has a `name` and optional `description`,
+`takes_value`, and `values`. For example:
+
+```json
+{"options":[{"name":"--color","description":"Color output","takes_value":true,"values":["auto","always","never"]}],"subcommands":[{"name":"build"}]}
+```
+
+Run `completions update` inside Sparsh to regenerate every installed command's
+completion specification after installing binaries. Run `completions update docker`
+to refresh just Docker. Specifications live in
+`~/.sparsh/.compiled/completions/COMMAND.json`. The same update publishes
+manual pages for `spar`, `sparsh`, and `spar-ls` in
+`~/.sparsh/.compiled/man/man1/`. Sparsh adds that manual directory to
+`MANPATH` in interactive sessions, so `man sparsh` works there.
+`completions rebuild` repeats the scan. Companion pages such as `docker-run` supply
+subcommands and their flags. `list`, `inspect COMMAND`, and `clear-cache` manage
+the cache. A command without an installed manual may need a JSON specification.
+
+#### Typed arguments
+
+A specification can say what a value is, so the right candidates appear and unrelated ones do not.
+`adb -s <Tab>` lists device serials, never local files; `adb push` offers local files first and
+remote roots second; `git checkout <Tab>` lists branches, tags and remotes; `cd` lists directories.
+
+With the SDK package (`import { ... } from "sparsh"`), write specifications with typed constructors:
+
+```spar
+#[emit] var completions: Record = {
+    mytool: SparshCommandCompletion(
+        options: [
+            SparshCompletionOption(name: "--target", takesValue: true,
+                kind: SparshValueKind::Command, command: ["mytool", "targets"], commandSkip: 1),
+            SparshCompletionOption(name: "--mode", takesValue: true, choices: ["fast", "safe"]),
+        ],
+        subcommands: [SparshSubcommand(name: "deploy", description: "Ship it")],
+        positionals: [SparshCompletionArgument(kind: SparshValueKind::Files, extensions: [".zip"])],
+    );
+};
+```
+
+`SparshValueKind` is `Unknown` (the generic fallback applies), `Nothing` (offer nothing), `Files`
+(optionally only some extensions; directories stay for navigation), `Directory`, `Executable`,
+`RemotePath` (never local files) or `Command`. A `Command` provider runs the program, takes the first
+word of every output line after `commandSkip` header lines as a candidate and the rest as its
+description. It has a one second deadline, at most 500 lines and 256 KiB, runs in the current
+directory, caches for three seconds, and yields nothing when the tool is missing, fails or is slow.
+Providers never run while you type for the inline hint, only on Tab. Callbacks into SPA functions are
+not supported; a provider that needs SPA logic can call `spar run` as its command.
+
+Order of precedence: your `completions.spar`, then Sparsh's bundled typed knowledge (adb, git refs),
+then the manual-page specification, then the generic file fallback. Bundled and manual-page
+information are merged, so typed positionals add to, not replace, the manual's flags. Manual-page
+extraction types an option only from an unambiguous placeholder (`FILE`, `DIR`, `COMMAND`, `N`,
+`{a,b,c}`); anything else stays untyped.
+
+#### Matching
+
+`completion.matchMode` in `config.spar` picks how typed text meets candidates:
+
+| Mode | Matches |
+|---|---|
+| `Exact` | the whole candidate equals the text |
+| `Prefix` | the candidate starts with the text |
+| `Fuzzy` | the text's characters appear in order, anywhere |
+| `Smart` (default) | ranked: exact, prefix, case-insensitive prefix, word start (`switchWorker` for `wo`), substring, fuzzy; single characters match prefixes only |
+
+```spar
+completion: SparshCompletion = SparshCompletion(matchMode: SparshMatchMode::Smart);
+```
+
+Candidates are filtered by argument validity first (a directory-only position never sees files),
+then matched and ranked. Ranking 10,000 candidates takes about 5 ms.
+
+#### Inline suggestions
+
+The dim text after the cursor is the most recent history entry that starts with what you typed. When
+history has none, it is the rest of the single best completion. Right arrow or End accepts it. Stealth
+mode suppresses history suggestions as before. Inside a Spar call the hint is the function signature.
+
+#### Prompt module timeouts and backoff
+
+A prompt module that fails or exceeds its `deadlineMs` is skipped for 2 s, then 4, 8, … up to 64 s,
+per module and per project (repository, project or directory). One success resets it; it is a pause,
+never a permanent disable. Re-enabling a module with `prompt module enable` clears it. Another project
+is unaffected. Set `SPARSH_PROMPT_PROFILE=1` to print the per-phase timings (`pre_read`, `engine`,
+`submit`) to stderr. `tests/tty/bench_latency.py` turns them into median and p95 tables.
+
+Ctrl+R opens Sparsh’s bordered, searchable history menu. Type to filter, use Up/Down to select,
+and press Enter to insert a command for editing without executing it. Escape
+restores the original buffer and cursor. History uses the existing store;
+`stealth on` continues to suppress new history entries and suggestions.

@@ -1,8 +1,8 @@
 // Your own theme. Sparsh never writes this file.
 // Tools (theme set, theme import pywal, wallpaper scripts) write
-// ~/.sparsh/src/theme.generated.spar, which is layered on top of this one.
-// Copy as ~/.sparsh/src/modules/theme.spar.
-import { SparshTheme, SparshThemePalette, SparshThemeStyle, SparshThemePrompt } from "../sparsh-types.spar";
+// ~/.sparsh/.compiled/theme.generated.spar, which is layered on top of this one.
+// Copy beside config.spar as ~/.sparsh/src/theme.spar.
+import { SparshTheme, SparshThemePalette, SparshThemeStyle, SparshThemePrompt } from "./sparsh-types.spar";
 
 export var shellTheme: SparshTheme = SparshTheme(
     palette: some(value: SparshThemePalette(

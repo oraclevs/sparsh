@@ -1,0 +1,20 @@
+import pkg {
+    SparshPromptContext,
+    SparshPromptDetector,
+    SparshPromptModule,
+    SparshPromptRule,
+    SparshPromptSegment
+} from "sparsh";
+
+fn renderJust(context: SparshPromptContext, data: Record) -> List<SparshPromptSegment> {
+    return [SparshPromptSegment(text: "just", icon: some(value: ""), asciiIcon: some(value: "task"))];
+};
+
+fn justModule() -> SparshPromptModule {
+    return SparshPromptModule(
+        id: "community-example/just",
+        detector: SparshPromptDetector(rules: [SparshPromptRule(kind: "file", value: "justfile")]),
+        render: renderJust,
+        cacheMs: 0,
+    );
+};
