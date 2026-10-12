@@ -867,18 +867,6 @@ fn bundled_spec(command: &str, subcommand: Option<&str>) -> Option<Spec> {
             spec.positionals = vec![PositionalDef { choices: Vec::new(), kind: ValueKind::Files(Vec::new()) }];
             spec.variadic = true;
         }
-        ("completions" | "completion", None) => {
-            spec.subcommands = ["update", "rebuild", "list", "inspect", "clear-cache", "doctor", "debug"]
-                .into_iter()
-                .map(|s| (s.into(), String::new()))
-                .collect()
-        }
-        ("abbr", None) => {
-            spec.subcommands = ["add", "list", "show", "remove", "rename"]
-                .into_iter()
-                .map(|s| (s.into(), String::new()))
-                .collect()
-        }
         _ => return builtin_spec(command, subcommand),
     }
     Some(spec)

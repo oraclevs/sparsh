@@ -238,6 +238,74 @@ pub(crate) fn written(name: &str) -> Option<HelpPage> {
             &["repl", "stealth", "history"],
         ),
         "reload" => page("reload", "Reload your config", "Re-reads ~/.sparsh/src/config.spar. If it has an error nothing changes and you keep the working config.", &["reload"], &[], &[("reload", "apply edits to config.spar without restarting")], &["source", "pkg"]),
+        "completions" | "completion" => page(
+            name,
+            "Manage and explain command completion",
+            "Completion reads command specifications built from manual pages, `--help` output, bundled specs and your own completions.spar. `doctor` and `debug` explain why Tab answered the way it did; at a terminal they are shown as a record you can query.",
+            &["completions update [COMMAND]", "completions rebuild [COMMAND]", "completions list", "completions inspect COMMAND", "completions clear-cache", "completions doctor", "completions debug INPUT [CURSOR]"],
+            &[
+                ("update", "refresh specifications from manual pages"),
+                ("rebuild", "regenerate specifications even if they look current"),
+                ("list", "commands that have a cached specification"),
+                ("inspect", "show the specification used for COMMAND"),
+                ("clear-cache", "delete every cached specification"),
+                ("doctor", "binary identity, configuration and cache state"),
+                ("debug", "explain one completion request"),
+            ],
+            &[("completions doctor", "see whether this session runs the installed binary"), ("completions debug 'git ch'", "see which specification answered and why"), ("completions inspect docker", "see the subcommands and options Tab knows for docker")],
+            &["abbr", "reload"],
+        ),
+        "abbr" => page(
+            "abbr",
+            "Manage editor abbreviations",
+            "An abbreviation expands in the editor as you type, so you see and can edit the full command before it runs, and history stores the expanded command. Space, Enter and Tab expand an exact match; Ctrl+Space inserts a literal space. Aliases differ: they are replaced when the command runs and never change what you see. Entries from `abbr` are kept in ~/.sparsh/src/abbreviations.spar and override same-named entries in config.spar.",
+            &["abbr [list]", "abbr show NAME", "abbr add [--anywhere | --command COMMAND] NAME EXPANSION", "abbr set [--anywhere | --command COMMAND] NAME EXPANSION", "abbr remove NAME", "abbr rename OLD NEW"],
+            &[
+                ("list", "every abbreviation and where it expands"),
+                ("show", "the expansion of NAME"),
+                ("add", "create an abbreviation (fails if it exists)"),
+                ("set", "create or replace an abbreviation"),
+                ("remove", "delete an abbreviation"),
+                ("rename", "give an abbreviation another name"),
+                ("--anywhere", "expand in any word position, not only the command word"),
+                ("--command COMMAND", "expand only right after COMMAND"),
+            ],
+            &[("abbr add gs 'git status'", "typing gs then Space shows git status"), ("abbr add --command git co checkout", "git co then Space becomes git checkout"), ("abbr list", "see every abbreviation")],
+            &["alias", "completions"],
+        ),
+        "theme" => page(
+            "theme",
+            "Show and manage colors",
+            "A theme assigns colors to the roles Sparsh draws (prompt, highlighting, menus, tables). `theme` alone shows the current settings; `theme list` shows the registered themes at a terminal as a table.",
+            &["theme", "theme list", "theme set NAME", "theme set default", "theme set --accent #rrggbb", "theme import pywal|FILE", "theme export FILE"],
+            &[
+                ("list", "registered themes and which one is active"),
+                ("set NAME", "use a registered theme and remember it"),
+                ("set default", "go back to the built-in colors"),
+                ("set --accent #rrggbb", "keep the theme but change the accent color"),
+                ("import", "read colors from pywal or a theme file"),
+                ("export FILE", "write the active colors to FILE"),
+            ],
+            &[("theme list", "see what is available"), ("theme set nord", "switch to the nord theme"), ("theme set --accent #ff8800", "orange accent")],
+            &["reload", "prompt"],
+        ),
+        "config" => page(
+            "config",
+            "Inspect, roll back, disable or diagnose the compiled configuration",
+            "Sparsh keeps the three newest validated compiled configurations. Rollback switches which compiled generation is active; it never changes your .spar source files, and the next `reload` recompiles the source into a new generation. `disable` skips your configuration on every start until `enable`. These commands also work in `sparsh --safe`.",
+            &["config [status]", "config generations", "config rollback [ID]", "config disable", "config enable", "config doctor [--compile|--no-compile]"],
+            &[
+                ("status", "state, active generation and cache result"),
+                ("generations", "retained generations with validity"),
+                ("rollback", "activate the previous valid generation, or generation ID"),
+                ("disable", "skip user configuration on every start"),
+                ("enable", "load user configuration again"),
+                ("doctor", "check the config root, store, PATH and recovery shell"),
+                ("--compile", "compile the source too (runs user code; skipped in safe mode by default)"),
+            ],
+            &[("config generations", "see which generation is active and which are valid"), ("config rollback", "go back one generation"), ("sparsh --safe", "start without any user configuration")],
+            &["reload", "pkg"],
+        ),
         "pkg" => page(
             "pkg",
             "Manage the packages your config uses",
@@ -303,6 +371,17 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn every_builtin_has_a_hand_written_page_with_examples() {
+        let registry = BuiltinRegistry::new();
+        let missing: Vec<_> = registry
+            .metadata()
+            .filter(|metadata| written(metadata.name).is_none_or(|page| page.details.is_empty() || page.examples.is_empty()))
+            .map(|metadata| metadata.name)
+            .collect();
+        assert!(missing.is_empty(), "builtins without a full help page: {missing:?}");
     }
 
     #[test]

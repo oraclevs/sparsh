@@ -4,10 +4,43 @@ export struct SparshAlias {
     command: List<str>;
 };
 
+/// Expands `name` into `expansion` in the editor while you type. By default only a command
+/// word expands. `anywhere: true` expands in argument position too; `command: "git"` expands
+/// only as an argument of that command (and implies `anywhere`).
 export struct SparshAbbreviation {
     name: str;
     expansion: str;
     anywhere: Option<bool> = none();
+    command: Option<str> = none();
+};
+
+/// `abbr(name: "gs", expansion: "git status")`: expands when `gs` is the command word.
+fn abbr(name: str, expansion: str) -> SparshAbbreviation {
+    return SparshAbbreviation(name: name, expansion: expansion);
+};
+
+/// Expands in any word position outside quotes.
+fn abbrAnywhere(name: str, expansion: str) -> SparshAbbreviation {
+    return SparshAbbreviation(name: name, expansion: expansion, anywhere: some(value: true));
+};
+
+/// `abbrAfter(command: "git", name: "co", expansion: "checkout")`: expands `co` only right after `git`.
+fn abbrAfter(command: str, name: str, expansion: str) -> SparshAbbreviation {
+    return SparshAbbreviation(name: name, expansion: expansion, anywhere: some(value: true), command: some(value: command));
+};
+
+/// A small, conventional starter set. Use it as `abbreviations: sparshDefaultAbbreviations()`
+/// or append your own entries to it.
+fn sparshDefaultAbbreviations() -> List<SparshAbbreviation> {
+    return [
+        abbr(name: "gs", expansion: "git status"),
+        abbr(name: "gco", expansion: "git checkout"),
+        abbr(name: "gd", expansion: "git diff"),
+        abbr(name: "gl", expansion: "git log --oneline"),
+        abbr(name: "cb", expansion: "cargo build"),
+        abbr(name: "cbr", expansion: "cargo build --release"),
+        abbr(name: "ct", expansion: "cargo test"),
+    ];
 };
 
 export struct SparshEnvironmentVariable {
