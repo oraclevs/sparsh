@@ -19,6 +19,7 @@ mod menu;
 pub mod native_prompt;
 mod pager;
 mod paste;
+mod prompt_cmd;
 mod project;
 mod prompt;
 mod repo_view;

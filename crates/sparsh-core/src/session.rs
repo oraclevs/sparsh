@@ -191,6 +191,8 @@ pub enum ShellError {
         message: String,
         status: i32,
     },
+    /// A typed problem reported by a command itself; see [`crate::Diagnostic`].
+    Diagnostic(Box<crate::Diagnostic>),
 }
 
 impl ShellError {
@@ -210,6 +212,7 @@ impl ShellError {
             Self::Builtin(error) => error.status,
             Self::CommandNotFound { .. } => 127,
             Self::Process { status, .. } => *status,
+            Self::Diagnostic(diagnostic) => diagnostic.status,
         }
     }
 }
@@ -239,6 +242,7 @@ impl fmt::Display for ShellError {
                 Ok(())
             }
             Self::Process { message, .. } => formatter.write_str(message),
+            Self::Diagnostic(diagnostic) => write!(formatter, "{diagnostic}"),
         }
     }
 }
@@ -591,6 +595,11 @@ impl ShellSession {
         if let Some(args) = self.config_args(input) {
             let result = self.run_config(&args);
             return self.finish_submission(result);
+        }
+        if input.contains("|>") {
+            if let Some(result) = self.value_pipeline_from_builtin_source(input) {
+                return self.finish_submission(result);
+            }
         }
         if self.mode == SessionMode::InteractiveTty {
             let words: Vec<&str> = input
@@ -1542,7 +1551,7 @@ impl ShellSession {
     }
 
     fn run_config(&mut self, args: &[&str]) -> Result<ShellResult, ShellError> {
-        use crate::builtin_tables::{number, optional_text, table, text, when};
+        use crate::output::{number, optional_text, table, text, when};
         let structured = |value: spar::Value| {
             ShellResult::Structured(spar::InteractiveRuntimeValue {
                 value,
@@ -1694,6 +1703,16 @@ impl ShellSession {
     }
 
     /// Turns private (stealth) history mode on or off.
+    /// Makes `value` the result `_` refers to, so a later `_ |> stage` reads it.
+    pub fn set_last_value(&mut self, value: spar::Value) {
+        self.last_interactive_value = Some(value);
+    }
+
+    /// The status `$?` reports, for commands the UI runs itself.
+    pub fn set_last_status(&mut self, status: i32) {
+        self.last_status = status;
+    }
+
     pub fn set_stealth_mode(&self, enabled: bool) {
         if let Some(history) = &self.services.history {
             let _ = history.set_stealth_mode(enabled);
@@ -1978,12 +1997,101 @@ impl ShellSession {
         }))
     }
 
+    /// Every abbreviation in effect, and whether it comes from the managed
+    /// `abbr` store (which wins) or from the SPA configuration.
+    fn abbreviation_table(&self) -> Result<spar::Value, String> {
+        use crate::output::{table, text};
+        let managed = self
+            .services
+            .environment
+            .get("HOME")
+            .map(|home| crate::abbreviation::load(Path::new(&home)).unwrap_or_default())
+            .unwrap_or_default();
+        let rows = self
+            .config
+            .abbreviations
+            .iter()
+            .map(|item| {
+                let scope = match (&item.command, item.anywhere) {
+                    (Some(command), _) => format!("after {command}"),
+                    (None, true) => "anywhere".to_string(),
+                    (None, false) => "command word".to_string(),
+                };
+                let source = if managed.iter().any(|entry| entry.name == item.name) { "abbr" } else { "config" };
+                vec![
+                    ("name", text(&item.name)),
+                    ("expansion", text(&item.expansion)),
+                    ("scope", text(scope)),
+                    ("source", text(source)),
+                ]
+            })
+            .collect();
+        table(rows, &["name", "expansion", "scope", "source"])
+    }
+
+    fn abbreviation_record(&self, name: &str) -> Result<spar::Value, String> {
+        use crate::output::{record, text};
+        let table = self.abbreviation_table()?;
+        let spar::Value::Table(rows) = table else { return Err("abbreviations unavailable".into()) };
+        rows.rows()
+            .iter()
+            .find(|row| matches!(row, spar::Value::Object(fields) if fields.get("name") == Some(&spar::Value::String(name.to_string()))))
+            .cloned()
+            .ok_or_else(|| format!("unknown abbreviation `{name}`"))
+            .map(|row| match row {
+                spar::Value::Object(fields) => record(
+                    ["name", "expansion", "scope", "source"]
+                        .into_iter()
+                        .map(|key| (key, fields.get(key).cloned().unwrap_or_else(|| text(""))))
+                        .collect(),
+                ),
+                other => other,
+            })
+    }
+
+    /// `<builtin> |> stages`: the builtin's value feeds a Spar pipeline. Works in
+    /// every mode, so a script can filter `jobs` or `config generations` the
+    /// same way a terminal can. `ls` and `_` have their own richer path.
+    fn value_pipeline_from_builtin_source(
+        &mut self,
+        input: &str,
+    ) -> Option<Result<ShellResult, ShellError>> {
+        let (source, stages) = input.split_once("|>")?;
+        let (source, stages) = (source.trim(), stages.trim());
+        if source == "_" || stages.is_empty() {
+            return None;
+        }
+        let first = source.split_whitespace().next()?;
+        if matches!(first, "ls" | "ll")
+            || self.services.aliases.get(first).is_some()
+            || self.spar.value(first).is_some()
+        {
+            return None;
+        }
+        let value = if first == "config" {
+            let words: Vec<&str> = source.split_whitespace().skip(1).collect();
+            match self.run_config(&words) {
+                Ok(ShellResult::Structured(structured)) => structured.value,
+                other => return Some(other),
+            }
+        } else if first == "pwd" && source == "pwd" {
+            spar::Value::String(self.services.directories.current().to_string_lossy().into_owned())
+        } else {
+            match self.builtin_table(source)? {
+                Ok(value) => value,
+                Err(message) => return Some(Ok(listing_error(message))),
+            }
+        };
+        self.last_interactive_value = Some(value);
+        Some(self.submit_spar(&format!("_ |> {stages}")))
+    }
+
     /// The table for a plain `dirs`, `alias`, `jobs`, `history`, `path`, `hash`,
     /// `export` or `help` typed at a terminal; `None` for anything else (an
     /// argument that changes state, pipes, redirects, or a user alias that
     /// shadows the name), which runs the ordinary text builtin.
     fn builtin_table(&mut self, input: &str) -> Option<Result<spar::Value, String>> {
-        use crate::builtin_tables::{number, optional_text, table, text, when, Row};
+        use crate::output::{number, optional_text, table, text, when, Row};
         let line = input.trim().trim_end_matches(';').trim();
         if line
             .split_whitespace()
@@ -1995,6 +2103,26 @@ impl ShellSession {
         let (name, args) = words.split_first()?;
         if self.services.aliases.get(name).is_some() {
             return None;
+        }
+        match (*name, args) {
+            ("abbr", []) | ("abbr", ["list"]) => return Some(self.abbreviation_table()),
+            ("abbr", ["show", abbreviation]) => return Some(self.abbreviation_record(abbreviation)),
+            ("completions" | "completion", ["doctor"]) => {
+                let home = self.services.environment.get("HOME").map(PathBuf::from);
+                let path = self.services.environment.get("PATH").map(|value| value.to_os_string());
+                return Some(Ok(crate::completion_doctor(home.as_deref(), path.as_deref()).to_value()));
+            }
+            ("completions" | "completion", ["list"]) => {
+                let entries = crate::completion_cache_entries().map_err(|error| error.to_string());
+                return Some(entries.and_then(|entries| {
+                    table(entries.into_iter().map(|command| vec![("command", text(command))]).collect(), &["command"])
+                }));
+            }
+            ("help", [topic]) => {
+                let page = crate::help_page(topic, &self.builtins)?;
+                return Some(page.to_value());
+            }
+            _ => {}
         }
         let rows: (Vec<Row>, &[&str]) = match (*name, args) {
             ("dirs", []) => (

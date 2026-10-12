@@ -86,8 +86,8 @@ fn spa_callbacks_supply_candidates_with_deadlines_and_errors() {
 
     // An unknown function degrades to no candidates (and no files) with a reason in the trace.
     assert!(names(&snapshot, "mytool --missing ").is_empty());
-    let report = sparsh_core::completion_debug(&snapshot, "mytool --missing ", None);
+    let report = sparsh_core::completion_debug(&snapshot, "mytool --missing ", None).to_text();
     assert!(report.contains("defines no function `nope`"), "{report}");
-    let report = sparsh_core::completion_debug(&snapshot, "mytool --target ", None);
+    let report = sparsh_core::completion_debug(&snapshot, "mytool --target ", None).to_text();
     assert!(report.contains("SPA callback targets()") && report.contains("3 before matching"), "{report}");
 }

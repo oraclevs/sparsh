@@ -1093,7 +1093,7 @@ fn completions(args: &[String], context: &mut BuiltinContext<'_>, _: &BuiltinReg
             format!("updated {} specifications\n", crate::update_man_completions(Some(command)).map_err(io_error)?),
         [action] if action == "doctor" => {
             let home = context.services.environment.get("HOME").map(std::path::PathBuf::from);
-            crate::completion_doctor(home.as_deref(), context.services.environment.get("PATH"))
+            crate::completion_doctor(home.as_deref(), context.services.environment.get("PATH")).to_text()
         }
         [action, input, rest @ ..] if action == "debug" && rest.len() <= 1 => {
             let cursor = match rest.first() {
@@ -1105,7 +1105,7 @@ fn completions(args: &[String], context: &mut BuiltinContext<'_>, _: &BuiltinReg
                 home: context.services.environment.get("HOME").map(std::path::PathBuf::from),
                 ..snapshot
             };
-            crate::completion_debug(&snapshot, input, cursor)
+            crate::completion_debug(&snapshot, input, cursor).to_text()
         }
         _ => return Err(usage_error(USAGE)),
     };

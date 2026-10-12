@@ -1,12 +1,13 @@
 mod abbreviation;
 mod alias;
 pub mod builtin;
-mod builtin_tables;
+pub mod output;
 mod command_args;
 mod completion;
 pub mod compiled_config;
 mod config;
 mod config_home;
+mod diagnostic;
 mod directory;
 mod dispatch;
 mod environment;
@@ -35,6 +36,7 @@ pub mod value;
 mod zdir;
 
 pub use abbreviation::Abbreviation;
+pub use diagnostic::Diagnostic;
 pub use builtin::{BuiltinError, BuiltinMetadata, BuiltinOutput, BuiltinRegistry};
 pub use completion::{
     clear_completion_cache, complete, completion_cache_entries, inspect_completion_spec,

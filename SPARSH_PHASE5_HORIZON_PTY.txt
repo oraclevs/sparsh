@@ -1,0 +1,251 @@
+=== screen 0 ===
+
+     ___           __
+    / _ | ________/ /
+   / __ |/ __/ __/ _ \
+  /_/ |_/_/  \__/_//_/
+
+  ╭───────────╮
+  │   user   │ occ
+  │   hname  │ occ
+  │   distro │ Arch Linux
+  │   kernel │ 7.2.9-arch1-1
+  │   uptime │ 6h 33m
+  │   shell  │ bash
+  │   pkgs   │ 941
+  │   memory │ 6167 | 15828 MiB
+  ├───────────┤
+  │   colors │        
+  ╰───────────╯
+
+ sparsh   work/unified-structs-atlas ~50 ?33  🦀 1.98.1                                                      06:34 UTC
+❯
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+=== screen 1 ===
+
+     ___           __
+    / _ | ________/ /
+   / __ |/ __/ __/ _ \
+  /_/ |_/_/  \__/_//_/
+
+  ╭───────────╮
+  │   user   │ occ
+  │   hname  │ occ
+  │   distro │ Arch Linux
+  │   kernel │ 7.2.9-arch1-1
+  │   uptime │ 6h 33m
+  │   shell  │ bash
+  │   pkgs   │ 941
+  │   memory │ 6167 | 15828 MiB
+  ├───────────┤
+  │   colors │        
+  ╰───────────╯
+
+ sparsh   work/unified-structs-atlas ~50 ?33  🦀 1.98.1                                                      06:34 UTC
+❯ prompt doctor
+backend: native
+active backend: native
+native configuration: loaded
+config project root: /home/occ/.sparsh
+compiled directory: /home/occ/.sparsh/.compiled
+cache: hit
+active theme: horizon
+registered themes: 6
+callback execution: 11 trusted, 0 isolated
+inactive module: sparsh-detectors/node
+ sparsh   work/unified-structs-atlas ~50 ?33  🦀 1.98.1                                                      06:34 UTC
+❯
+
+
+
+
+
+
+
+
+=== screen 2 ===
+     ___           __
+    / _ | ________/ /
+   / __ |/ __/ __/ _ \
+  /_/ |_/_/  \__/_//_/
+
+  ╭───────────╮
+  │   user   │ occ
+  │   hname  │ occ
+  │   distro │ Arch Linux
+  │   kernel │ 7.2.9-arch1-1
+  │   uptime │ 6h 33m
+  │   shell  │ bash
+  │   pkgs   │ 941
+  │   memory │ 6167 | 15828 MiB
+  ├───────────┤
+  │   colors │        
+  ╰───────────╯
+
+ sparsh   work/unified-structs-atlas ~50 ?33  🦀 1.98.1                                                      06:34 UTC
+❯ prompt doctor
+backend: native
+active backend: native
+native configuration: loaded
+config project root: /home/occ/.sparsh
+compiled directory: /home/occ/.sparsh/.compiled
+cache: hit
+active theme: horizon
+registered themes: 6
+callback execution: 11 trusted, 0 isolated
+inactive module: sparsh-detectors/node
+ sparsh   work/unified-structs-atlas ~50 ?33  🦀 1.98.1                                                      06:34 UTC
+❯ prompt profile current
+profile: horizon
+source: sparsh-prompts
+theme: horizon
+modules: sparsh-detectors/directory, sparsh-detectors/git, sparsh-detectors/rust, sparsh-detectors/python, sparsh-detect
+ors/flutter, sparsh-detectors/dart, sparsh-detectors/status, sparsh-detectors/duration, sparsh-detectors/time, sparsh-de
+tectors/jobs, sparsh-detectors/venv
+ sparsh   work/unified-structs-atlas ~50 ?33  🦀 1.98.1                                                      06:34 UTC
+❯
+
+=== screen 3 ===
+   / __ |/ __/ __/ _ \
+  /_/ |_/_/  \__/_//_/
+
+  ╭───────────╮
+  │   user   │ occ
+  │   hname  │ occ
+  │   distro │ Arch Linux
+  │   kernel │ 7.2.9-arch1-1
+  │   uptime │ 6h 33m
+  │   shell  │ bash
+  │   pkgs   │ 941
+  │   memory │ 6167 | 15828 MiB
+  ├───────────┤
+  │   colors │        
+  ╰───────────╯
+
+ sparsh   work/unified-structs-atlas ~50 ?33  🦀 1.98.1                                                      06:34 UTC
+❯ prompt doctor
+backend: native
+active backend: native
+native configuration: loaded
+config project root: /home/occ/.sparsh
+compiled directory: /home/occ/.sparsh/.compiled
+cache: hit
+active theme: horizon
+registered themes: 6
+callback execution: 11 trusted, 0 isolated
+inactive module: sparsh-detectors/node
+ sparsh   work/unified-structs-atlas ~50 ?33  🦀 1.98.1                                                      06:34 UTC
+❯ prompt profile current
+profile: horizon
+source: sparsh-prompts
+theme: horizon
+modules: sparsh-detectors/directory, sparsh-detectors/git, sparsh-detectors/rust, sparsh-detectors/python, sparsh-detect
+ors/flutter, sparsh-detectors/dart, sparsh-detectors/status, sparsh-detectors/duration, sparsh-detectors/time, sparsh-de
+tectors/jobs, sparsh-detectors/venv
+ sparsh   work/unified-structs-atlas ~50 ?33  🦀 1.98.1                                                      06:34 UTC
+❯ prompt profile use minimal
+prompt: profile minimal selected until reload
+ sparsh>
+
+=== screen 4 ===
+  ╭───────────╮
+  │   user   │ occ
+  │   hname  │ occ
+  │   distro │ Arch Linux
+  │   kernel │ 7.2.9-arch1-1
+  │   uptime │ 6h 33m
+  │   shell  │ bash
+  │   pkgs   │ 941
+  │   memory │ 6167 | 15828 MiB
+  ├───────────┤
+  │   colors │        
+  ╰───────────╯
+
+ sparsh   work/unified-structs-atlas ~50 ?33  🦀 1.98.1                                                      06:34 UTC
+❯ prompt doctor
+backend: native
+active backend: native
+native configuration: loaded
+config project root: /home/occ/.sparsh
+compiled directory: /home/occ/.sparsh/.compiled
+cache: hit
+active theme: horizon
+registered themes: 6
+callback execution: 11 trusted, 0 isolated
+inactive module: sparsh-detectors/node
+ sparsh   work/unified-structs-atlas ~50 ?33  🦀 1.98.1                                                      06:34 UTC
+❯ prompt profile current
+profile: horizon
+source: sparsh-prompts
+theme: horizon
+modules: sparsh-detectors/directory, sparsh-detectors/git, sparsh-detectors/rust, sparsh-detectors/python, sparsh-detect
+ors/flutter, sparsh-detectors/dart, sparsh-detectors/status, sparsh-detectors/duration, sparsh-detectors/time, sparsh-de
+tectors/jobs, sparsh-detectors/venv
+ sparsh   work/unified-structs-atlas ~50 ?33  🦀 1.98.1                                                      06:34 UTC
+❯ prompt profile use minimal
+prompt: profile minimal selected until reload
+ sparsh> prompt profile use horizon
+prompt: profile horizon selected until reload
+ sparsh   work/unified-structs-atlas ~50 ?33  🦀 1.98.1                                                      06:34 UTC
+❯
+
+=== screen 5 ===
+  │   distro │ Arch Linux
+  │   kernel │ 7.2.9-arch1-1
+  │   uptime │ 6h 33m
+  │   shell  │ bash
+  │   pkgs   │ 941
+  │   memory │ 6167 | 15828 MiB
+  ├───────────┤
+  │   colors │        
+  ╰───────────╯
+
+ sparsh   work/unified-structs-atlas ~50 ?33  🦀 1.98.1                                                      06:34 UTC
+❯ prompt doctor
+backend: native
+active backend: native
+native configuration: loaded
+config project root: /home/occ/.sparsh
+compiled directory: /home/occ/.sparsh/.compiled
+cache: hit
+active theme: horizon
+registered themes: 6
+callback execution: 11 trusted, 0 isolated
+inactive module: sparsh-detectors/node
+ sparsh   work/unified-structs-atlas ~50 ?33  🦀 1.98.1                                                      06:34 UTC
+❯ prompt profile current
+profile: horizon
+source: sparsh-prompts
+theme: horizon
+modules: sparsh-detectors/directory, sparsh-detectors/git, sparsh-detectors/rust, sparsh-detectors/python, sparsh-detect
+ors/flutter, sparsh-detectors/dart, sparsh-detectors/status, sparsh-detectors/duration, sparsh-detectors/time, sparsh-de
+tectors/jobs, sparsh-detectors/venv
+ sparsh   work/unified-structs-atlas ~50 ?33  🦀 1.98.1                                                      06:34 UTC
+❯ prompt profile use minimal
+prompt: profile minimal selected until reload
+ sparsh> prompt profile use horizon
+prompt: profile horizon selected until reload
+ sparsh   work/unified-structs-atlas ~50 ?33  🦀 1.98.1                                                      06:34 UTC
+❯ pwd
+/home/occ/Projects/Rust/occ_lang/sparsh
+ sparsh   work/unified-structs-atlas ~50 ?33  🦀 1.98.1                                                      06:34 UTC
+❯

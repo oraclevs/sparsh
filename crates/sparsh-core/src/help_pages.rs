@@ -17,6 +17,29 @@ pub struct HelpPage {
     pub see_also: Vec<String>,
 }
 
+impl HelpPage {
+    /// The page as data: a record whose `options` and `examples` are tables.
+    pub fn to_value(&self) -> Result<spar::Value, String> {
+        use crate::output::{record, table, text};
+        let pairs = |items: &[(String, String)], first: &'static str, second: &'static str| {
+            table(
+                items.iter().map(|(a, b)| vec![(first, text(a)), (second, text(b))]).collect(),
+                &[first, second],
+            )
+        };
+        let list = |items: &[String]| spar::Value::List(items.iter().cloned().map(spar::Value::String).collect::<Vec<_>>().into());
+        Ok(record(vec![
+            ("name", text(&self.name)),
+            ("summary", text(&self.summary)),
+            ("details", text(&self.details)),
+            ("usage", list(&self.usage)),
+            ("options", pairs(&self.options, "form", "meaning")?),
+            ("examples", pairs(&self.examples, "command", "meaning")?),
+            ("seeAlso", list(&self.see_also)),
+        ]))
+    }
+}
+
 type Pair = (&'static str, &'static str);
 
 fn page(

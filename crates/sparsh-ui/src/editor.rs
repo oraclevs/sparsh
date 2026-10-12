@@ -448,12 +448,6 @@ pub(crate) fn terminal_width() -> usize {
         .unwrap_or(80)
 }
 
-fn prompt_help(name: &str) -> String {
-    sparsh_core::help_page(name, &sparsh_core::BuiltinRegistry::new())
-        .map(|page| sparsh_core::render_help_text(&page))
-        .unwrap_or_else(|| format!("prompt: no help for {name}\n"))
-}
-
 fn profile_preference(home: &std::path::Path) -> std::path::PathBuf {
     preference_path(home, "prompt-profile")
 }
@@ -462,7 +456,7 @@ fn theme_preference(home: &std::path::Path) -> std::path::PathBuf {
     preference_path(home, "prompt-theme")
 }
 
-fn preference_path(home: &std::path::Path, name: &str) -> std::path::PathBuf {
+pub(crate) fn preference_path(home: &std::path::Path, name: &str) -> std::path::PathBuf {
     let path = home.join(".sparsh/.compiled").join(name);
     let old = home.join(".sparsh/src/.generated").join(name);
     if !path.exists() && old.is_file() && !old.is_symlink() {
@@ -475,7 +469,7 @@ fn preference_path(home: &std::path::Path, name: &str) -> std::path::PathBuf {
     path
 }
 
-fn save_selection(path: &std::path::Path, name: &str) -> io::Result<()> {
+pub(crate) fn save_selection(path: &std::path::Path, name: &str) -> io::Result<()> {
     std::fs::create_dir_all(path.parent().expect("profile parent"))?;
     let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
     std::fs::write(&temporary, format!("{name}\n"))?;
@@ -483,278 +477,36 @@ fn save_selection(path: &std::path::Path, name: &str) -> io::Result<()> {
 }
 
 
-fn callback_modes(engine: &sparsh_core::NativePromptEngine) -> String {
-    let isolated = engine
-        .modules()
-        .iter()
-        .filter(|module| module.enabled && module.execution == "isolated")
-        .count();
-    let trusted = engine
-        .modules()
-        .iter()
-        .filter(|module| module.enabled && module.execution == "trusted")
-        .count();
-    format!("callback execution: {trusted} trusted, {isolated} isolated\n")
-}
-
-fn prompt_command(
-    source: &str,
-    backend: PromptBackend,
-    active_backend: &str,
-    cache_status: &str,
-    engine: &mut Option<sparsh_core::NativePromptEngine>,
-    timings: &[sparsh_core::NativePromptTiming],
-    last_error: Option<&str>,
-    home: Option<&std::path::Path>,
-) -> Option<String> {
-    let mut words: Vec<_> = source.trim().split_whitespace().collect();
-    if words.first() != Some(&"prompt") {
-        return None;
-    }
-    let profile_hierarchy = words.get(1) == Some(&"profile");
-    if words.get(1) == Some(&"profile") && words.len() > 2 && words[2] != "--help" {
-        words.remove(1);
-    }
-    if words.get(1) == Some(&"module") && matches!(words.get(2), Some(&"list" | &"inspect")) {
-        words.remove(1);
-        if words[1] == "list" { words[1] = "modules"; }
-    }
-    let output = match words.as_slice() {
-        ["prompt", "--help"] | ["prompt", "help"] | ["prompt"] => prompt_help("prompt"),
-        ["prompt", "profile"] | ["prompt", "profile", "--help"] => prompt_help("prompt profile"),
-        ["prompt", "theme"] | ["prompt", "theme", "--help"] => prompt_help("prompt theme"),
-        ["prompt", "module"] | ["prompt", "module", "--help"] => prompt_help("prompt module"),
-        ["prompt", "timings"] => crate::native_prompt::format_timings(timings),
-        ["prompt", "list"] => match engine {
-            Some(engine) => {
-                let saved = home.and_then(|home| std::fs::read_to_string(profile_preference(home)).ok());
-                engine.profiles().iter().map(|profile| format!("{} [{}]{}{}\n", profile.name, profile.source,
-                    if engine.active_profile() == Some(profile.name.as_str()) { " (active)" } else { "" },
-                    if saved.as_deref().is_some_and(|name| name.trim() == profile.name) { " (saved)" } else { "" })).collect()
-            }
-            None => "prompt: no native configuration loaded\n".into(),
-        },
-        ["prompt", "current"] => match engine {
-            Some(engine) if profile_hierarchy => {
-                let profile = engine.profiles().iter().find(|profile| Some(profile.name.as_str()) == engine.active_profile());
-                match profile {
-                    Some(profile) => format!("profile: {}\nsource: {}\ntheme: {}\nmodules: {}\n", profile.name, profile.source, engine.theme().name,
-                        engine.modules().iter().filter(|module| module.enabled).map(|module| module.id.as_str()).collect::<Vec<_>>().join(", ")),
-                    None => "profile: none\n".into(),
-                }
-            }
-            Some(engine) => format!("{}\n", engine.active_profile().unwrap_or("none")),
-            None => "prompt: no native configuration loaded\n".into(),
-        },
-        ["prompt", "use", name] | ["prompt", "save", name] => match engine {
-            Some(engine) => match engine.select_profile(name) {
-                Ok(()) if words[1] == "save" => match home {
-                    Some(home) => match save_selection(&profile_preference(home), name) {
-                        Ok(()) => format!("prompt: profile {name} saved\n"),
-                        Err(error) => format!("prompt: cannot save profile: {error}\n"),
-                    },
-                    None => "prompt: HOME is unavailable\n".into(),
-                },
-                Ok(()) => format!("prompt: profile {name} selected until reload\n"),
-                Err(error) => format!("prompt: {error}\n"),
-            },
-            None => "prompt: no native configuration loaded\n".into(),
-        },
-        ["prompt", "status"] => {
-            let backend = match backend {
-                PromptBackend::Native => "native",
-                PromptBackend::Builtin => "builtin",
+/// Draws a `prompt` reply at the terminal: messages as written, tables and
+/// records through the shared renderer (and remembered as `_` and for `view`),
+/// problems as typed diagnostics.
+fn show_prompt_reply(
+    reply: crate::prompt_cmd::PromptReply,
+    command: &str,
+    session: &mut ShellSession,
+    theme: &Theme,
+    last_view: &mut Option<spar::InteractiveRuntimeValue>,
+) -> io::Result<()> {
+    use crate::prompt_cmd::PromptReply;
+    match reply {
+        PromptReply::Message(text) => write!(io::stdout().lock(), "{text}"),
+        PromptReply::Value(value) => {
+            session.set_last_value(value.clone());
+            let structured = spar::InteractiveRuntimeValue {
+                value,
+                stream_preview: false,
+                truncated: false,
+                presentation: spar::InteractivePresentation::Pipeline,
             };
-            match engine {
-                Some(engine) => format!("backend: {backend}\nactive backend: {active_backend}\ntheme: {}\nenabled modules: {}\n{}", engine.theme().name, engine.modules().iter().filter(|module| module.enabled).count(), callback_modes(engine)),
-                None => format!("backend: {backend}\nactive backend: {active_backend}\nnative configuration: unavailable\n"),
-            }
+            render_result(&ShellResult::Structured(structured.clone()), theme, true, &mut io::stdout().lock())?;
+            *last_view = Some(structured);
+            Ok(())
         }
-        ["prompt", "theme", "list"] => match engine {
-            Some(engine) => engine
-                .available_themes()
-                .iter()
-                .map(|theme| {
-                    format!(
-                        "{}{}\n",
-                        theme,
-                        if *theme == engine.theme().name {
-                            " (active)"
-                        } else {
-                            ""
-                        }
-                    )
-                })
-                .collect(),
-            None => "prompt: no native configuration loaded\n".into(),
-        },
-        ["prompt", "theme", "current"] => match engine {
-            Some(engine) => format!("{}\n", engine.theme().name),
-            None => "prompt: no native configuration loaded\n".into(),
-        },
-        ["prompt", "theme", "use", name] => match engine {
-            Some(engine) => match engine.select_theme(name) {
-                Ok(()) => format!(
-                    "prompt: theme {} selected until reload\n",
-                    engine.theme().name
-                ),
-                Err(error) => format!("prompt: {error}\n"),
-            },
-            None => "prompt: no native configuration loaded\n".into(),
-        },
-        ["prompt", "theme", "save", name] => match engine {
-            Some(engine) => match engine.select_theme(name) {
-                Ok(()) => match home {
-                    Some(home) => match save_selection(&theme_preference(home), name) {
-                        Ok(()) => format!("prompt: theme {name} saved\n"),
-                        Err(error) => format!("prompt: cannot save theme: {error}\n"),
-                    },
-                    None => "prompt: HOME is unavailable\n".into(),
-                },
-                Err(error) => format!("prompt: {error}\n"),
-            },
-            None => "prompt: no native configuration loaded\n".into(),
-        },
-        ["prompt", "module", "enable", id] | ["prompt", "module", "disable", id] => match engine {
-            Some(engine) => match engine.set_module_enabled(id, words[2] == "enable") {
-                Ok(()) => format!("prompt: module {id} {} for this session\n", if words[2] == "enable" { "enabled" } else { "disabled" }),
-                Err(error) => format!("prompt: {error}\n"),
-            },
-            None => "prompt: no native configuration loaded\n".into(),
-        },
-        ["prompt", "modules"] => match engine {
-            Some(engine) => {
-                let mut output = String::new();
-                for module in engine.modules() {
-                    output.push_str(&format!(
-                        "{}: {}\n",
-                        module.id,
-                        if module.enabled {
-                            "enabled"
-                        } else {
-                            "available"
-                        }
-                    ));
-                }
-                if output.is_empty() {
-                    "prompt: no modules registered\n".into()
-                } else {
-                    output
-                }
-            }
-            None => "prompt: no native configuration loaded\n".into(),
-        },
-        ["prompt", "inspect", ..] if words.len() >= 3 => match engine.as_ref().and_then(|engine| {
-            let id = source.trim().strip_prefix("prompt inspect ").or_else(|| source.trim().strip_prefix("prompt module inspect "))?.trim();
-            let id = engine.resolve_module_id(id).ok()?;
-            engine.modules().iter().find(|module| module.id == id)
-        }) {
-            Some(module) => {
-                let mut details =
-                    format!(
-                    "{}: {}\nfiles: {}\ndirectories: {}\nrules: {}\ncallback: {}\ncache: {} ms\n",
-                    module.id,
-                    if module.enabled { "enabled" } else { "available" },
-                    module.files.join(", "),
-                    module.directories.join(", "),
-                    module.rules,
-                    module.callback,
-                    module.cache_ms,
-                );
-                details.push_str(&format!(
-                    "execution: {}\n",
-                    if module.execution == "isolated" {
-                        "isolated worker"
-                    } else {
-                        "trusted in-process"
-                    }
-                ));
-                if module.execution == "isolated" {
-                    details.push_str(&format!("deadline: {} ms wall clock (worker killed and reaped)\nallowed environment: {}\nhost reads: allowed; host writes: blocked; network: blocked (Linux bubblewrap)\n", module.deadline_ms, module.allowed_environment.join(", ")));
-                } else {
-                    details.push_str("deadline: none (trusted callback is not interrupted)\n");
-                }
-                if let Some(age) = engine
-                    .as_ref()
-                    .and_then(|engine| engine.cache_age(&module.id))
-                {
-                    details.push_str(&format!(
-                        "cache age: {:.3} ms\n",
-                        age.as_secs_f64() * 1_000.0
-                    ));
-                }
-                if let Some(timing) = timings.iter().find(|timing| timing.module == module.id) {
-                    details.push_str(&format!(
-                        "last execution: {:.3} ms{}\n",
-                        timing.elapsed.as_secs_f64() * 1_000.0,
-                        if timing.cached { " (cached)" } else { "" }
-                    ));
-                    details.push_str(&format!("detector matched: {}\nsegments: {}\ndetection: {:.3} ms\ncallback: {:.3} ms\nrender: {:.3} ms\n",
-                        timing.matched, timing.segments, timing.detection.as_secs_f64() * 1_000.0,
-                        timing.callback.as_secs_f64() * 1_000.0, timing.rendering.as_secs_f64() * 1_000.0));
-                    if let Some(error) = &timing.error {
-                        details.push_str(&format!("last error: {error}\n"));
-                    }
-                }
-                details
-            }
-            None => format!("prompt: unknown module: {}\n", words[2..].join(" ")),
-        },
-        ["prompt", "doctor"] => {
-            let backend = match backend {
-                PromptBackend::Native => "native",
-                PromptBackend::Builtin => "builtin",
-            };
-            let mut output = format!(
-                "backend: {backend}\nactive backend: {active_backend}\nnative configuration: {}\n",
-                if engine.is_some() {
-                    "loaded"
-                } else {
-                    "unavailable"
-                }
-            );
-            output.push_str(cache_status);
-            if let Some(engine) = engine.as_ref() {
-                output.push_str(&format!(
-                    "active theme: {}\nregistered themes: {}\n{}",
-                    engine.theme().name,
-                    engine.available_themes().len(),
-                    callback_modes(engine)
-                ));
-                for module in engine.modules().iter().filter(|module| !module.enabled) {
-                    output.push_str(&format!("inactive module: {}\n", module.id));
-                }
-            }
-            if let Some(error) = last_error {
-                output.push_str(&format!("last error: {error}\n"));
-            }
-            for timing in timings.iter().filter(|timing| timing.error.is_some()) {
-                output.push_str(&format!(
-                    "{}: {}\n",
-                    timing.module,
-                    timing.error.as_deref().unwrap_or_default()
-                ));
-            }
-            output
+        PromptReply::Error(diagnostic) => {
+            session.set_last_status(diagnostic.status);
+            render_error(&sparsh_core::ShellError::from(diagnostic), Some(command), theme, &mut io::stderr().lock())
         }
-        ["prompt", "cache", "clear"] => match engine {
-            Some(engine) => {
-                engine.clear_cache();
-                "prompt: cache cleared\n".into()
-            }
-            None => "prompt: no native configuration loaded\n".into(),
-        },
-        ["prompt", "use" | "save" | "preview"] =>
-            "prompt: expected a profile name; run `help prompt profile`\n".into(),
-        ["prompt", "theme", "use" | "save" | "preview"] =>
-            "prompt: expected a theme name; run `help prompt theme`\n".into(),
-        ["prompt", "module", "enable" | "disable" | "inspect"] | ["prompt", "inspect"] =>
-            "prompt: expected a module ID; run `help prompt module`\n".into(),
-        ["prompt", "profil", ..] =>
-            "prompt: unknown command `profil`; did you mean `profile`?\n".into(),
-        _ => format!("prompt: unknown command; run `help prompt`\n"),
-    };
-    Some(output)
+    }
 }
 
 pub fn run_interactive(session: &mut ShellSession, color: ColorPolicy) -> io::Result<i32> {
@@ -866,6 +618,7 @@ pub fn run_interactive(session: &mut ShellSession, color: ColorPolicy) -> io::Re
             *shared = session.completion_snapshot();
         }
         let prompt_config = session.prompt_config();
+        let backend_kind = prompt_config.backend;
         let prompt_state =
             PromptState::new(Duration::from_millis(prompt_config.duration_threshold_ms));
         let mut prompt = None;
@@ -1058,7 +811,7 @@ pub fn run_interactive(session: &mut ShellSession, color: ColorPolicy) -> io::Re
                 } else {
                     source
                 };
-                let submissions = if reviewed_paste {
+                let mut submissions = if reviewed_paste {
                     multiline_submissions(&source)
                 } else {
                     vec![source]
@@ -1118,17 +871,40 @@ pub fn run_interactive(session: &mut ShellSession, color: ColorPolicy) -> io::Re
                         }
                         continue;
                     }
-                    if let Some(output) = prompt_command(
-                        &submissions[0],
-                        prompt_config.backend,
+                    // `prompt profile list |> where(...)`: the left side is data, the rest is an ordinary pipeline.
+                    if let Some((left, stages)) = command.split_once("|>") {
+                        if left.trim_start().starts_with("prompt ") && !stages.trim().is_empty() {
+                            let context = crate::prompt_cmd::PromptContext {
+                                backend: backend_kind,
+                                active_backend,
+                                cache_status: &session.compiled_config_status(),
+                                timings: &native_timings,
+                                last_error: last_native_error.as_deref(),
+                                home: current.home(),
+                            };
+                            match crate::prompt_cmd::run(left, &mut native_prompt, &context) {
+                                Some(crate::prompt_cmd::PromptReply::Value(value)) => {
+                                    session.set_last_value(value);
+                                    submissions = vec![format!("_ |> {}", stages.trim())];
+                                }
+                                Some(reply) => {
+                                    show_prompt_reply(reply, left, session, &theme, &mut last_view)?;
+                                    continue;
+                                }
+                                None => {}
+                            }
+                        }
+                    }
+                    let context = crate::prompt_cmd::PromptContext {
+                        backend: backend_kind,
                         active_backend,
-                        &session.compiled_config_status(),
-                        &mut native_prompt,
-                        &native_timings,
-                        last_native_error.as_deref(),
-                        current.home(),
-                    ) {
-                        write!(io::stdout().lock(), "{output}")?;
+                        cache_status: &session.compiled_config_status(),
+                        timings: &native_timings,
+                        last_error: last_native_error.as_deref(),
+                        home: current.home(),
+                    };
+                    if let Some(reply) = crate::prompt_cmd::run(&submissions[0], &mut native_prompt, &context) {
+                        show_prompt_reply(reply, &submissions[0], session, &theme, &mut last_view)?;
                         continue;
                     }
                 }
@@ -1297,63 +1073,59 @@ mod tests {
     use std::sync::{atomic::AtomicBool, Arc};
 
     #[test]
-    fn prompt_diagnostics_handle_exact_commands() {
+    fn prompt_commands_answer_with_typed_replies() {
+        use crate::prompt_cmd::{run, PromptContext, PromptReply};
         let mut engine = None;
         let call = |source: &str, engine: &mut Option<sparsh_core::NativePromptEngine>| {
-            super::prompt_command(
-                source,
-                sparsh_core::PromptBackend::Native,
-                "builtin",
-                "cache: test\n",
-                engine,
-                &[],
-                None,
-                None,
-            )
+            let context = PromptContext {
+                backend: sparsh_core::PromptBackend::Native,
+                active_backend: "builtin",
+                cache_status: "cache: test\n",
+                timings: &[],
+                last_error: None,
+                home: None,
+            };
+            run(source, engine, &context).expect("a prompt command")
         };
-        assert_eq!(
-            call("prompt", &mut engine).as_deref(),
-            Some(super::prompt_help("prompt").as_str())
-        );
+        let code = |reply: PromptReply| match reply {
+            PromptReply::Error(diagnostic) => diagnostic.code,
+            PromptReply::Message(_) => "message".into(),
+            PromptReply::Value(_) => "value".into(),
+        };
+        let message = |reply: PromptReply| match reply {
+            PromptReply::Message(text) => text,
+            _ => panic!("expected a message"),
+        };
+        assert!(message(call("prompt", &mut engine)).contains("usage"));
         for source in ["prompt --help", "prompt profile --help", "prompt theme --help", "prompt module --help"] {
-            assert!(call(source, &mut engine).unwrap().contains("usage"), "{source}");
+            assert!(message(call(source, &mut engine)).contains("usage"), "{source}");
         }
-        assert_eq!(
-            call("prompt profile list", &mut engine).as_deref(),
-            Some("prompt: no native configuration loaded\n")
-        );
-        assert!(call("prompt profil list", &mut engine).unwrap().contains("did you mean `profile`"));
-        assert!(call("prompt profile use", &mut engine).unwrap().contains("expected a profile name"));
-        assert!(call("prompt theme save", &mut engine).unwrap().contains("expected a theme name"));
-        assert!(call("prompt module disable", &mut engine).unwrap().contains("expected a module ID"));
-        assert_eq!(
-            call("prompt cache clear", &mut engine).as_deref(),
-            Some("prompt: no native configuration loaded\n")
-        );
-        assert!(call("prompt doctor", &mut engine)
-            .unwrap()
-            .contains("backend: native"));
-        assert!(call("prompt status", &mut engine)
-            .unwrap()
-            .contains("active backend: builtin"));
-        assert_eq!(
-            call("prompt module disable rust", &mut engine).as_deref(),
-            Some("prompt: no native configuration loaded\n")
-        );
-        assert_eq!(
-            call("prompt theme list", &mut engine).as_deref(),
-            Some("prompt: no native configuration loaded\n")
-        );
-        assert_eq!(
-            call("prompt theme use missing", &mut engine).as_deref(),
-            Some("prompt: no native configuration loaded\n")
-        );
-        assert_eq!(
-            call("prompt inspect missing", &mut engine).as_deref(),
-            Some("prompt: unknown module: missing\n")
-        );
-        assert!(call("echo prompt", &mut engine).is_none());
+        // Everything that needs the native engine reports one typed problem when none is loaded.
+        for source in ["prompt profile list", "prompt cache clear", "prompt module disable rust", "prompt theme list", "prompt theme use missing"] {
+            assert_eq!(code(call(source, &mut engine)), "prompt.no-configuration", "{source}");
+        }
+        let unknown = match call("prompt profil list", &mut engine) {
+            PromptReply::Error(diagnostic) => diagnostic,
+            _ => panic!("expected a diagnostic"),
+        };
+        assert_eq!(unknown.code, "prompt.unknown-command");
+        assert_eq!(unknown.suggestion.as_deref(), Some("did you mean `profile`?"));
+        assert_eq!(code(call("prompt profile use", &mut engine)), "prompt.usage");
+        assert_eq!(code(call("prompt theme save", &mut engine)), "prompt.usage");
+        assert_eq!(code(call("prompt module disable", &mut engine)), "prompt.usage");
+        assert_eq!(code(call("prompt inspect missing", &mut engine)), "prompt.unknown-module");
+        // Status and doctor are records, so they can be queried instead of parsed.
+        for (source, field) in [("prompt status", "active backend"), ("prompt doctor", "native configuration")] {
+            match call(source, &mut engine) {
+                PromptReply::Value(spar::Value::Object(fields)) => {
+                    assert!(fields.get(field).is_some(), "{source}: {fields:?}");
+                    assert_eq!(fields.get("backend"), Some(&spar::Value::String("native".into())), "{source}");
+                }
+                _ => panic!("{source} should be a record"),
+            }
+        }
     }
+
 
     #[test]
     fn git_repository_root_accepts_worktrees_and_bare_repositories() {

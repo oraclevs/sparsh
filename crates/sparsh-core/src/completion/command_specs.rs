@@ -2361,15 +2361,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("notes.txt"), "").unwrap();
         let snapshot = CompletionSnapshot { cwd: dir.path().to_path_buf(), ..CompletionSnapshot::default() };
-        let report = super::super::completion_debug(&snapshot, "adb -s ", None);
+        let report = super::super::completion_debug(&snapshot, "adb -s ", None).to_text();
         assert!(report.contains("active option   -s") || report.contains("-s"), "{report}");
         assert!(report.contains("provider: adb devices"), "{report}");
         assert!(report.contains("not used for this position"), "files must not be allowed: {report}");
         assert!(!report.contains("notes.txt"));
-        let generic = super::super::completion_debug(&snapshot, "nosuchtool ", None);
+        let generic = super::super::completion_debug(&snapshot, "nosuchtool ", None).to_text();
         assert!(generic.contains("yes: no specification constrains this position"), "{generic}");
         assert!(generic.contains("notes.txt"));
-        let typed = super::super::completion_debug(&snapshot, "git checkout ", None);
+        let typed = super::super::completion_debug(&snapshot, "git checkout ", None).to_text();
         assert!(typed.contains("typed positional argument #0"), "{typed}");
     }
 
