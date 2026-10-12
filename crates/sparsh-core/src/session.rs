@@ -2083,6 +2083,11 @@ impl ShellSession {
             }
         };
         self.last_interactive_value = Some(value);
+        // Terminals get `where`, `take`, ... and table results from the start; a
+        // script or `-c` run gets them the first time a builtin feeds a pipeline.
+        if self.mode != SessionMode::InteractiveTty {
+            configure_terminal_session(&mut self.spar);
+        }
         Some(self.submit_spar(&format!("_ |> {stages}")))
     }
 
@@ -5914,5 +5919,28 @@ function greet(name: str) -> str { return helper::suffix(value: name); };"#,
             outcomes[2].result,
             Ok(ShellResult::Value(spar::ConfigValue::Int(3)))
         ));
+    }
+
+    #[test]
+    fn builtin_values_feed_value_pipelines_without_a_terminal() {
+        let home = tempfile::tempdir().unwrap();
+        let mut session = session_with_home(home.path());
+        session.submit("abbr add gs 'git status'").unwrap();
+        let rows = |result: ShellResult| match result {
+            ShellResult::Structured(value) => match value.value {
+                spar::Value::Table(table) => table.rows().to_vec(),
+                other => panic!("expected a table, got {other:?}"),
+            },
+            other => panic!("expected structured output, got {other:?}"),
+        };
+        // The closure names its parameter `row`, not the library's `value`.
+        let found = rows(session.submit("abbr |> where(predicate: |row| row.name == \"gs\")").unwrap());
+        assert_eq!(found.len(), 1);
+        let status = rows(session.submit("config status |> where(predicate: |row| row.property == \"safe mode\")").unwrap());
+        assert_eq!(status.len(), 1);
+        assert_eq!(rows(session.submit("help |> take(count: 3)").unwrap()).len(), 3);
+        // Plain display of the same builtin is still text outside a terminal.
+        let ShellResult::Builtin(output) = session.submit("abbr").unwrap() else { panic!("text builtin expected") };
+        assert!(String::from_utf8_lossy(&output.stdout).contains("gs"));
     }
 }
