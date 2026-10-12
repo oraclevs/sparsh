@@ -121,7 +121,7 @@ class Screen:
             self.reply(f"\x1b[{self.r + 1};{self.c + 1}R")
 
 
-def run(steps, cwd, wait=0.8, rows=40, cols=120, home=None, env_overrides=None, include_raw=False):
+def run(steps, cwd, wait=0.8, rows=40, cols=120, home=None, env_overrides=None, include_raw=False, argv=None):
     """Runs sparsh, sends each step as keystrokes and returns the emulated
     screen text after startup and after every step."""
     env = dict(os.environ, HOME=str(home or tempfile.mkdtemp()), TERM="xterm-256color")
@@ -131,7 +131,7 @@ def run(steps, cwd, wait=0.8, rows=40, cols=120, home=None, env_overrides=None, 
     pid, fd = pty.fork()
     if pid == 0:
         os.chdir(cwd)
-        os.execvpe(BIN, ["sparsh"], env)
+        os.execvpe(BIN, argv or ["sparsh"], env)
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
     screen = Screen(rows, cols, lambda text: os.write(fd, text.encode()))
 
