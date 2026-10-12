@@ -18,8 +18,9 @@ pub(crate) fn run(
     state: &mut ThemeFileState,
     config: &SparshConfig,
     home: Option<&Path>,
+    config_dir: Option<&Path>,
 ) -> Result<BuiltinOutput, ShellError> {
-    let result = command(args, state, config, home).map_err(|message| {
+    let result = command(args, state, config, home, config_dir).map_err(|message| {
         ShellError::Builtin(BuiltinError {
             message: format!("theme: {message}"),
             status: 1,
@@ -39,6 +40,7 @@ fn command(
     state: &mut ThemeFileState,
     config: &SparshConfig,
     home: Option<&Path>,
+    config_dir: Option<&Path>,
 ) -> Result<String, String> {
     if let Some(home) = home {
         let _ = state.refresh(home, false);
@@ -104,7 +106,11 @@ fn command(
                 let names: Vec<_> = config.themes.iter().map(|t| t.name.as_str()).collect();
                 return Err(format!(
                     "unknown theme `{name}`; registered: {}",
-                    if names.is_empty() { "(none)".to_string() } else { names.join(", ") }
+                    if names.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        names.join(", ")
+                    }
                 ));
             };
             let source = ThemeSource {
@@ -112,7 +118,11 @@ fn command(
                 name: Some(name.clone()),
                 origin: None,
             };
-            activate_generated(home, state, &source, &theme.layer)?;
+            let layer = match &theme.source {
+                Some(locator) => load_registered_theme(locator, config_dir.ok_or("configuration directory unavailable")?)?,
+                None => theme.layer.clone(),
+            };
+            activate_generated(home, state, &source, &layer)?;
             Ok(format!("theme: {name}\n"))
         }
         [action, target] if action == "import" && target == "pywal" => {
@@ -130,11 +140,15 @@ fn command(
         [action, file] if action == "import" => {
             let home = require_home(home)?;
             let path = Path::new(file);
-            let text = fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
+            let text =
+                fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
             let (_, layer) = crate::theme_file::load_source(&text, path)?;
             let source = ThemeSource {
                 kind: "external".into(),
-                name: path.file_stem().and_then(|s| s.to_str()).map(str::to_string),
+                name: path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_string),
                 origin: Some(path.display().to_string()),
             };
             activate_generated(home, state, &source, &layer)?;
@@ -145,7 +159,10 @@ fn command(
             let path = Path::new(target);
             let source = ThemeSource {
                 kind: "external".into(),
-                name: path.file_stem().and_then(|s| s.to_str()).map(str::to_string),
+                name: path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_string),
                 origin: Some(path.display().to_string()),
             };
             let text = render_state(&source, &effective_layer(&config.theme, state.layer()));
@@ -154,6 +171,25 @@ fn command(
         }
         _ => Err(USAGE.into()),
     }
+}
+
+fn load_registered_theme(locator: &str, config_dir: &Path) -> Result<ThemeLayer, String> {
+    let Some((module, symbol)) = locator.split_once('#') else {
+        return Err(format!("invalid theme source `{locator}`"));
+    };
+    if module.split('/').any(|part| part.is_empty() || part == "." || part == ".." ||
+        !part.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'))
+        || symbol.is_empty()
+        || !symbol.bytes().next().is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+        || !symbol.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        return Err(format!("invalid theme source `{locator}`"));
+    }
+    let source = format!("import pkg {{ {symbol} as selectedTheme }} from \"{module}\";");
+    let mut session = spar::Engine::default().with_base_dir(config_dir).session();
+    session.eval(&source).map_err(|errors| errors.into_iter().map(|error| error.to_string()).collect::<Vec<_>>().join("; "))?;
+    let value = session.value("selectedTheme").ok_or("selected theme export is unavailable")?;
+    ThemeLayer::parse(value, "selectedTheme")
 }
 
 /// `(name, description, active)` for `default` and every registered theme.
@@ -208,8 +244,12 @@ pub(crate) fn status_rows(
 /// theme first, then the generated layer on top.
 fn effective_layer(config: &ThemeLayer, generated: &ThemeLayer) -> ThemeLayer {
     let mut layer = config.clone();
-    layer.palette.extend(generated.palette.iter().map(|(k, v)| (*k, *v)));
-    layer.roles.extend(generated.roles.iter().map(|(k, v)| (*k, v.clone())));
+    layer
+        .palette
+        .extend(generated.palette.iter().map(|(k, v)| (*k, *v)));
+    layer
+        .roles
+        .extend(generated.roles.iter().map(|(k, v)| (*k, v.clone())));
     layer
 }
 
@@ -319,7 +359,6 @@ pub(crate) fn write_theme_atomic(path: &Path, bytes: &[u8], force: bool) -> Resu
     write_result
 }
 
-
 pub(crate) fn render_state(source: &ThemeSource, layer: &ThemeLayer) -> String {
     let mut out = String::from(
         "// Written by sparsh. Delete it (theme set default) to return to your own theme.\nvar themeState: Record = {\n",
@@ -345,7 +384,8 @@ pub(crate) fn render_state(source: &ThemeSource, layer: &ThemeLayer) -> String {
         let roles: Vec<_> = ThemeRole::ALL
             .iter()
             .filter(|role| {
-                role.config_path().starts_with(&format!("{group}.")) && layer.roles.contains_key(role)
+                role.config_path().starts_with(&format!("{group}."))
+                    && layer.roles.contains_key(role)
             })
             .collect();
         if roles.is_empty() {
@@ -418,7 +458,6 @@ fn theme_color_text(color: ThemeColor) -> String {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -427,16 +466,19 @@ mod tests {
     fn registry() -> SparshConfig {
         let mut config = SparshConfig::default();
         let mut gruv = ThemeLayer::default();
-        gruv.palette.insert(PaletteKey::Accent, ColorSpec::Rgb(0xfa, 0xbd, 0x2f));
+        gruv.palette
+            .insert(PaletteKey::Accent, ColorSpec::Rgb(0xfa, 0xbd, 0x2f));
         config.themes.push(crate::ThemeKindConfig {
             name: "gruvbox".into(),
             description: Some("warm".into()),
             layer: gruv,
+            source: None,
         });
         config.themes.push(crate::ThemeKindConfig {
             name: "royal".into(),
             description: None,
             layer: ThemeLayer::default(),
+            source: None,
         });
         config
     }
@@ -448,7 +490,7 @@ mod tests {
         home: &Path,
     ) -> Result<String, String> {
         let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-        command(&args, state, config, Some(home))
+        command(&args, state, config, Some(home), Some(home))
     }
 
     #[test]
@@ -457,9 +499,15 @@ mod tests {
         let mut state = ThemeFileState::default();
         let out = run_args(&["set", "gruvbox"], &mut state, &registry(), home.path()).unwrap();
         assert_eq!(out, "theme: gruvbox\n");
-        assert_eq!(state.layer().palette[&PaletteKey::Accent], ColorSpec::Rgb(0xfa, 0xbd, 0x2f));
+        assert_eq!(
+            state.layer().palette[&PaletteKey::Accent],
+            ColorSpec::Rgb(0xfa, 0xbd, 0x2f)
+        );
         let source = state.source().unwrap();
-        assert_eq!((source.kind.as_str(), source.name.as_deref()), ("registered", Some("gruvbox")));
+        assert_eq!(
+            (source.kind.as_str(), source.name.as_deref()),
+            ("registered", Some("gruvbox"))
+        );
     }
 
     #[test]
@@ -468,7 +516,9 @@ mod tests {
         let mut state = ThemeFileState::default();
         let error = run_args(&["set", "nope"], &mut state, &registry(), home.path()).unwrap_err();
         assert!(
-            error.contains("unknown theme `nope`") && error.contains("gruvbox") && error.contains("royal"),
+            error.contains("unknown theme `nope`")
+                && error.contains("gruvbox")
+                && error.contains("royal"),
             "{error}"
         );
     }
@@ -494,11 +544,22 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let mut state = ThemeFileState::default();
         let config = registry();
-        assert!(run_args(&[], &mut state, &config, home.path()).unwrap().starts_with("theme\tdefault\nsource\tdefault\n"));
+        assert!(run_args(&[], &mut state, &config, home.path())
+            .unwrap()
+            .starts_with("theme\tdefault\nsource\tdefault\n"));
         run_args(&["set", "gruvbox"], &mut state, &config, home.path()).unwrap();
         let out = run_args(&[], &mut state, &config, home.path()).unwrap();
-        assert!(out.starts_with("theme\tgruvbox\nsource\tregistered\n"), "{out}");
-        run_args(&["set", "--accent", "#ff6ac1"], &mut state, &config, home.path()).unwrap();
+        assert!(
+            out.starts_with("theme\tgruvbox\nsource\tregistered\n"),
+            "{out}"
+        );
+        run_args(
+            &["set", "--accent", "#ff6ac1"],
+            &mut state,
+            &config,
+            home.path(),
+        )
+        .unwrap();
         let out = run_args(&[], &mut state, &config, home.path()).unwrap();
         assert!(out.contains("source\taccent\norigin\t#ff6ac1\n"), "{out}");
     }
@@ -516,7 +577,10 @@ mod tests {
         run_args(&["set", "default"], &mut state, &registry(), home.path()).unwrap();
         assert!(!ThemeFileState::path(home.path()).exists());
         assert!(ThemeFileState::path(home.path()).ends_with("theme.generated.spar"));
-        assert_eq!(fs::read_to_string(modules.join("theme.spar")).unwrap(), "// mine\n");
+        assert_eq!(
+            fs::read_to_string(modules.join("theme.spar")).unwrap(),
+            "// mine\n"
+        );
         assert!(state.source().is_none());
     }
 
@@ -527,10 +591,25 @@ mod tests {
         let config = registry();
         run_args(&["set", "gruvbox"], &mut state, &config, home.path()).unwrap();
         let file = home.path().join("mine.spar");
-        run_args(&["export", file.to_str().unwrap()], &mut state, &config, home.path()).unwrap();
+        run_args(
+            &["export", file.to_str().unwrap()],
+            &mut state,
+            &config,
+            home.path(),
+        )
+        .unwrap();
         run_args(&["set", "default"], &mut state, &config, home.path()).unwrap();
-        run_args(&["import", file.to_str().unwrap()], &mut state, &config, home.path()).unwrap();
-        assert_eq!(state.layer().palette[&PaletteKey::Accent], ColorSpec::Rgb(0xfa, 0xbd, 0x2f));
+        run_args(
+            &["import", file.to_str().unwrap()],
+            &mut state,
+            &config,
+            home.path(),
+        )
+        .unwrap();
+        assert_eq!(
+            state.layer().palette[&PaletteKey::Accent],
+            ColorSpec::Rgb(0xfa, 0xbd, 0x2f)
+        );
         let source = state.source().unwrap();
         assert_eq!(source.kind, "external");
         assert_eq!(source.name.as_deref(), Some("mine"));
@@ -539,7 +618,9 @@ mod tests {
     #[test]
     fn rendered_state_round_trips_through_the_loader() {
         let mut layer = ThemeLayer::default();
-        layer.palette.insert(PaletteKey::Accent, ColorSpec::Rgb(1, 2, 3));
+        layer
+            .palette
+            .insert(PaletteKey::Accent, ColorSpec::Rgb(1, 2, 3));
         layer.roles.insert(
             ThemeRole::Cwd,
             ThemeStyleSpec {
@@ -554,11 +635,9 @@ mod tests {
             origin: Some("/tmp/a \"b\".png".into()),
         };
         let text = render_state(&source, &layer);
-        let (back_source, back_layer) = crate::theme_file::load_source(
-            &text,
-            Path::new("/tmp/x/theme.generated.spar"),
-        )
-        .unwrap();
+        let (back_source, back_layer) =
+            crate::theme_file::load_source(&text, Path::new("/tmp/x/theme.generated.spar"))
+                .unwrap();
         assert_eq!(back_source, source);
         assert_eq!(back_layer, layer);
     }

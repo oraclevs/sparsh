@@ -6,10 +6,10 @@ use std::process::{Command, Stdio};
 
 use crate::builtin::{BuiltinError, BuiltinOutput, BuiltinRegistry};
 use crate::dispatch::{classify, Dispatch};
-use spar::repl_split::ReplKind;
 use crate::execute::execute_plan;
 use crate::resolver::find_external;
 use crate::services::ShellServices;
+use spar::repl_split::ReplKind;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandKind {
@@ -253,8 +253,57 @@ fn configure_terminal_session(session: &mut spar::Session) {
     session.enable_data_prelude();
 }
 
+fn compiled_source_inputs(root: &Path) -> Result<Vec<PathBuf>, String> {
+    fn collect(dir: &Path, files: &mut Vec<PathBuf>) -> Result<(), String> {
+        if !dir.is_dir() { return Ok(()); }
+        for entry in std::fs::read_dir(dir).map_err(|error| format!("{}: {error}", dir.display()))? {
+            let entry = entry.map_err(|error| error.to_string())?;
+            let path = entry.path();
+            let ty = entry.file_type().map_err(|error| error.to_string())?;
+            if ty.is_dir() { collect(&path, files)?; }
+            else if ty.is_file() && path.extension().is_some_and(|ext| ext == "spar") { files.push(path); }
+        }
+        Ok(())
+    }
+    let mut files = Vec::new();
+    collect(&root.join("src"), &mut files)?;
+    let lock = root.join("spar.package.lock.spar");
+    if lock.is_file() {
+        let manifest = spar::package::Lockfile::read(&lock)
+            .map_err(|error| format!("{}: {error}", lock.display()))?;
+        for package in manifest.packages.values() {
+            if let spar::package::LockedSource::Path { path } = &package.source {
+                collect(&root.join(path).join("src"), &mut files)?;
+            }
+        }
+    }
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
+fn compiled_required_inputs(root: &Path) -> Vec<PathBuf> {
+    let mut inputs = Vec::new();
+    if let Ok(binary) = std::env::current_exe() { inputs.push(binary); }
+    let lock = root.join("spar.package.lock.spar");
+    if lock.is_file() { inputs.push(lock); }
+    inputs
+}
+
+struct BaseSession {
+    session: spar::Session,
+    config: crate::SparshConfig,
+    program: Option<std::sync::Arc<spar::CompiledProgram>>,
+    value: Option<spar::Value>,
+    cache_status: String,
+    publication: Option<(PathBuf, Vec<PathBuf>, crate::compiled_config::Artifacts)>,
+}
+
 pub struct ShellSession {
     spar: spar::Session,
+    compiled_config_program: Option<std::sync::Arc<spar::CompiledProgram>>,
+    compiled_config_value: Option<spar::Value>,
+    config_cache_status: String,
     builtins: BuiltinRegistry,
     services: ShellServices,
     mode: SessionMode,
@@ -262,6 +311,7 @@ pub struct ShellSession {
     last_status: i32,
     config: crate::SparshConfig,
     config_generation: u64,
+    startup_attempted: bool,
     theme_state: crate::ThemeFileState,
     interactive_source: String,
     /// `repo` is open: the buffer redeclares the session, so the editor must not
@@ -300,6 +350,9 @@ impl ShellSession {
         register_deferred_builtins();
         Ok(Self {
             spar: spar::Engine::default().session(),
+            compiled_config_program: None,
+            compiled_config_value: None,
+            config_cache_status: "not loaded".into(),
             builtins: BuiltinRegistry::new(),
             services: ShellServices::from_process()
                 .map_err(|message| ShellError::Process { message, status: 1 })?,
@@ -308,6 +361,7 @@ impl ShellSession {
             last_status: 0,
             config: crate::SparshConfig::default(),
             config_generation: 0,
+            startup_attempted: false,
             theme_state: crate::ThemeFileState::default(),
             interactive_source: String::new(),
             repo_editing: false,
@@ -321,6 +375,26 @@ impl ShellSession {
         let mut session = Self::try_new()?;
         session.mode = SessionMode::InteractiveTty;
         configure_terminal_session(&mut session.spar);
+        if let Some(home) = session.services.environment.get("HOME") {
+            let root = PathBuf::from(home).join(".sparsh/.compiled/man");
+            let old = session
+                .services
+                .environment
+                .get("MANPATH")
+                .map(|value| value.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if !old.split(':').any(|entry| entry == root.to_string_lossy()) {
+                let suffix = if old.is_empty() {
+                    ":".to_string()
+                } else {
+                    format!(":{old}")
+                };
+                session
+                    .services
+                    .environment
+                    .set_os("MANPATH", format!("{}{suffix}", root.display()));
+            }
+        }
         let cwd = session.services.directories.current().to_path_buf();
         let executable = session
             .services
@@ -385,7 +459,9 @@ impl ShellSession {
             spar::InteractivePreviewResult::RuntimeValue(mut preview)
                 if matches!(preview.value, spar::Value::Result(_)) =>
             {
-                let spar::Value::Result(inner) = preview.value.clone() else { unreachable!() };
+                let spar::Value::Result(inner) = preview.value.clone() else {
+                    unreachable!()
+                };
                 match inner {
                     Ok(ok) if ok.quiet => spar::InteractivePreviewResult::Empty,
                     Ok(ok) => {
@@ -404,19 +480,22 @@ impl ShellSession {
                     }
                 }
             }
-            spar::InteractivePreviewResult::Value(spar::ConfigValue::Result(inner)) => match inner {
-                Ok(value) => spar::InteractivePreviewResult::Value(*value),
-                Err(error) => {
-                    let message = format!("{}\n", spar::Value::from_config(*error).render_display());
-                    eprint!("{message}");
-                    self.last_status = 1;
-                    return Ok(ShellResult::Builtin(crate::BuiltinOutput {
-                        stdout: Vec::new(),
-                        stderr: message.into_bytes(),
-                        status: 1,
-                    }));
+            spar::InteractivePreviewResult::Value(spar::ConfigValue::Result(inner)) => {
+                match inner {
+                    Ok(value) => spar::InteractivePreviewResult::Value(*value),
+                    Err(error) => {
+                        let message =
+                            format!("{}\n", spar::Value::from_config(*error).render_display());
+                        eprint!("{message}");
+                        self.last_status = 1;
+                        return Ok(ShellResult::Builtin(crate::BuiltinOutput {
+                            stdout: Vec::new(),
+                            stderr: message.into_bytes(),
+                            status: 1,
+                        }));
+                    }
                 }
-            },
+            }
             other => other,
         };
         let result = match result {
@@ -492,7 +571,11 @@ impl ShellSession {
             return self.finish_submission(result);
         }
         if self.mode == SessionMode::InteractiveTty {
-            let words: Vec<&str> = input.trim().trim_end_matches(';').split_whitespace().collect();
+            let words: Vec<&str> = input
+                .trim()
+                .trim_end_matches(';')
+                .split_whitespace()
+                .collect();
             if let ["help", name] = words.as_slice() {
                 if self.services.aliases.get("help").is_none() {
                     if let Some(page) = crate::help_page(name, &self.builtins) {
@@ -517,14 +600,23 @@ impl ShellSession {
         }
         // `z --list` is a table like `ls`; non-interactive runs get the plain text.
         if self.mode == SessionMode::InteractiveTty
-            && input.trim().trim_end_matches(';').split_whitespace().collect::<Vec<_>>() == ["z", "--list"]
+            && input
+                .trim()
+                .trim_end_matches(';')
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                == ["z", "--list"]
         {
             if let Some(history) = self.services.history.clone() {
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |elapsed| elapsed.as_secs());
-                let visits = history.directories().map_err(|message| ShellError::Process { message, status: 1 })?;
-                let aliases = history.dir_aliases().map_err(|message| ShellError::Process { message, status: 1 })?;
+                let visits = history
+                    .directories()
+                    .map_err(|message| ShellError::Process { message, status: 1 })?;
+                let aliases = history
+                    .dir_aliases()
+                    .map_err(|message| ShellError::Process { message, status: 1 })?;
                 let result = match crate::zdir::listing_table(&visits, &aliases, now) {
                     Ok(value) => ShellResult::Structured(spar::InteractiveRuntimeValue {
                         value,
@@ -592,9 +684,10 @@ impl ShellSession {
             // would print values (and secrets) the caller never asked to see.
             // Use `println` to show something. `_` still holds the value.
             if crate::function_pipeline::split_top_level_pipeline(call).len() == 1
-                && self.spar.function_return_type(name).is_some_and(|ty| {
-                    !matches!(ty, spar::ast::SparType::Shell)
-                })
+                && self
+                    .spar
+                    .function_return_type(name)
+                    .is_some_and(|ty| !matches!(ty, spar::ast::SparType::Shell))
             {
                 let result = match self.submit_spar(input.trim())? {
                     ShellResult::Value(_) | ShellResult::Structured(_) => ShellResult::Empty,
@@ -680,20 +773,33 @@ impl ShellSession {
                     .expect("dispatch verified the variable exists")
                     .clone(),
             )),
-            Dispatch::Command(command) => self
-                .spar
-                .eval_shell_plan_with_context(command, &cwd, &environment, Some(self.last_status))
-                .map_err(|errors| ShellError::from_spar(errors, command))
-                .and_then(|plan| {
-                    crate::execute::execute_plan_with_input(
-                        &plan,
-                        &self.builtins,
-                        &mut self.services,
-                        self.last_status,
-                        self.mode,
-                        heredoc_input,
-                    )
-                }),
+            Dispatch::Command(command) => {
+                let literal = if command.contains(['$', '\\']) {
+                    None
+                } else {
+                    spar::parse_shell_plan(command).ok()
+                };
+                let plan = match literal {
+                    Some(plan) => Ok(plan),
+                    None => self.spar.eval_shell_plan_with_context(
+                        command,
+                        &cwd,
+                        &environment,
+                        Some(self.last_status),
+                    ),
+                };
+                plan.map_err(|errors| ShellError::from_spar(errors, command))
+                    .and_then(|plan| {
+                        crate::execute::execute_plan_with_input(
+                            &plan,
+                            &self.builtins,
+                            &mut self.services,
+                            self.last_status,
+                            self.mode,
+                            heredoc_input,
+                        )
+                    })
+            }
         };
 
         self.finish_submission(result)
@@ -726,14 +832,37 @@ impl ShellSession {
         sink: &mut dyn FnMut(&StatementOutcome),
         script: bool,
     ) -> Result<ShellResult, ShellError> {
+        let profile = std::env::var_os("SPARSH_PROMPT_PROFILE").is_some();
+        let submit_started = std::time::Instant::now();
         self.poll_jobs()?;
+        let poll_done = std::time::Instant::now();
+        if profile {
+            eprintln!(
+                "PROFILE poll_jobs={:?}",
+                poll_done.duration_since(submit_started)
+            );
+        }
         // Heredocs and line continuations span lines on purpose; keep them
         // as one statement.
         if input.trim().is_empty() || input.contains("<<") || input.contains("\\\n") {
             return self.submit_statement(input, None);
         }
         let names = self.split_names(input);
+        let names_done = std::time::Instant::now();
+        if profile {
+            eprintln!(
+                "PROFILE split_names={:?} names={}",
+                names_done.duration_since(poll_done),
+                names.len()
+            );
+        }
         let statements = spar::repl_split::split_statements(input, &names);
+        if profile {
+            eprintln!(
+                "PROFILE split_statements={:?}",
+                std::time::Instant::now().duration_since(names_done)
+            );
+        }
         if statements.is_empty() {
             return self.submit_statement(input, None);
         }
@@ -772,9 +901,17 @@ impl ShellSession {
                     statement.inserted.clone(),
                 ),
             };
+            let statement_started = std::time::Instant::now();
             let result = self
                 .submit_statement(&text, Some(kind))
                 .map_err(|error| remap_error(error, &text, &inserted, start, input));
+            if profile {
+                eprintln!(
+                    "PROFILE statement={:?} kind={:?}",
+                    statement_started.elapsed(),
+                    kind
+                );
+            }
             let stop = matches!(
                 &result,
                 Ok(ShellResult::Exit(_)) | Ok(ShellResult::EditorMode(_))
@@ -854,7 +991,7 @@ impl ShellSession {
                 let output = self.run_theme_command(&args)?;
                 self.last_status = output.status;
                 Ok(ShellResult::Builtin(output))
-            },
+            }
             Ok(ShellResult::ReloadConfig) => {
                 self.reload_config()?;
                 self.last_status = 0;
@@ -1217,15 +1354,30 @@ impl ShellSession {
         Some(self.submit_spar(&format!("_ |> {stages}")))
     }
 
+    pub fn compiled_config_status(&self) -> String {
+        let root = self.services.environment.get("HOME").map(PathBuf::from)
+            .map(|home| home.join(".sparsh"));
+        match root {
+            Some(root) => format!(
+                "config project root: {}\ncompiled directory: {}\ncache: {}\n",
+                root.display(), root.join(".compiled").display(), self.config_cache_status,
+            ),
+            None => format!("cache: {}\n", self.config_cache_status),
+        }
+    }
+
     pub fn take_config_notices(&mut self) -> Vec<String> {
         std::mem::take(&mut self.config_notices)
     }
 
     pub fn reload_config(&mut self) -> Result<(), ShellError> {
         let interactive = self.interactive_source.clone();
-        self.rebuild_spar(&interactive, true)?;
+        let explicit = self.config_generation > 0;
+        self.rebuild_spar(&interactive, true, explicit)?;
         if let Some(notice) = self.refresh_theme(true).notice {
-            return Err(ShellError::Config(crate::ConfigLoadError::Invalid(format!("theme: {notice}"))));
+            return Err(ShellError::Config(crate::ConfigLoadError::Invalid(
+                format!("theme: {notice}"),
+            )));
         }
         Ok(())
     }
@@ -1240,7 +1392,10 @@ impl ShellSession {
         // Against the config-only base, the buffer's own declarations cannot
         // collide with themselves; without it, drop the redeclaration messages.
         let checker = self.repo_base.as_ref().unwrap_or(&self.spar);
-        let mut errors = checker.check_interactive_fragment(source, None).err().unwrap_or_default();
+        let mut errors = checker
+            .check_interactive_fragment(source, None)
+            .err()
+            .unwrap_or_default();
         if self.repo_base.is_none() {
             errors.retain(|error| !is_redeclaration(error));
         }
@@ -1264,7 +1419,7 @@ impl ShellSession {
         self.repo_editing = editing;
         self.repo_base = if editing {
             // A failure here only means diagnostics fall back to filtering.
-            self.base_session().ok().map(|(session, _)| session)
+            self.base_session(false).ok().map(|base| base.session)
         } else {
             None
         };
@@ -1281,7 +1436,10 @@ impl ShellSession {
     /// Replaces the session's declarations with `source` if the whole thing
     /// compiles together with the config; otherwise nothing changes and the
     /// compiler's diagnostics come back. Returns the names (added, removed).
-    pub fn apply_repo_source(&mut self, source: &str) -> Result<(Vec<String>, Vec<String>), ShellError> {
+    pub fn apply_repo_source(
+        &mut self,
+        source: &str,
+    ) -> Result<(Vec<String>, Vec<String>), ShellError> {
         let names = |session: &Self| -> std::collections::BTreeSet<String> {
             session
                 .spar
@@ -1291,7 +1449,7 @@ impl ShellSession {
                 .collect()
         };
         let before = names(self);
-        self.rebuild_spar(source, false)?;
+        self.rebuild_spar(source, false, false)?;
         self.interactive_source = source.trim().to_string();
         let after = names(self);
         Ok((
@@ -1302,55 +1460,121 @@ impl ShellSession {
 
     /// A fresh session with only the config evaluated: what the declarations in
     /// `repl` are compiled against.
-    fn base_session(&mut self) -> Result<(spar::Session, crate::SparshConfig), ShellError> {
+    fn base_session(&mut self, explicit: bool) -> Result<BaseSession, ShellError> {
         self.config_notices.clear();
+        let mut cache_status = "miss".to_string();
+        let mut publication = None;
         let store = crate::config_home::store_for(&self.services.environment);
         let mut package_root: Option<PathBuf> = None;
         if let Some(home) = self.services.environment.get("HOME").map(PathBuf::from) {
             match crate::config_home::prepare(&home, &store) {
-                Ok(crate::config_home::Prepared::LegacyKept { notice }) => {
-                    self.config_notices.push(notice);
-                }
+                Ok(crate::config_home::Prepared::LegacyKept { notice }) => self.config_notices.push(notice),
                 Ok(_) => package_root = Some(crate::config_home::root_for_home(&home)),
                 Err(error) => self.config_notices.push(error.to_string()),
             }
         }
-        let (source, base_dir) = match crate::config::config_path(&self.services.environment) {
-            Some(path) => {
-                let source = crate::config::read_source(&path).map_err(ShellError::Config)?;
-                let base = path
-                    .parent()
-                    .unwrap_or_else(|| Path::new("."))
-                    .to_path_buf();
-                (source, base)
-            }
-            None => (
-                String::new(),
-                self.services.directories.current().to_path_buf(),
-            ),
-        };
-        let mut engine = spar::Engine::default()
-            .with_base_dir(base_dir)
-            .with_package_command("pkg");
+        let path = crate::config::config_path(&self.services.environment);
+        let base_dir = path.as_deref().and_then(Path::parent)
+            .unwrap_or_else(|| self.services.directories.current()).to_path_buf();
+        let mut engine = spar::Engine::default().with_base_dir(base_dir).with_package_command("pkg");
         if let Some(root) = &package_root {
             match crate::config_home::locator_for(root, &store) {
                 Ok(Some(locator)) => engine = engine.with_locator(locator),
-                Ok(None) => {}
-                Err(message) => {
-                    return Err(ShellError::Config(crate::ConfigLoadError::Invalid(message)))
+                Ok(None) => {},
+                Err(message) => return Err(ShellError::Config(crate::ConfigLoadError::Invalid(message))),
+            }
+        }
+        let mut session = engine.session();
+        if let Some(root) = &package_root {
+            let required = compiled_required_inputs(root);
+            if !explicit {
+                match crate::compiled_config::load(root, &required) {
+                    Ok(Some(artifacts)) => {
+                        let restored = (|| -> Result<BaseSession, String> {
+                            session.restore_cache_bytes(&artifacts.session)?;
+                            let program = session.compiled_program_from_cache_bytes(&artifacts.program)?;
+                            let value = spar::Value::from_cache_bytes(&artifacts.config)?;
+                            let config = crate::config::config_from_runtime_value(value.clone())
+                                .map_err(|error| error.to_string())?;
+                            Ok(BaseSession { session, config, program: Some(program), value: Some(value), cache_status: "hit".into(), publication: None })
+                        })();
+                        match restored {
+                            Ok(base) => {
+                                return Ok(base);
+                            }
+                            Err(error) => self.config_notices.push(format!("compiled config unavailable: {error}")),
+                        }
+                        session = engine.session();
+                    }
+                    Ok(None) => {},
+                    Err(error) => self.config_notices.push(format!("compiled config unavailable: {error}")),
                 }
             }
         }
-        let mut candidate = engine.session();
-        let config = crate::config::evaluate_source_in_session(&mut candidate, &source)
+        let source = match path {
+            Some(path) => crate::config::read_source(&path).map_err(ShellError::Config)?,
+            None => String::new(),
+        };
+        let config = crate::config::evaluate_source_in_session(&mut session, &source)
             .map_err(ShellError::Config)?;
-        Ok((candidate, config))
+        let (program, value) = if session.function_names().any(|name| name == "configuration") {
+            let program = session.compile_committed().map_err(ShellError::Spar)?;
+            let value = crate::config::configuration_runtime_value(&program).map_err(ShellError::Config)?;
+            if let Some(root) = &package_root {
+                let artifacts = (|| -> Result<crate::compiled_config::Artifacts, String> {
+                    Ok(crate::compiled_config::Artifacts {
+                        program: program.to_cache_bytes()?,
+                        session: session.to_cache_bytes()?,
+                        config: value.to_cache_bytes()?,
+                    })
+                })();
+                match artifacts {
+                    Ok(artifacts) => {
+                        let mut dependencies = program.source_dependencies();
+                        if let Some(path) = crate::config::config_path(&self.services.environment) { dependencies.push(path); }
+                        for name in ["spar.package.spar", "spar.package.lock.spar"] {
+                            let path = root.join(name);
+                            if path.is_file() { dependencies.push(path); }
+                        }
+                        dependencies.extend(compiled_required_inputs(root));
+                        match compiled_source_inputs(root) {
+                            Ok(sources) => {
+                                dependencies.extend(sources);
+                                publication = Some((root.clone(), dependencies, artifacts));
+                            }
+                            Err(error) => self.config_notices.push(format!("compiled config not saved: {error}")),
+                        }
+                    }
+                    Err(error) => self.config_notices.push(format!("compiled config ineligible: {error}")),
+                }
+            }
+            cache_status = "compiled from source".into();
+            (Some(program), Some(value))
+        } else { (None, None) };
+        Ok(BaseSession { session, config, program, value, cache_status, publication })
     }
 
-    fn rebuild_spar(&mut self, interactive_source: &str, apply_config: bool) -> Result<(), ShellError> {
-        let (mut candidate, config) = self.base_session()?;
+    fn rebuild_spar(
+        &mut self,
+        interactive_source: &str,
+        apply_config: bool,
+        explicit: bool,
+    ) -> Result<(), ShellError> {
+        let BaseSession { mut session, mut config, program, value, cache_status, publication } = self.base_session(explicit)?;
+        if let Some(home) = self.services.environment.get("HOME") {
+            let managed = crate::abbreviation::load(Path::new(home))
+                .map_err(|message| ShellError::Config(crate::ConfigLoadError::Invalid(message)))?;
+            for abbreviation in managed {
+                config.abbreviations.retain(|item| item.name != abbreviation.name);
+                config.abbreviations.push(abbreviation);
+            }
+            config.validate().map_err(|message| ShellError::Config(crate::ConfigLoadError::Invalid(message)))?;
+        }
+        let candidate = &mut session;
         if !interactive_source.trim().is_empty() {
-            candidate.eval(interactive_source).map_err(ShellError::Spar)?;
+            candidate
+                .eval(interactive_source)
+                .map_err(ShellError::Spar)?;
         }
         if apply_config {
             self.services
@@ -1360,9 +1584,17 @@ impl ShellSession {
         // The replacement session must keep the terminal features, or a
         // config reload at startup silently turns them off.
         if self.mode == SessionMode::InteractiveTty {
-            configure_terminal_session(&mut candidate);
+            configure_terminal_session(candidate);
         }
-        self.spar = candidate;
+        if let Some((root, dependencies, artifacts)) = publication {
+            if let Err(error) = crate::compiled_config::publish(&root, &dependencies, &artifacts) {
+                self.config_notices.push(format!("compiled config not saved: {error}"));
+            }
+        }
+        self.spar = session;
+        self.compiled_config_program = program;
+        self.compiled_config_value = value;
+        self.config_cache_status = cache_status;
         if apply_config {
             self.config = config;
             self.config_generation = self.config_generation.wrapping_add(1);
@@ -1415,7 +1647,13 @@ impl ShellSession {
         let output = crate::function_pipeline::shell_result_runtime_output(value)?;
         if !output.stderr.is_empty() {
             use std::io::Write;
-            std::io::stderr().lock().write_all(&output.stderr).map_err(|error| ShellError::Process { message: error.to_string(), status: 1 })?;
+            std::io::stderr()
+                .lock()
+                .write_all(&output.stderr)
+                .map_err(|error| ShellError::Process {
+                    message: error.to_string(),
+                    status: 1,
+                })?;
         }
         if let (Some(capture), 0) = (capture, output.status) {
             return Ok(ShellResult::Structured(capture));
@@ -1434,7 +1672,10 @@ impl ShellSession {
     fn builtin_table(&mut self, input: &str) -> Option<Result<spar::Value, String>> {
         use crate::builtin_tables::{number, optional_text, table, text, when, Row};
         let line = input.trim().trim_end_matches(';').trim();
-        if line.split_whitespace().any(crate::listing::word_has_shell_syntax) {
+        if line
+            .split_whitespace()
+            .any(crate::listing::word_has_shell_syntax)
+        {
             return None;
         }
         let words: Vec<&str> = line.split_whitespace().collect();
@@ -1462,7 +1703,9 @@ impl ShellSession {
                 self.services
                     .aliases
                     .iter()
-                    .map(|(alias, words)| vec![("name", text(alias)), ("command", text(words.join(" ")))])
+                    .map(|(alias, words)| {
+                        vec![("name", text(alias)), ("command", text(words.join(" ")))]
+                    })
                     .collect(),
                 &["name", "command"],
             ),
@@ -1479,7 +1722,11 @@ impl ShellSession {
                                 crate::job::JobState::Stopped => "Stopped".to_string(),
                                 crate::job::JobState::Done(code) => format!("Done({code})"),
                             };
-                            vec![("id", number(job.id.0 as usize)), ("state", text(state)), ("command", text(job.command_text))]
+                            vec![
+                                ("id", number(job.id.0 as usize)),
+                                ("state", text(state)),
+                                ("command", text(job.command_text)),
+                            ]
                         })
                         .collect(),
                     &["id", "state", "command"],
@@ -1490,9 +1737,11 @@ impl ShellSession {
                 let records = match rest {
                     [] => history.records(None),
                     [count] => history.records(Some(count.parse::<usize>().ok()?)),
-                    ["--search", query] => history
-                        .records(None)
-                        .map(|all| all.into_iter().filter(|record| record.command.contains(query)).collect()),
+                    ["--search", query] => history.records(None).map(|all| {
+                        all.into_iter()
+                            .filter(|record| record.command.contains(query))
+                            .collect()
+                    }),
                     _ => return None,
                 };
                 (
@@ -1533,7 +1782,9 @@ impl ShellSession {
                 (
                     crate::theme_command::status_rows(&self.theme_state, &self.config)
                         .into_iter()
-                        .map(|(property, value)| vec![("property", text(property)), ("value", text(value))])
+                        .map(|(property, value)| {
+                            vec![("property", text(property)), ("value", text(value))]
+                        })
                         .collect(),
                     &["property", "value"],
                 )
@@ -1558,7 +1809,12 @@ impl ShellSession {
                 self.services
                     .resolver
                     .entries()
-                    .map(|(command, path)| vec![("command", text(command)), ("path", text(path.to_string_lossy()))])
+                    .map(|(command, path)| {
+                        vec![
+                            ("command", text(command)),
+                            ("path", text(path.to_string_lossy())),
+                        ]
+                    })
                     .collect(),
                 &["command", "path"],
             ),
@@ -1568,11 +1824,19 @@ impl ShellSession {
                     .environment
                     .snapshot()
                     .into_iter()
-                    .map(|(name, value)| (name.to_string_lossy().into_owned(), value.to_string_lossy().into_owned()))
+                    .map(|(name, value)| {
+                        (
+                            name.to_string_lossy().into_owned(),
+                            value.to_string_lossy().into_owned(),
+                        )
+                    })
                     .collect();
                 variables.sort();
                 (
-                    variables.into_iter().map(|(name, value)| vec![("name", text(name)), ("value", text(value))]).collect(),
+                    variables
+                        .into_iter()
+                        .map(|(name, value)| vec![("name", text(name)), ("value", text(value))])
+                        .collect(),
                     &["name", "value"],
                 )
             }
@@ -1596,6 +1860,10 @@ impl ShellSession {
     }
 
     pub fn run_startup_hook(&mut self) -> Result<ShellResult, ShellError> {
+        if self.startup_attempted {
+            return Ok(ShellResult::Empty);
+        }
+        self.startup_attempted = true;
         if !self.spar.has_function("startup") {
             return Ok(ShellResult::Empty);
         }
@@ -1635,6 +1903,14 @@ impl ShellSession {
         &self.config.prompt
     }
 
+    pub fn environment_snapshot(&self) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+        self.services.environment.snapshot()
+    }
+
+    pub fn abbreviations(&self) -> &[crate::Abbreviation] {
+        &self.config.abbreviations
+    }
+
     pub fn keybindings(&self) -> &[crate::KeybindingConfig] {
         &self.config.keybindings
     }
@@ -1655,12 +1931,31 @@ impl ShellSession {
         &self.config.prompt_issues
     }
 
+    /// Compile the current SPA declarations and load their optional native prompt.
+    pub fn load_native_prompt(&self) -> Result<Option<crate::NativePromptEngine>, String> {
+        if let (Some(program), Some(value)) = (&self.compiled_config_program, &self.compiled_config_value) {
+            crate::NativePromptEngine::load_compiled_configuration(std::sync::Arc::clone(program), value)
+        } else if self.spar.function_names().any(|name| name == "configuration") {
+            crate::NativePromptEngine::load_from_configuration(&self.spar)
+        } else {
+            match self.config.prompt.native_factory.as_deref() {
+                Some(factory) => crate::NativePromptEngine::load_named(&self.spar, factory),
+                None => crate::NativePromptEngine::load(&self.spar),
+            }
+        }
+    }
+
     pub fn config_generation(&self) -> u64 {
         self.config_generation
     }
 
     pub fn refresh_theme(&mut self, force: bool) -> crate::ThemeRefresh {
-        let Some(home) = self.services.environment.get("HOME").map(std::path::PathBuf::from) else {
+        let Some(home) = self
+            .services
+            .environment
+            .get("HOME")
+            .map(std::path::PathBuf::from)
+        else {
             return crate::ThemeRefresh::default();
         };
         self.theme_state.refresh(&home, force)
@@ -1668,7 +1963,15 @@ impl ShellSession {
 
     pub fn run_theme_command(&mut self, args: &[String]) -> Result<BuiltinOutput, ShellError> {
         let home = self.services.environment.get("HOME").map(PathBuf::from);
-        crate::theme_command::run(args, &mut self.theme_state, &self.config, home.as_deref())
+        let config_dir = crate::config::config_path(&self.services.environment)
+            .and_then(|path| path.parent().map(Path::to_path_buf));
+        crate::theme_command::run(
+            args,
+            &mut self.theme_state,
+            &self.config,
+            home.as_deref(),
+            config_dir.as_deref(),
+        )
     }
 
     pub fn theme_generation(&self) -> u64 {
@@ -1693,12 +1996,18 @@ impl ShellSession {
             .metadata()
             .map(|metadata| (metadata.name.to_string(), metadata.description.to_string()))
             .collect::<BTreeMap<_, _>>();
-        let aliases = self
+        let mut aliases = self
             .services
             .aliases
             .names()
             .map(str::to_string)
             .collect::<BTreeSet<_>>();
+        aliases.extend(
+            self.config
+                .abbreviations
+                .iter()
+                .map(|item| item.name.clone()),
+        );
         let executables = self.services.path.executable_names(&cwd);
         let spar_identifiers = self
             .spar
@@ -1750,6 +2059,13 @@ impl ShellSession {
             home: self.services.environment.get("HOME").map(PathBuf::from),
             builtins,
             aliases,
+            environment_names: self
+                .services
+                .environment
+                .snapshot()
+                .into_iter()
+                .filter_map(|(name, _)| name.into_string().ok())
+                .collect(),
             executables,
             spar_identifiers,
             spar_functions,
@@ -1760,6 +2076,9 @@ impl ShellSession {
                 .iter()
                 .map(|theme| (theme.name.clone(), theme.description.clone()))
                 .collect(),
+            prompt_profile_names: Vec::new(),
+            prompt_theme_names: Vec::new(),
+            prompt_module_names: Vec::new(),
         }
     }
 
@@ -1792,11 +2111,7 @@ impl ShellSession {
             cwd: self.services.directories.current().to_path_buf(),
             home: self.services.environment.get("HOME").map(PathBuf::from),
             path: self.services.path.directories().to_vec(),
-            builtins: self
-                .builtins
-                .names()
-                .into_iter()
-                .collect(),
+            builtins: self.builtins.names().into_iter().collect(),
             aliases: self.services.aliases.names().map(str::to_string).collect(),
             functions: self.spar.function_names().map(str::to_string).collect(),
             environment: self
@@ -2013,11 +2328,20 @@ fn remap_error(
     start: usize,
     submission: &str,
 ) -> ShellError {
-    let ShellError::SparSource { mut errors, source, filename } = error else {
+    let ShellError::SparSource {
+        mut errors,
+        source,
+        filename,
+    } = error
+    else {
         return error;
     };
     let Some(base) = passed.find(&source) else {
-        return ShellError::SparSource { errors, source, filename };
+        return ShellError::SparSource {
+            errors,
+            source,
+            filename,
+        };
     };
     for error in &mut errors {
         let span = error.span_mut();
@@ -2056,21 +2380,56 @@ mod tests {
     use crate::PROCESS_STATE;
 
     #[test]
+    fn interactive_session_exposes_generated_manuals() {
+        let session = ShellSession::try_new_interactive().unwrap();
+        let home = session.services.environment.get("HOME").unwrap();
+        let expected = PathBuf::from(home).join(".sparsh/.compiled/man");
+        let manpath = session.services.environment.get("MANPATH").unwrap();
+        assert!(manpath
+            .to_string_lossy()
+            .split(':')
+            .any(|part| part == expected.to_string_lossy()));
+    }
+
+    #[test]
+    fn abbreviation_builtin_reloads_managed_spa_into_editor_config() {
+        let home = tempfile::tempdir().unwrap();
+        let mut session = ShellSession::new();
+        session.services.environment = crate::environment::EnvironmentService::from_pairs([(
+            "HOME",
+            home.path().display().to_string(),
+        )]);
+        session.reload_config().unwrap();
+        session.submit("abbr add gs 'echo hi'").unwrap();
+        assert_eq!(session.abbreviations()[0].name, "gs");
+        assert_eq!(session.abbreviations()[0].expansion, "echo hi");
+    }
+
+    #[test]
     fn session_refreshes_theme_without_touching_config_generation() {
         let home = tempfile::tempdir().unwrap();
         let source_dir = home.path().join(".sparsh/src");
         std::fs::create_dir_all(&source_dir).unwrap();
-        std::fs::write(source_dir.join("sparsh-types.spar"), include_str!("../../../examples/sparsh-types.spar")).unwrap();
-        std::fs::write(source_dir.join("theme.generated.spar"), r##"var themeState: Record = { source: { kind: "external"; }; theme: { palette: { accent: "#112233"; }; }; };"##).unwrap();
+        std::fs::write(
+            source_dir.join("sparsh-types.spar"),
+            include_str!("../../../examples/sparsh-types.spar"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(source_dir.join(".generated")).unwrap();
+        std::fs::write(source_dir.join(".generated/theme.generated.spar"), r##"var themeState: Record = { source: { kind: "external"; }; theme: { palette: { accent: "#112233"; }; }; };"##).unwrap();
         let mut session = ShellSession::new();
-        session.services.environment = crate::environment::EnvironmentService::from_pairs([
-            ("HOME".to_string(), home.path().display().to_string()),
-        ]);
+        session.services.environment = crate::environment::EnvironmentService::from_pairs([(
+            "HOME".to_string(),
+            home.path().display().to_string(),
+        )]);
         let config_generation = session.config_generation();
         assert!(session.refresh_theme(false).changed);
         assert_eq!(session.theme_generation(), 1);
         assert_eq!(session.config_generation(), config_generation);
-        assert_eq!(session.theme_file_layer().palette[&crate::PaletteKey::Accent], crate::ColorSpec::Rgb(0x11, 0x22, 0x33));
+        assert_eq!(
+            session.theme_file_layer().palette[&crate::PaletteKey::Accent],
+            crate::ColorSpec::Rgb(0x11, 0x22, 0x33)
+        );
         assert!(session.config_theme_layer().palette.is_empty());
     }
 
@@ -2079,12 +2438,22 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let source_dir = home.path().join(".sparsh/src");
         std::fs::create_dir_all(&source_dir).unwrap();
-        std::fs::write(source_dir.join("sparsh-types.spar"), include_str!("../../../examples/sparsh-types.spar")).unwrap();
-        std::fs::write(source_dir.join("theme.generated.spar"), "struct Theme {").unwrap();
+        std::fs::write(
+            source_dir.join("sparsh-types.spar"),
+            include_str!("../../../examples/sparsh-types.spar"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(source_dir.join(".generated")).unwrap();
+        std::fs::write(
+            source_dir.join(".generated/theme.generated.spar"),
+            "struct Theme {",
+        )
+        .unwrap();
         let mut session = ShellSession::new();
-        session.services.environment = crate::environment::EnvironmentService::from_pairs([
-            ("HOME".to_string(), home.path().display().to_string()),
-        ]);
+        session.services.environment = crate::environment::EnvironmentService::from_pairs([(
+            "HOME".to_string(),
+            home.path().display().to_string(),
+        )]);
         assert!(session.refresh_theme(false).notice.is_some());
         assert!(session.refresh_theme(false).notice.is_none());
         let error = session.reload_config().unwrap_err().to_string();
@@ -2170,17 +2539,29 @@ mod tests {
             let mut dirs = self.dirs.lock().map_err(|_| "history lock poisoned")?;
             match dirs.iter_mut().find(|visit| visit.path == path) {
                 Some(visit) => visit.count += 1,
-                None => dirs.push(crate::DirVisit { path: path.to_path_buf(), count: 1, last: 0 }),
+                None => dirs.push(crate::DirVisit {
+                    path: path.to_path_buf(),
+                    count: 1,
+                    last: 0,
+                }),
             }
             Ok(())
         }
 
         fn directories(&self) -> Result<Vec<crate::DirVisit>, String> {
-            Ok(self.dirs.lock().map_err(|_| "history lock poisoned")?.clone())
+            Ok(self
+                .dirs
+                .lock()
+                .map_err(|_| "history lock poisoned")?
+                .clone())
         }
 
         fn dir_aliases(&self) -> Result<Vec<crate::DirAlias>, String> {
-            Ok(self.aliases.lock().map_err(|_| "history lock poisoned")?.clone())
+            Ok(self
+                .aliases
+                .lock()
+                .map_err(|_| "history lock poisoned")?
+                .clone())
         }
 
         fn set_dir_alias(&self, name: &str, path: &Path) -> Result<(), String> {
@@ -2214,6 +2595,7 @@ mod tests {
 
     #[test]
     fn startup_function_is_the_single_startup_hook_and_runs_in_the_live_session() {
+        let _cwd = CwdGuard::capture();
         let directory = tempfile::tempdir().unwrap();
         let mut session = ShellSession::new();
         let source = format!(
@@ -2225,6 +2607,25 @@ mod tests {
         session.run_startup_hook().unwrap();
 
         assert_eq!(session.ui_snapshot().cwd(), directory.path());
+        session.submit("cd /").unwrap();
+        session.run_startup_hook().unwrap();
+        assert_eq!(session.ui_snapshot().cwd(), Path::new("/"));
+    }
+
+    #[test]
+    fn ordinary_commands_never_reload_compiled_config_or_rerun_startup() {
+        let _cwd = CwdGuard::capture();
+        let mut session = ShellSession::new();
+        session.submit_spar("var starts: int = 0; function startup() -> __shell { return __shell { true; }; };").unwrap();
+        session.run_startup_hook().unwrap();
+        let loads = crate::compiled_config::load_count();
+        let generation = session.config_generation;
+        for command in ["cd /", "cd /tmp", "pwd", "echo hello", "true", "false", ""] {
+            let _ = session.submit(command);
+        }
+        session.run_startup_hook().unwrap();
+        assert_eq!(crate::compiled_config::load_count(), loads);
+        assert_eq!(session.config_generation, generation);
     }
 
     #[test]
@@ -2448,7 +2849,7 @@ mod tests {
         std::fs::write(
             home.path().join(".sparsh/sparsh.spar"),
             format!(
-                "{}\nstruct Config {{\n    aliases: Option<List<SparshAlias>> = some(value: [SparshAlias(name: \"gs\", command: [\"git\", \"status\"])]);\n    prompt: Option<SparshPrompt> = some(value: SparshPrompt(right: some(value: SparshPromptRight(slot1: some(value: SparshPromptSlot(text: \"{{cpu}}\")), slot2: some(value: SparshPromptSlot(text: \"{{cpuu}}\"))))));\n}};\n",
+                "{}\nstruct Config {{\n    aliases: Option<List<SparshAlias>> = some(value: [SparshAlias(name: \"gs\", command: [\"git\", \"status\"])]);\n    prompt: Option<SparshPrompt> = some(value: SparshPrompt(settings: SparshPromptSettings(right: some(value: SparshPromptRight(slot1: some(value: SparshPromptSlot(text: \"{{cpu}}\")), slot2: some(value: SparshPromptSlot(text: \"{{cpuu}}\")))))));\n}};\n",
                 include_str!("../../../examples/sparsh-types.spar")
             ),
         )
@@ -2537,6 +2938,29 @@ mod tests {
             ShellResult::Value(spar::ConfigValue::Int(4))
         ));
         assert!(session.editor_diagnostics("echo hello").is_empty());
+    }
+
+    #[test]
+    fn literal_command_plan_matches_spa_evaluation() {
+        let session = ShellSession::new();
+        let cwd = session.services.directories.current();
+        let environment = session.services.environment.snapshot();
+        for command in [
+            "echo hello",
+            "echo \"two words\"",
+            "printf '%s' 'two words' | cat > output.txt",
+            "RUST_LOG=debug cargo run",
+            "echo *.rs",
+        ] {
+            assert_eq!(
+                spar::parse_shell_plan(command).unwrap(),
+                session
+                    .spar
+                    .eval_shell_plan_with_context(command, cwd, &environment, Some(7))
+                    .unwrap(),
+                "{command}"
+            );
+        }
     }
 
     #[test]
@@ -2719,7 +3143,10 @@ mod tests {
             (format!("cd {dir}; echo \\*.txt"), "*.txt\n"),
             (format!("cd {dir}; echo *.zzz"), "*.zzz\n"),
             // expansion happens for each command in a chain
-            (format!("cd {dir}; echo *.md && echo *.txt"), "c.md\na.txt b.txt\n"),
+            (
+                format!("cd {dir}; echo *.md && echo *.txt"),
+                "c.md\na.txt b.txt\n",
+            ),
         ] {
             let mut session = ShellSession::new();
             let output = builtin_stdout(session.submit(&input).unwrap());
@@ -2907,12 +3334,21 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let output = directory.path().join("profile.txt");
         let mut session = ShellSession::try_new_interactive().unwrap();
-        session.submit("struct Data { name: str = \"OCC\"; age: int = 33; };").unwrap();
+        session
+            .submit("struct Data { name: str = \"OCC\"; age: int = 33; };")
+            .unwrap();
         session.submit("fn getProfile() -> ShellResult<Data, str> {\n    echo preparing;\n    echo ready;\n    return ok(value: Data());\n};").unwrap();
         let result = session.submit("getProfile() | from json").unwrap();
-        let ShellResult::Structured(value) = result else { panic!("expected structured result"); };
+        let ShellResult::Structured(value) = result else {
+            panic!("expected structured result");
+        };
         assert!(value.value.render_display().contains("OCC"));
-        session.submit(&format!("getProfile() | grep -i age > {}", output.display())).unwrap();
+        session
+            .submit(&format!(
+                "getProfile() | grep -i age > {}",
+                output.display()
+            ))
+            .unwrap();
         assert!(std::fs::read_to_string(output).unwrap().contains("age"));
     }
 
@@ -2922,7 +3358,9 @@ mod tests {
         let side_effect = directory.path().join("side.txt");
         let mut session = ShellSession::new();
         session.submit("fn emit(path: str) -> ShellResult<str, str> {\n echo side > \"${path}\";\n return ok(value: \"payload\");\n};").unwrap();
-        let result = session.submit(&format!("emit(path: \"{}\")", side_effect.display())).unwrap();
+        let result = session
+            .submit(&format!("emit(path: \"{}\")", side_effect.display()))
+            .unwrap();
         assert_eq!(builtin_stdout(result), "payload\n");
         assert_eq!(std::fs::read_to_string(side_effect).unwrap(), "side\n");
         assert_eq!(session.last_status(), 0);
@@ -2931,9 +3369,17 @@ mod tests {
     #[test]
     fn shell_result_quiet_ok_prints_nothing_and_err_keeps_exit_code() {
         let mut session = ShellSession::new();
-        session.submit("fn loud() -> ShellResult<int, str> { return ok(value: 5); };").unwrap();
-        session.submit("fn quiet() -> ShellResult<int, str> { return ok(value: 5, quiet: true); };").unwrap();
-        session.submit("fn bad() -> ShellResult<int, str> { return err(error: \"boom\", exitCode: 7); };").unwrap();
+        session
+            .submit("fn loud() -> ShellResult<int, str> { return ok(value: 5); };")
+            .unwrap();
+        session
+            .submit("fn quiet() -> ShellResult<int, str> { return ok(value: 5, quiet: true); };")
+            .unwrap();
+        session
+            .submit(
+                "fn bad() -> ShellResult<int, str> { return err(error: \"boom\", exitCode: 7); };",
+            )
+            .unwrap();
         assert_eq!(builtin_stdout(session.submit("loud()").unwrap()), "5\n");
         assert_eq!(builtin_stdout(session.submit("quiet()").unwrap()), "");
         session.submit("bad()").unwrap();
@@ -2949,7 +3395,9 @@ mod tests {
         let mut session = ShellSession::new();
         session.set_history_access(history.clone());
         session.submit(&format!("cd {}", target.display())).unwrap();
-        session.submit(&format!("cd {}", root.path().display())).unwrap();
+        session
+            .submit(&format!("cd {}", root.path().display()))
+            .unwrap();
 
         session.submit("z occ").unwrap();
         assert_eq!(session.ui_snapshot().cwd(), target.as_path());
@@ -2964,12 +3412,26 @@ mod tests {
         let mut session = ShellSession::try_new_interactive().unwrap();
         session.set_history_access(history.clone());
         session.submit("alias zz = echo hi").unwrap();
-        for command in ["alias", "dirs", "jobs", "history", "history 1", "path", "hash", "export", "help", "z --list"] {
+        for command in [
+            "alias",
+            "dirs",
+            "jobs",
+            "history",
+            "history 1",
+            "path",
+            "hash",
+            "export",
+            "help",
+            "z --list",
+        ] {
             let result = session.submit(command).unwrap();
             assert!(matches!(result, ShellResult::Structured(_)), "{command}");
         }
         // Arguments, pipes and redirects keep the text builtin.
-        assert!(matches!(session.submit("history --clear").unwrap(), ShellResult::Builtin(_)));
+        assert!(matches!(
+            session.submit("history --clear").unwrap(),
+            ShellResult::Builtin(_)
+        ));
         let mut plain = ShellSession::new();
         plain.submit("alias zz = echo hi").unwrap();
         assert!(builtin_stdout(plain.submit("alias").unwrap()).contains("zz"));
@@ -2988,6 +3450,7 @@ mod tests {
             name: "gruvbox".into(),
             description: Some("warm".into()),
             layer: crate::ThemeLayer::default(),
+            source: None,
         });
         let ShellResult::Structured(list) = session.submit("theme list").unwrap() else {
             panic!("theme list should be a table");
@@ -2997,16 +3460,35 @@ mod tests {
         };
         let rows = table.rows();
         assert_eq!(rows.len(), 2);
-        let spar::Value::Object(first) = &rows[0] else { panic!("row") };
-        assert_eq!(first.get("name"), Some(&spar::Value::String("default".into())));
-        assert_eq!(first.get("description"), Some(&spar::Value::String("built-in colors".into())));
+        let spar::Value::Object(first) = &rows[0] else {
+            panic!("row")
+        };
+        assert_eq!(
+            first.get("name"),
+            Some(&spar::Value::String("default".into()))
+        );
+        assert_eq!(
+            first.get("description"),
+            Some(&spar::Value::String("built-in colors".into()))
+        );
         assert_eq!(first.get("active"), Some(&spar::Value::Bool(true)));
-        let spar::Value::Object(second) = &rows[1] else { panic!("row") };
-        assert_eq!(second.get("description"), Some(&spar::Value::String("warm".into())));
+        let spar::Value::Object(second) = &rows[1] else {
+            panic!("row")
+        };
+        assert_eq!(
+            second.get("description"),
+            Some(&spar::Value::String("warm".into()))
+        );
         assert_eq!(second.get("active"), Some(&spar::Value::Bool(false)));
-        assert!(matches!(session.submit("theme").unwrap(), ShellResult::Structured(_)));
+        assert!(matches!(
+            session.submit("theme").unwrap(),
+            ShellResult::Structured(_)
+        ));
         // Arguments that change state keep the text builtin.
-        assert!(matches!(session.submit("theme set nope"), Err(_) | Ok(ShellResult::Builtin(_))));
+        assert!(matches!(
+            session.submit("theme set nope"),
+            Err(_) | Ok(ShellResult::Builtin(_))
+        ));
         let mut plain = ShellSession::new();
         assert!(builtin_stdout(plain.submit("theme list").unwrap()).contains("default"));
     }
@@ -3023,7 +3505,10 @@ mod tests {
         let (added, removed) = session
             .apply_repo_source("var a: int = 1;\nvar b: int = 2;\n")
             .unwrap();
-        assert_eq!((added, removed), (vec!["b".to_string()], Vec::<String>::new()));
+        assert_eq!(
+            (added, removed),
+            (vec!["b".to_string()], Vec::<String>::new())
+        );
         assert!(session.repo_source().contains("var b"));
 
         // `missing` does not exist: nothing may change.
@@ -3041,11 +3526,23 @@ mod tests {
         let _cwd = CwdGuard::capture();
         let home = tempfile::tempdir().unwrap();
         let mut session = session_with_home(home.path());
-        session.submit_spar("import pkg { get as gFetch } from \"std/http\";").unwrap();
+        session
+            .submit_spar("import pkg { get as gFetch } from \"std/http\";")
+            .unwrap();
         let source = session.repo_source();
-        assert!(session.repo_diagnostics(&source).is_empty(), "{:?}", session.repo_diagnostics(&source));
+        assert!(
+            session.repo_diagnostics(&source).is_empty(),
+            "{:?}",
+            session.repo_diagnostics(&source)
+        );
         let (added, removed) = session.apply_repo_source(&source).unwrap();
-        assert!(added.iter().chain(removed.iter()).all(|name| !name.contains("arModule")), "{added:?} {removed:?}");
+        assert!(
+            added
+                .iter()
+                .chain(removed.iter())
+                .all(|name| !name.contains("arModule")),
+            "{added:?} {removed:?}"
+        );
         let snapshot = session.completion_snapshot();
         assert!(!format!("{snapshot:?}").contains("arModule"));
     }
@@ -3056,10 +3553,16 @@ mod tests {
         let _cwd = CwdGuard::capture();
         let home = tempfile::tempdir().unwrap();
         let mut session = session_with_home(home.path());
-        session.submit_spar("struct DadJoke { id: str = \"\"; };").unwrap();
+        session
+            .submit_spar("struct DadJoke { id: str = \"\"; };")
+            .unwrap();
         let source = session.repo_source();
         session.set_repo_editing(true);
-        assert!(session.repo_diagnostics(&source).is_empty(), "{:?}", session.repo_diagnostics(&source));
+        assert!(
+            session.repo_diagnostics(&source).is_empty(),
+            "{:?}",
+            session.repo_diagnostics(&source)
+        );
         // A real mistake in the buffer is still reported.
         assert!(!session.repo_diagnostics("var x: int = missing;").is_empty());
         session.set_repo_editing(false);
@@ -3068,17 +3571,20 @@ mod tests {
     #[test]
     fn result_values_show_their_content_and_ok_pretty_is_a_table() {
         let mut session = ShellSession::try_new_interactive().unwrap();
-        session.submit_spar("fn wrapped() -> Result<int, str> { return ok(value: 7); };").unwrap();
+        session
+            .submit_spar("fn wrapped() -> Result<int, str> { return ok(value: 7); };")
+            .unwrap();
         let shown = session.submit("wrapped()").unwrap();
         // No `Ok(7)` wrapper: the value itself.
         assert!(!format!("{shown:?}").contains("Ok("), "{shown:?}");
-        session
-            .submit_spar("struct Row { id: int = 1; };")
-            .unwrap();
+        session.submit_spar("struct Row { id: int = 1; };").unwrap();
         session
             .submit_spar("fn rows() -> ShellResult<List<Row>, str> { return ok(value: [Row(), Row(id: 2)], pretty: true); };")
             .unwrap();
-        assert!(matches!(session.submit("rows()").unwrap(), ShellResult::Structured(_)));
+        assert!(matches!(
+            session.submit("rows()").unwrap(),
+            ShellResult::Structured(_)
+        ));
     }
 
     #[test]
@@ -3089,20 +3595,37 @@ mod tests {
         let mut session = session_with_home(home.path());
         let source = "import pkg { get } from \"std/http\";\nstruct J { id: str = \"\"; };\nasync fn jokes(term: str = \"\") -> List<J> {\n    var response = await get(url: \"http://x.invalid/\");\n    return [];\n};\n";
         session.apply_repo_source(source).unwrap();
-        assert!(session.repo_source().contains("async fn jokes"), "{}", session.repo_source());
+        assert!(
+            session.repo_source().contains("async fn jokes"),
+            "{}",
+            session.repo_source()
+        );
         assert!(session.ui_snapshot().has_function("jokes"));
     }
 
     #[test]
     fn echo_prints_any_value_the_way_print_does() {
         let mut session = ShellSession::new();
-        session.submit_spar("struct P { name: str = \"a\"; age: int = 3; };").unwrap();
+        session
+            .submit_spar("struct P { name: str = \"a\"; age: int = 3; };")
+            .unwrap();
         session.submit_spar("var l: List<int> = [1, 2];").unwrap();
         session.submit_spar("var p: P = P();").unwrap();
-        session.submit_spar("var o: Option<int> = some(value: 4);").unwrap();
-        assert_eq!(builtin_stdout(session.submit("echo ${l}").unwrap()), "[1, 2]\n");
-        assert_eq!(builtin_stdout(session.submit("echo ${p}").unwrap()), "{name: \"a\", age: 3}\n");
-        assert_eq!(builtin_stdout(session.submit("echo list=${l} done").unwrap()), "list=[1, 2] done\n");
+        session
+            .submit_spar("var o: Option<int> = some(value: 4);")
+            .unwrap();
+        assert_eq!(
+            builtin_stdout(session.submit("echo ${l}").unwrap()),
+            "[1, 2]\n"
+        );
+        assert_eq!(
+            builtin_stdout(session.submit("echo ${p}").unwrap()),
+            "{name: \"a\", age: 3}\n"
+        );
+        assert_eq!(
+            builtin_stdout(session.submit("echo list=${l} done").unwrap()),
+            "list=[1, 2] done\n"
+        );
         assert!(!builtin_stdout(session.submit("echo ${o}").unwrap()).is_empty());
         // Other commands still insist on text: no silent stringification.
         assert!(session.submit("printf %s ${l}").is_err());
@@ -3111,23 +3634,38 @@ mod tests {
     #[test]
     fn plain_function_call_does_not_echo_its_return_value() {
         let mut session = ShellSession::new();
-        session.submit("fn plus(a: int, b: int) -> int { return a + b; };").unwrap();
-        assert!(matches!(session.submit("plus(a: 1, b: 2)").unwrap(), ShellResult::Empty));
+        session
+            .submit("fn plus(a: int, b: int) -> int { return a + b; };")
+            .unwrap();
+        assert!(matches!(
+            session.submit("plus(a: 1, b: 2)").unwrap(),
+            ShellResult::Empty
+        ));
     }
 
     #[test]
     fn shell_result_error_goes_to_stderr_and_sets_status() {
         let mut session = ShellSession::new();
-        session.submit("fn fail() -> ShellResult<str, str> { return err(error: \"no profile\"); };").unwrap();
-        let ShellResult::Builtin(direct) = session.submit("fail()").unwrap() else { panic!("expected builtin output"); };
+        session
+            .submit("fn fail() -> ShellResult<str, str> { return err(error: \"no profile\"); };")
+            .unwrap();
+        let ShellResult::Builtin(direct) = session.submit("fail()").unwrap() else {
+            panic!("expected builtin output");
+        };
         assert_eq!(direct.stderr, b"no profile\n");
         assert!(direct.stdout.is_empty());
         assert_eq!(direct.status, 1);
         let result = session.submit("fail() | cat").unwrap();
-        assert!(matches!(result, ShellResult::CommandStatus { status: 1, .. }));
+        assert!(matches!(
+            result,
+            ShellResult::CommandStatus { status: 1, .. }
+        ));
         assert_eq!(session.last_status(), 1);
         let decoded = session.submit("fail() | from json").unwrap();
-        assert!(matches!(decoded, ShellResult::CommandStatus { status: 1, .. }));
+        assert!(matches!(
+            decoded,
+            ShellResult::CommandStatus { status: 1, .. }
+        ));
     }
 
     #[test]
@@ -3180,7 +3718,9 @@ mod tests {
             .submit("fn emit() -> __shell { return __shell { printf 'OCC\\n'; }; };")
             .unwrap();
         session
-            .submit("fn select(path: str) -> __shell { return __shell { grep OCC > \"${path}\"; }; };")
+            .submit(
+                "fn select(path: str) -> __shell { return __shell { grep OCC > \"${path}\"; }; };",
+            )
             .unwrap();
         session
             .submit(&format!("emit() | select(path: \"{}\")", output.display()))
@@ -4909,9 +5449,7 @@ function greet(name: str) -> str { return helper::suffix(value: name); };"#,
     #[test]
     fn statements_run_in_order_and_continue_after_a_failure() {
         let mut session = ShellSession::new();
-        let result = session
-            .submit("var a: int = 2; nope(1); a + 1")
-            .unwrap();
+        let result = session.submit("var a: int = 2; nope(1); a + 1").unwrap();
         let ShellResult::Sequence(outcomes) = result else {
             panic!("expected a sequence")
         };

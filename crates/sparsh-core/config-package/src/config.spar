@@ -1,10 +1,12 @@
-// Legacy compatibility copy of the public Sparsh config model.
-// New configurations should keep these normal Spar types in
-// ~/.sparsh/sparsh-types.spar rather than importing a native package.
-
 export struct AliasConfig {
     name: str;
     command: List<str>;
+};
+
+export struct AbbreviationConfig {
+    name: str;
+    expansion: str;
+    anywhere: Option<bool> = none();
 };
 
 export struct EnvironmentConfig {
@@ -37,6 +39,7 @@ export struct PromptTimeConfig {
 };
 
 export struct PromptConfig {
+    backend: Option<str> = none();
     showStatus: Option<bool> = none();
     showDuration: Option<bool> = none();
     durationThresholdMs: Option<int> = none();
@@ -67,6 +70,7 @@ export struct PagerKeybindingConfig {
 
 export struct SparshConfig {
     aliases: Option<List<AliasConfig>> = none();
+    abbreviations: Option<List<AbbreviationConfig>> = none();
     environment: Option<List<EnvironmentConfig>> = none();
     prompt: Option<PromptConfig> = none();
     history: Option<HistoryConfig> = none();

@@ -29,11 +29,18 @@ fn score(visit: &DirVisit, now: u64) -> f64 {
 /// the final path component (`z doc` finds `/home/me/docs`, not `/docs/a/b`).
 fn matches(path: &str, words: &[String]) -> bool {
     let lower = path.to_lowercase();
-    let last_component = lower.trim_end_matches('/').rfind('/').map_or(0, |index| index + 1);
+    let last_component = lower
+        .trim_end_matches('/')
+        .rfind('/')
+        .map_or(0, |index| index + 1);
     let mut from = 0;
     for (index, word) in words.iter().enumerate() {
         let word = word.to_lowercase();
-        let start = if index + 1 == words.len() { from.max(last_component) } else { from };
+        let start = if index + 1 == words.len() {
+            from.max(last_component)
+        } else {
+            from
+        };
         match lower.get(start..).and_then(|rest| rest.find(&word)) {
             Some(offset) => from = start + offset + word.len(),
             None => return false,
@@ -46,7 +53,9 @@ fn matches(path: &str, words: &[String]) -> bool {
 pub type DirAlias = (String, PathBuf);
 
 fn base_name(path: &Path) -> String {
-    path.file_name().map(|name| name.to_string_lossy().to_lowercase()).unwrap_or_default()
+    path.file_name()
+        .map(|name| name.to_string_lossy().to_lowercase())
+        .unwrap_or_default()
 }
 
 /// Remembered directories matching `words`, best first. `skip` (the current
@@ -66,9 +75,15 @@ pub fn rank(
         .map(|visit| (visit, score(visit, now)))
         .collect();
     found.sort_by(|left, right| {
-        right.1.total_cmp(&left.1).then_with(|| left.0.path.cmp(&right.0.path))
+        right
+            .1
+            .total_cmp(&left.1)
+            .then_with(|| left.0.path.cmp(&right.0.path))
     });
-    let mut ordered: Vec<PathBuf> = found.into_iter().map(|(visit, _)| visit.path.clone()).collect();
+    let mut ordered: Vec<PathBuf> = found
+        .into_iter()
+        .map(|(visit, _)| visit.path.clone())
+        .collect();
     if let [word] = words {
         let word = word.to_lowercase();
         // `sort_by_key` is stable: frecency order survives inside each group.
@@ -97,18 +112,35 @@ pub fn short_name(path: &Path, aliases: &[DirAlias], known: &[DirVisit]) -> Opti
     if name.is_empty() {
         return None;
     }
-    let shared = known.iter().any(|visit| visit.path != path && base_name(&visit.path) == name)
-        || aliases.iter().any(|(alias, target)| target != path && alias.to_lowercase() == name);
-    (!shared).then(|| path.file_name().unwrap_or_default().to_string_lossy().into_owned())
+    let shared = known
+        .iter()
+        .any(|visit| visit.path != path && base_name(&visit.path) == name)
+        || aliases
+            .iter()
+            .any(|(alias, target)| target != path && alias.to_lowercase() == name);
+    (!shared).then(|| {
+        path.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    })
 }
 
 /// Every known directory, best first, with the short name the menu would use.
 /// Aliased directories that were never visited are listed with 0 visits.
-pub fn listing(visits: &[DirVisit], aliases: &[DirAlias], now: u64) -> Vec<(Option<String>, DirVisit)> {
+pub fn listing(
+    visits: &[DirVisit],
+    aliases: &[DirAlias],
+    now: u64,
+) -> Vec<(Option<String>, DirVisit)> {
     let mut all: Vec<DirVisit> = visits.to_vec();
     for (_, path) in aliases {
         if !all.iter().any(|visit| &visit.path == path) {
-            all.push(DirVisit { path: path.clone(), count: 0, last: 0 });
+            all.push(DirVisit {
+                path: path.clone(),
+                count: 0,
+                last: 0,
+            });
         }
     }
     let order = rank(&all, &[], now, None, &[]);
@@ -126,8 +158,14 @@ pub fn listing_table(visits: &[DirVisit], aliases: &[DirAlias], now: u64) -> Res
         .map(|(name, visit)| {
             let mut fields = IndexMap::new();
             fields.insert("name".to_string(), name.map_or(Value::Void, Value::String));
-            fields.insert("path".to_string(), Value::String(visit.path.to_string_lossy().into_owned()));
-            fields.insert("visits".to_string(), Value::Int(i64::try_from(visit.count).unwrap_or(i64::MAX)));
+            fields.insert(
+                "path".to_string(),
+                Value::String(visit.path.to_string_lossy().into_owned()),
+            );
+            fields.insert(
+                "visits".to_string(),
+                Value::Int(i64::try_from(visit.count).unwrap_or(i64::MAX)),
+            );
             fields.insert(
                 "last".to_string(),
                 if visit.last == 0 {
@@ -140,11 +178,18 @@ pub fn listing_table(visits: &[DirVisit], aliases: &[DirAlias], now: u64) -> Res
         })
         .collect::<Vec<_>>();
     if rows.is_empty() {
-        return Ok(Value::Table(TableValue::with_schema(Vec::new(), spar::Schema::default()).into()));
+        return Ok(Value::Table(
+            TableValue::with_schema(Vec::new(), spar::Schema::default()).into(),
+        ));
     }
     let mut schema = spar::Schema::infer_records(&rows)
         .map_err(|error| format!("z: cannot build table: {error:?}"))?;
-    let rank = |name: &str| ["name", "path", "visits", "last"].iter().position(|c| *c == name).unwrap_or(4);
+    let rank = |name: &str| {
+        ["name", "path", "visits", "last"]
+            .iter()
+            .position(|c| *c == name)
+            .unwrap_or(4)
+    };
     schema.fields.sort_by_key(|field| rank(&field.name));
     Ok(Value::Table(TableValue::with_schema(rows, schema).into()))
 }
@@ -154,21 +199,34 @@ mod tests {
     use super::*;
 
     fn visit(path: &str, count: u64, last: u64) -> DirVisit {
-        DirVisit { path: PathBuf::from(path), count, last }
+        DirVisit {
+            path: PathBuf::from(path),
+            count,
+            last,
+        }
     }
 
     #[test]
     fn last_word_must_match_the_final_component() {
-        let visits = [visit("/home/me/docs/a", 9, 100), visit("/home/me/docs", 1, 100)];
+        let visits = [
+            visit("/home/me/docs/a", 9, 100),
+            visit("/home/me/docs", 1, 100),
+        ];
         let words = ["docs".to_string()];
-        assert_eq!(rank(&visits, &words, 100, None, &[]), vec![PathBuf::from("/home/me/docs")]);
+        assert_eq!(
+            rank(&visits, &words, 100, None, &[]),
+            vec![PathBuf::from("/home/me/docs")]
+        );
     }
 
     #[test]
     fn words_match_in_order() {
         let visits = [visit("/work/spar/src", 1, 0), visit("/src/work/spar", 1, 0)];
         let words = ["work".to_string(), "src".to_string()];
-        assert_eq!(rank(&visits, &words, 0, None, &[]), vec![PathBuf::from("/work/spar/src")]);
+        assert_eq!(
+            rank(&visits, &words, 0, None, &[]),
+            vec![PathBuf::from("/work/spar/src")]
+        );
     }
 
     #[test]
@@ -179,8 +237,17 @@ mod tests {
             visit("/p/new", 5, now - 10),
             visit("/p/here", 99, now),
         ];
-        let ranked = rank(&visits, &["p".to_string()][..0], now, Some(Path::new("/p/here")), &[]);
-        assert_eq!(ranked, vec![PathBuf::from("/p/new"), PathBuf::from("/p/old")]);
+        let ranked = rank(
+            &visits,
+            &["p".to_string()][..0],
+            now,
+            Some(Path::new("/p/here")),
+            &[],
+        );
+        assert_eq!(
+            ranked,
+            vec![PathBuf::from("/p/new"), PathBuf::from("/p/old")]
+        );
     }
 
     #[test]
@@ -194,18 +261,34 @@ mod tests {
     fn exact_name_and_alias_beat_busier_partial_matches() {
         let visits = [visit("/a/yovo-api", 50, 0), visit("/a/yovo", 1, 0)];
         let words = ["yovo".to_string()];
-        assert_eq!(rank(&visits, &words, 0, None, &[])[0], PathBuf::from("/a/yovo"));
+        assert_eq!(
+            rank(&visits, &words, 0, None, &[])[0],
+            PathBuf::from("/a/yovo")
+        );
         let aliases = [("yovo".to_string(), PathBuf::from("/elsewhere"))];
-        assert_eq!(rank(&visits, &words, 0, None, &aliases)[0], PathBuf::from("/elsewhere"));
+        assert_eq!(
+            rank(&visits, &words, 0, None, &aliases)[0],
+            PathBuf::from("/elsewhere")
+        );
     }
 
     #[test]
     fn short_names_fall_back_to_full_paths_when_ambiguous() {
-        let visits = [visit("/a/src", 1, 0), visit("/b/src", 1, 0), visit("/a/lib", 1, 0)];
-        assert_eq!(short_name(Path::new("/a/lib"), &[], &visits), Some("lib".into()));
+        let visits = [
+            visit("/a/src", 1, 0),
+            visit("/b/src", 1, 0),
+            visit("/a/lib", 1, 0),
+        ];
+        assert_eq!(
+            short_name(Path::new("/a/lib"), &[], &visits),
+            Some("lib".into())
+        );
         assert_eq!(short_name(Path::new("/a/src"), &[], &visits), None);
         let aliases = [("web".to_string(), PathBuf::from("/a/src"))];
-        assert_eq!(short_name(Path::new("/a/src"), &aliases, &visits), Some("web".into()));
+        assert_eq!(
+            short_name(Path::new("/a/src"), &aliases, &visits),
+            Some("web".into())
+        );
     }
 
     #[test]
@@ -214,7 +297,9 @@ mod tests {
         let aliases = [("home".to_string(), PathBuf::from("/h"))];
         let rows = listing(&visits, &aliases, 100);
         assert_eq!(rows.len(), 3);
-        assert!(rows.iter().any(|(name, v)| name.as_deref() == Some("home") && v.count == 0));
+        assert!(rows
+            .iter()
+            .any(|(name, v)| name.as_deref() == Some("home") && v.count == 0));
         assert!(listing_table(&visits, &aliases, 100).is_ok());
     }
 }

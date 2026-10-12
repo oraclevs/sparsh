@@ -98,7 +98,10 @@ fn resolved_export_bakes_palette_and_role_precedence() {
         resolved.roles[&ThemeRole::Cwd].foreground,
         Some(ThemeColor::Literal(ColorSpec::Indexed(31)))
     );
-    assert_eq!(resolved.palette[&PaletteKey::Accent], ColorSpec::Indexed(31));
+    assert_eq!(
+        resolved.palette[&PaletteKey::Accent],
+        ColorSpec::Indexed(31)
+    );
     assert_eq!(resolved.roles.len(), ThemeRole::ALL.len());
 }
 
@@ -122,9 +125,13 @@ fn generated_role_override_beats_config_role_override() {
 #[test]
 fn generated_palette_beats_config_palette_for_unoverridden_roles() {
     let mut config = ThemeLayer::default();
-    config.palette.insert(PaletteKey::Accent, ColorSpec::Indexed(201));
+    config
+        .palette
+        .insert(PaletteKey::Accent, ColorSpec::Indexed(201));
     let mut generated = ThemeLayer::default();
-    generated.palette.insert(PaletteKey::Accent, ColorSpec::Indexed(31));
+    generated
+        .palette
+        .insert(PaletteKey::Accent, ColorSpec::Indexed(31));
     let resolved = ThemeLayer::resolved(&config, &generated);
     assert_eq!(
         resolved.roles[&ThemeRole::Cwd].foreground,

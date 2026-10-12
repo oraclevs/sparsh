@@ -1,8 +1,19 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::ops::Range;
+use std::ops::{Not, Range};
 use std::path::{Path, PathBuf};
 
 use crate::command_args::{argument_kind, is_known_command, positional_index, ArgumentKind};
+
+#[path = "completion/command_specs.rs"]
+mod command_specs;
+#[path = "completion/matching.rs"]
+mod matching;
+pub use matching::{match_mode, score as match_score, set_match_mode, MatchMode};
+use matching::matches as text_matches;
+pub use command_specs::{
+    clear_completion_cache, completion_cache_entries, inspect_completion_spec,
+    update_man_completions,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompletionRequest<'a> {
@@ -66,6 +77,7 @@ pub struct CompletionSnapshot {
     pub(crate) home: Option<PathBuf>,
     pub(crate) builtins: BTreeMap<String, String>,
     pub(crate) aliases: BTreeSet<String>,
+    pub(crate) environment_names: BTreeSet<String>,
     pub(crate) executables: BTreeSet<String>,
     pub(crate) spar_identifiers: BTreeSet<String>,
     pub(crate) spar_functions: BTreeMap<String, Vec<String>>,
@@ -79,19 +91,32 @@ pub struct CompletionSnapshot {
     pub(crate) session_source: String,
     /// Registered theme names (and descriptions), for `theme set`.
     pub(crate) theme_names: Vec<(String, Option<String>)>,
+    pub(crate) prompt_profile_names: Vec<String>,
+    pub(crate) prompt_theme_names: Vec<String>,
+    pub(crate) prompt_module_names: Vec<String>,
 }
 
 impl CompletionSnapshot {
+    pub fn set_prompt_catalog(&mut self, profiles: Vec<String>, themes: Vec<String>, modules: Vec<String>) {
+        self.prompt_profile_names = profiles;
+        self.prompt_theme_names = themes;
+        self.prompt_module_names = modules;
+    }
+
     /// A snapshot that knows only a Spar session: its source and the names of
     /// the functions it declares. For embedders and tests.
     pub fn for_session(cwd: PathBuf, session_source: &str, functions: &[(&str, &[&str])]) -> Self {
-        let mut snapshot = Self { cwd, ..Self::default() };
+        let mut snapshot = Self {
+            cwd,
+            ..Self::default()
+        };
         snapshot.session_source = session_source.to_string();
         for (name, params) in functions {
             snapshot.spar_identifiers.insert((*name).to_string());
-            snapshot
-                .spar_functions
-                .insert((*name).to_string(), params.iter().map(|p| (*p).to_string()).collect());
+            snapshot.spar_functions.insert(
+                (*name).to_string(),
+                params.iter().map(|p| (*p).to_string()).collect(),
+            );
         }
         snapshot
     }
@@ -106,6 +131,7 @@ impl CompletionSnapshot {
                 ("pwd".into(), "Print directory".into()),
             ]),
             aliases: BTreeSet::from(["gs".into()]),
+            environment_names: BTreeSet::from(["HOME".into(), "SPARSH_TEST".into()]),
             executables: BTreeSet::from(["git".into(), "grep".into()]),
             spar_identifiers: BTreeSet::from(["build".into(), "project".into()]),
             spar_functions: BTreeMap::from([("build".into(), vec!["profile".into()])]),
@@ -114,8 +140,25 @@ impl CompletionSnapshot {
             dir_aliases: Vec::new(),
             async_functions: BTreeSet::new(),
             theme_names: Vec::new(),
+            prompt_profile_names: Vec::new(),
+            prompt_theme_names: Vec::new(),
+            prompt_module_names: Vec::new(),
         }
     }
+}
+
+/// The text that would complete the word before the cursor, when exactly the typed
+/// prefix continues. Safe for every keystroke: no subprocess is started.
+pub fn inline_completion_tail(snapshot: &CompletionSnapshot, line: &str, cursor: usize) -> Option<String> {
+    if cursor != line.len() || line.trim().is_empty() {
+        return None;
+    }
+    let items = command_specs::without_subprocesses(|| complete(snapshot, CompletionRequest { line, cursor }));
+    items.into_iter().find_map(|item| {
+        let typed = line.get(item.span.clone())?;
+        let tail = item.replacement.strip_prefix(typed)?;
+        (item.span.end == cursor && !tail.is_empty() && tail != "(" && !tail.contains(char::is_whitespace)).then(|| tail.to_owned())
+    })
 }
 
 pub fn complete(
@@ -130,6 +173,9 @@ pub fn complete(
         return items;
     }
     if let Some(items) = complete_theme_arguments(snapshot, request.line, cursor) {
+        return items;
+    }
+    if let Some(items) = complete_prompt_arguments(snapshot, request.line, cursor) {
         return items;
     }
     if let Some(items) = complete_pipeline_position(snapshot, request.line, cursor) {
@@ -154,12 +200,18 @@ pub fn complete(
             ));
             items
         }
-        CompletionContext::Path => complete_paths(
-            snapshot,
-            token,
-            span,
-            PathCompletionMode::FilesAndDirectories,
-        ),
+        CompletionContext::Path => {
+            // A typed argument position (`adb push x /sd…`) outranks the generic path fallback.
+            let typed = statement_before(request.line, span.start)
+                .trim()
+                .is_empty()
+                .not()
+                .then(|| command_specs::complete_typed_arguments(snapshot, request.line, span.clone()))
+                .flatten();
+            typed.unwrap_or_else(|| {
+                complete_paths(snapshot, token, span, PathCompletionMode::FilesAndDirectories)
+            })
+        }
         CompletionContext::Directory => {
             complete_paths(snapshot, token, span, PathCompletionMode::DirectoriesOnly)
         }
@@ -174,7 +226,13 @@ pub fn complete(
         CompletionContext::Import => complete_imports(snapshot, token, span),
         CompletionContext::Member => complete_members_at(snapshot, request.line, cursor, span),
         CompletionContext::Argument => {
-            if statement_argument_kind(request.line, cursor) == Some(ArgumentKind::Nothing) {
+            if let Some(items) = complete_environment(snapshot, token, span.clone()) {
+                items
+            } else if let Some(items) =
+                command_specs::complete_arguments(snapshot, request.line, span.clone())
+            {
+                items
+            } else if statement_argument_kind(request.line, cursor) == Some(ArgumentKind::Nothing) {
                 Vec::new()
             } else {
                 complete_paths(
@@ -187,16 +245,19 @@ pub fn complete(
         }
     };
     if !keep_order {
-        items.sort_by(|left, right| {
-        let left_exact = left.replacement == token;
-        let right_exact = right.replacement == token;
-        right_exact
-            .cmp(&left_exact)
-            .then_with(|| left.replacement.cmp(&right.replacement))
-        });
+        let mode = match_mode();
+        let query = tail_name(token);
+        let rank = |item: &CompletionItem| match_score(&query, &tail_name(&item.replacement), mode).unwrap_or(0);
+        items.sort_by_cached_key(|item| (std::cmp::Reverse(rank(item)), item.replacement.clone()));
     }
     items.dedup_by(|left, right| left.replacement == right.replacement);
     items
+}
+
+/// The last path component without quoting, which is what the user is matching against.
+fn tail_name(text: &str) -> String {
+    let unquoted: String = text.trim_matches(['"', '\'']).chars().filter(|c| *c != '\\').collect();
+    unquoted.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_owned()
 }
 
 /// `Some((Member, span))` when the cursor follows `<identifier chain>.` (plus
@@ -210,7 +271,9 @@ fn member_context(
     let prefix = &line[..cursor];
     let start = prefix
         .rfind(|ch: char| !(ch == '_' || ch.is_ascii_alphanumeric()))
-        .map_or(0, |index| index + prefix[index..].chars().next().map_or(1, char::len_utf8));
+        .map_or(0, |index| {
+            index + prefix[index..].chars().next().map_or(1, char::len_utf8)
+        });
     let before = prefix[..start].strip_suffix('.')?;
     // The receiver is a name, or ends in `]` (an index step).
     let last = before.chars().next_back()?;
@@ -224,8 +287,14 @@ fn member_context(
     // `3.` is a number being typed, not a receiver.
     let receiver_start = before
         .rfind(|ch: char| !(ch == '_' || ch.is_ascii_alphanumeric()))
-        .map_or(0, |index| index + before[index..].chars().next().map_or(1, char::len_utf8));
-    if receiver_start < before.len() && before[receiver_start..].bytes().all(|byte| byte.is_ascii_digit()) {
+        .map_or(0, |index| {
+            index + before[index..].chars().next().map_or(1, char::len_utf8)
+        });
+    if receiver_start < before.len()
+        && before[receiver_start..]
+            .bytes()
+            .all(|byte| byte.is_ascii_digit())
+    {
         return None;
     }
     if !spar_member_statement(snapshot, prefix) {
@@ -244,7 +313,9 @@ fn interpolation_context(line: &str, cursor: usize) -> Option<(CompletionContext
     }
     let start = prefix
         .rfind(|ch: char| !(ch == '_' || ch.is_ascii_alphanumeric()))
-        .map_or(0, |index| index + prefix[index..].chars().next().map_or(1, char::len_utf8));
+        .map_or(0, |index| {
+            index + prefix[index..].chars().next().map_or(1, char::len_utf8)
+        });
     Some((CompletionContext::SparIdentifier, start..cursor))
 }
 
@@ -320,7 +391,9 @@ struct MemberCache {
 #[cfg(not(test))]
 fn with_member_cache<R>(f: impl FnOnce(&mut MemberCache) -> R) -> R {
     use std::sync::Mutex;
-    static STATE: Mutex<MemberCache> = Mutex::new(MemberCache { entries: Vec::new() });
+    static STATE: Mutex<MemberCache> = Mutex::new(MemberCache {
+        entries: Vec::new(),
+    });
     f(&mut STATE.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
@@ -337,13 +410,20 @@ thread_local! {
     static MEMBER_ANALYSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn session_analysis(source: &str, base_dir: &Path) -> Option<std::sync::Arc<spar::intel::MemberAnalysis>> {
+fn session_analysis(
+    source: &str,
+    base_dir: &Path,
+) -> Option<std::sync::Arc<spar::intel::MemberAnalysis>> {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     source.hash(&mut hasher);
     let key: MemberKey = (hasher.finish(), source.len(), base_dir.to_path_buf());
     if let Some(hit) = with_member_cache(|cache| {
-        cache.entries.iter().find(|(k, _)| *k == key).map(|(_, a)| std::sync::Arc::clone(a))
+        cache
+            .entries
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, a)| std::sync::Arc::clone(a))
     }) {
         return Some(hit);
     }
@@ -428,7 +508,11 @@ fn complete_pipeline_position(
             .into_iter()
             .filter(|name| name.starts_with(token) && !name.starts_with("Sparsh"))
             .map(|name| {
-                let params = snapshot.spar_functions.get(name).map(|p| p.join(", ")).unwrap_or_default();
+                let params = snapshot
+                    .spar_functions
+                    .get(name)
+                    .map(|p| p.join(", "))
+                    .unwrap_or_default();
                 CompletionItem {
                     replacement: name.clone(),
                     span: span.clone(),
@@ -443,7 +527,8 @@ fn complete_pipeline_position(
         function_items(snapshot.async_functions.iter().collect(), "async ")
     } else if before.ends_with("|>") {
         function_items(snapshot.spar_functions.keys().collect(), "")
-    } else if (last_word == "from" || last_word == "to") && before.ends_with(last_word)
+    } else if (last_word == "from" || last_word == "to")
+        && before.ends_with(last_word)
         && after_pipe(&before[..before.len() - last_word.len()])
     {
         let mut formats: Vec<(String, String)> = Vec::new();
@@ -453,7 +538,10 @@ fn complete_pipeline_position(
             }
         } else {
             for descriptor in spar::StructuredFormatRegistry::builtin().descriptors() {
-                formats.push((descriptor.name().to_string(), "encode as this format".to_string()));
+                formats.push((
+                    descriptor.name().to_string(),
+                    "encode as this format".to_string(),
+                ));
             }
         }
         formats.sort();
@@ -501,7 +589,11 @@ fn complete_frecent(
     }
     let statement = statement_before(line, span.start);
     let mut words: Vec<String> = parse_statement(statement)
-        .map(|(_, args)| args.into_iter().filter(|word| !word.starts_with('-')).collect())
+        .map(|(_, args)| {
+            args.into_iter()
+                .filter(|word| !word.starts_with('-'))
+                .collect()
+        })
         .unwrap_or_default();
     let path_only = words.is_empty() && path_like(token);
     let path_span = span.clone();
@@ -552,11 +644,19 @@ fn complete_frecent(
     }
     let items: Vec<CompletionItem> = ranked
         .into_iter()
-        .filter(|path| prefix.as_ref().map_or(true, |prefix| path.to_string_lossy().starts_with(prefix.as_str())))
+        .filter(|path| {
+            prefix.as_ref().map_or(true, |prefix| {
+                path.to_string_lossy().starts_with(prefix.as_str())
+            })
+        })
         .filter(|path| path.is_dir())
         .take(200)
         .map(|path| {
-            let shown = match snapshot.home.as_deref().and_then(|home| path.strip_prefix(home).ok()) {
+            let shown = match snapshot
+                .home
+                .as_deref()
+                .and_then(|home| path.strip_prefix(home).ok())
+            {
                 Some(rest) if rest.as_os_str().is_empty() => "~".to_string(),
                 Some(rest) => format!("~/{}", rest.display()),
                 None => path.display().to_string(),
@@ -565,7 +665,9 @@ fn complete_frecent(
             // An ambiguous folder name falls back to the full path.
             let name = match &prefix {
                 Some(_) => None,
-                None => crate::zdir::short_name(&path, &snapshot.dir_aliases, &snapshot.visited_dirs),
+                None => {
+                    crate::zdir::short_name(&path, &snapshot.dir_aliases, &snapshot.visited_dirs)
+                }
             };
             CompletionItem {
                 replacement: quote_completion(name.as_deref().unwrap_or(&shown), None, false),
@@ -577,7 +679,12 @@ fn complete_frecent(
         .collect();
     // Nothing remembered under that path: offer the directories on disk instead.
     if items.is_empty() && path_only {
-        return complete_paths(snapshot, token, path_span, PathCompletionMode::DirectoriesOnly);
+        return complete_paths(
+            snapshot,
+            token,
+            path_span,
+            PathCompletionMode::DirectoriesOnly,
+        );
     }
     items
 }
@@ -754,6 +861,7 @@ fn active_token_start(prefix: &str) -> usize {
                 }
             }
             None => match character {
+                '\\' => escaped = true,
                 '\'' | '"' => {
                     quote = Some(character);
                 }
@@ -859,7 +967,12 @@ fn complete_function_parameters(
     let signature = call_signature(snapshot, line, cursor).filter(|info| info.name == function);
     let params: Vec<String> = match snapshot.spar_functions.get(function) {
         Some(names) => names.clone(),
-        None => signature.as_ref()?.params.iter().map(|p| p.name.clone()).collect(),
+        None => signature
+            .as_ref()?
+            .params
+            .iter()
+            .map(|p| p.name.clone())
+            .collect(),
     };
     if params.is_empty() {
         return Some(Vec::new());
@@ -955,7 +1068,11 @@ pub struct SignatureHint {
 
 /// The signature of the call around the cursor with the active parameter
 /// located, or `None` when the cursor is not inside a known call.
-pub fn signature_hint_info(snapshot: &CompletionSnapshot, line: &str, cursor: usize) -> Option<SignatureHint> {
+pub fn signature_hint_info(
+    snapshot: &CompletionSnapshot,
+    line: &str,
+    cursor: usize,
+) -> Option<SignatureHint> {
     let info = call_signature(snapshot, line, cursor)?;
     let prefix = if info.is_async { "async " } else { "" };
     let mut text = format!("{prefix}{}(", info.name);
@@ -971,7 +1088,11 @@ pub fn signature_hint_info(snapshot: &CompletionSnapshot, line: &str, cursor: us
         }
     }
     text.push(')');
-    Some(SignatureHint { text, active: info.active_param, active_range })
+    Some(SignatureHint {
+        text,
+        active: info.active_param,
+        active_range,
+    })
 }
 
 /// `build(profile: str, release: bool = false)` for the call around the
@@ -1009,14 +1130,46 @@ fn unmatched_call_open(prefix: &str) -> Option<usize> {
     stack.last().copied()
 }
 
+fn complete_environment(
+    snapshot: &CompletionSnapshot,
+    token: &str,
+    span: Range<usize>,
+) -> Option<Vec<CompletionItem>> {
+    let prefix = token.strip_prefix('$')?;
+    if prefix.contains(|ch: char| !(ch == '_' || ch.is_ascii_alphanumeric())) {
+        return None;
+    }
+    Some(
+        snapshot
+            .environment_names
+            .iter()
+            .filter(|name| name.starts_with(prefix))
+            .map(|name| CompletionItem {
+                replacement: format!("${name}"),
+                span: span.clone(),
+                description: Some("environment variable".into()),
+                kind: Some(ItemKind::Variable),
+            })
+            .collect(),
+    )
+}
+
 fn complete_commands(
     snapshot: &CompletionSnapshot,
     prefix: &str,
     span: Range<usize>,
 ) -> Vec<CompletionItem> {
     let mut items = Vec::new();
+    if text_matches(prefix, "prompt") && !snapshot.builtins.iter().any(|(name, _)| name == "prompt") {
+        items.push(CompletionItem {
+            replacement: "prompt".into(),
+            span: span.clone(),
+            description: Some("prompt diagnostics".into()),
+            kind: Some(ItemKind::Builtin),
+        });
+    }
     for (name, description) in &snapshot.builtins {
-        if name.starts_with(prefix) {
+        if text_matches(prefix, name) {
             items.push(CompletionItem {
                 replacement: name.clone(),
                 span: span.clone(),
@@ -1026,7 +1179,7 @@ fn complete_commands(
         }
     }
     for name in &snapshot.aliases {
-        if name.starts_with(prefix) {
+        if text_matches(prefix, name) {
             items.push(CompletionItem {
                 replacement: name.clone(),
                 span: span.clone(),
@@ -1036,7 +1189,7 @@ fn complete_commands(
         }
     }
     for name in &snapshot.executables {
-        if name.starts_with(prefix) {
+        if text_matches(prefix, name) {
             items.push(CompletionItem {
                 replacement: name.clone(),
                 span: span.clone(),
@@ -1046,7 +1199,7 @@ fn complete_commands(
         }
     }
     for name in snapshot.spar_functions.keys() {
-        if name.starts_with(prefix) {
+        if text_matches(prefix, name) {
             items.push(CompletionItem {
                 replacement: format!("{name}("),
                 span: span.clone(),
@@ -1176,7 +1329,9 @@ thread_local! {
 
 #[cfg(test)]
 fn export_ttl() -> std::time::Duration {
-    EXPORT_TTL_OVERRIDE.with(|ttl| ttl.get()).unwrap_or(std::time::Duration::from_secs(5))
+    EXPORT_TTL_OVERRIDE
+        .with(|ttl| ttl.get())
+        .unwrap_or(std::time::Duration::from_secs(5))
 }
 
 /// Marks an export worker as running for one key. Owned (and dropped) by the
@@ -1196,7 +1351,10 @@ impl InFlight {
             }
             guard.in_flight.push(key.clone());
         }
-        Some(InFlight { state, key: key.clone() })
+        Some(InFlight {
+            state,
+            key: key.clone(),
+        })
     }
 }
 
@@ -1329,6 +1487,49 @@ fn complete_import_names(
     Some(items)
 }
 
+fn complete_prompt_arguments(snapshot: &CompletionSnapshot, line: &str, cursor: usize) -> Option<Vec<CompletionItem>> {
+    let prefix = &line[..cursor];
+    let words: Vec<_> = prefix.split_whitespace().collect();
+    if words.first() != Some(&"prompt")
+        || (words.len() == 1 && !prefix.ends_with(char::is_whitespace))
+    {
+        return None;
+    }
+    let typed = if prefix.ends_with(char::is_whitespace) {
+        ""
+    } else {
+        *words.last()?
+    };
+    let position = if prefix.ends_with(char::is_whitespace) { words.len() } else { words.len() - 1 };
+    let command = words.get(1).copied();
+    let subcommand = words.get(2).copied();
+    let names: Vec<&str> = match (position, command, subcommand) {
+        (1, _, _) => vec!["profile", "theme", "module", "list", "current", "preview", "use", "save", "status", "timings", "modules", "inspect", "doctor", "reload", "cache", "help", "--help"],
+        (2, Some("cache"), _) => vec!["clear"],
+        (2, Some("profile"), _) => vec!["list", "current", "preview", "use", "save", "--help"],
+        (2, Some("theme"), _) => vec!["list", "current", "preview", "use", "save", "--help"],
+        (2, Some("module"), _) => vec!["list", "inspect", "enable", "disable", "--help"],
+        (2, Some("use" | "save" | "preview"), _) => snapshot.prompt_profile_names.iter().map(String::as_str).collect(),
+        (2, Some("inspect"), _) => snapshot.prompt_module_names.iter().map(String::as_str).collect(),
+        (3, Some("profile"), Some("use" | "save" | "preview")) => snapshot.prompt_profile_names.iter().map(String::as_str).collect(),
+        (3, Some("theme"), Some("use" | "save" | "preview")) => snapshot.prompt_theme_names.iter().map(String::as_str).collect(),
+        (3, Some("module"), Some("inspect" | "enable" | "disable")) => snapshot.prompt_module_names.iter().map(String::as_str).collect(),
+        _ => Vec::new(),
+    };
+    Some(
+        names
+            .iter()
+            .filter(|name| name.starts_with(typed))
+            .map(|name| CompletionItem {
+                replacement: (*name).into(),
+                span: cursor - typed.len()..cursor,
+                description: Some("prompt diagnostic".into()),
+                kind: Some(ItemKind::Keyword),
+            })
+            .collect(),
+    )
+}
+
 fn complete_theme_arguments(
     snapshot: &CompletionSnapshot,
     line: &str,
@@ -1432,6 +1633,22 @@ fn complete_paths(
     mode: PathCompletionMode,
 ) -> Vec<CompletionItem> {
     let (quote, path_token) = completion_path_token(token);
+    // Backslash-escaped characters outside quotes (`my\ file`) name the plain character.
+    let unescaped;
+    let path_token = if quote.is_none() && path_token.contains('\\') {
+        let mut plain = String::with_capacity(path_token.len());
+        let mut chars = path_token.chars();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\\' => plain.extend(chars.next()),
+                other => plain.push(other),
+            }
+        }
+        unescaped = plain;
+        unescaped.as_str()
+    } else {
+        path_token
+    };
     if path_token == "~" {
         return snapshot.home.as_ref().map_or_else(Vec::new, |_| {
             vec![CompletionItem {
@@ -1452,7 +1669,7 @@ fn complete_paths(
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
-        if !name.starts_with(&typed_name) {
+        if !text_matches(&typed_name, &name) {
             continue;
         }
         // `Path::is_dir` follows symlinks, which is what an interactive `cd`
@@ -1672,6 +1889,43 @@ mod tests {
         assert_eq!(items[0].span, 13..15);
     }
     #[test]
+    fn prompt_completion_matches_diagnostic_commands() {
+        let snapshot = CompletionSnapshot::default();
+        let items = complete(
+            &snapshot,
+            CompletionRequest {
+                line: "prompt ",
+                cursor: 7,
+            },
+        );
+        assert!(items.iter().any(|item| item.replacement == "modules"));
+        assert!(items.iter().any(|item| item.replacement == "profile"));
+        assert!(items.iter().any(|item| item.replacement == "doctor"));
+        assert!(items.iter().any(|item| item.replacement == "reload"));
+        let items = complete(
+            &snapshot,
+            CompletionRequest {
+                line: "prompt cache ",
+                cursor: 13,
+            },
+        );
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item.replacement.as_str())
+                .collect::<Vec<_>>(),
+            ["clear"]
+        );
+        let mut snapshot = CompletionSnapshot::default();
+        snapshot.set_prompt_catalog(vec!["powerline".into()], vec!["gruvbox".into()], vec!["rust".into()]);
+        for (line, expected) in [("prompt profile use p", "powerline"), ("prompt theme save g", "gruvbox"), ("prompt module inspect r", "rust")] {
+            let items = complete(&snapshot, CompletionRequest { line, cursor: line.len() });
+            assert!(items.iter().any(|item| item.replacement == expected), "{line}");
+        }
+
+    }
+
+    #[test]
     fn ordinary_command_arguments_offer_filesystem_paths() {
         let temp = tempfile::TempDir::new().unwrap();
         std::fs::create_dir(temp.path().join("Projects")).unwrap();
@@ -1807,16 +2061,25 @@ mod tests {
 
     fn theme_snapshot() -> CompletionSnapshot {
         CompletionSnapshot {
-            theme_names: vec![("gruvbox".into(), Some("warm".into())), ("royal".into(), None)],
+            theme_names: vec![
+                ("gruvbox".into(), Some("warm".into())),
+                ("royal".into(), None),
+            ],
             ..CompletionSnapshot::default()
         }
     }
 
     fn at_end(snapshot: &CompletionSnapshot, line: &str) -> Vec<String> {
-        complete(snapshot, CompletionRequest { line, cursor: line.len() })
-            .into_iter()
-            .map(|item| item.replacement)
-            .collect()
+        complete(
+            snapshot,
+            CompletionRequest {
+                line,
+                cursor: line.len(),
+            },
+        )
+        .into_iter()
+        .map(|item| item.replacement)
+        .collect()
     }
 
     #[test]
@@ -2043,6 +2306,26 @@ mod tests {
     }
 
     #[test]
+    fn environment_completion_uses_shell_snapshot() {
+        let mut snapshot = CompletionSnapshot::fixture();
+        snapshot
+            .environment_names
+            .insert("SPARSH_ONLY_IN_SESSION".into());
+        let line = "echo $SPARSH_ONLY";
+        let names: Vec<String> = complete(
+            &snapshot,
+            CompletionRequest {
+                line,
+                cursor: line.len(),
+            },
+        )
+        .into_iter()
+        .map(|item| item.replacement)
+        .collect();
+        assert!(names.contains(&"$SPARSH_ONLY_IN_SESSION".to_string()));
+    }
+
+    #[test]
     fn env_prefix_and_command_basename_are_understood() {
         only_files("FOO=bar cat ");
         only_files("A=1 B=2 /bin/cat ");
@@ -2066,7 +2349,7 @@ mod tests {
         ] {
             only_files(&format!("{c} "));
         }
-        for c in ["man", "alias", "export", "unset", "history"] {
+        for c in ["alias", "export", "unset", "history"] {
             assert!(fixture_names(&format!("{c} ")).is_empty(), "{c}");
         }
     }
@@ -2085,7 +2368,11 @@ mod tests {
         }
     }
 
-    fn complete_at(snapshot: &CompletionSnapshot, line: &str, cursor: usize) -> Vec<CompletionItem> {
+    fn complete_at(
+        snapshot: &CompletionSnapshot,
+        line: &str,
+        cursor: usize,
+    ) -> Vec<CompletionItem> {
         complete(snapshot, CompletionRequest { line, cursor })
     }
 
@@ -2105,11 +2392,17 @@ mod tests {
         let full = format!("{line}}} from \"lib.spar\";");
         let items = complete_at(&snapshot_in(dir.path()), &full, line.len());
         let names: Vec<_> = items.iter().map(|i| i.replacement.as_str()).collect();
-        assert!(names.contains(&"port") && names.contains(&"greet"), "{names:?}");
+        assert!(
+            names.contains(&"port") && names.contains(&"greet"),
+            "{names:?}"
+        );
         assert!(!names.contains(&"hidden"), "{names:?}");
         let port = items.iter().find(|i| i.replacement == "port").unwrap();
         assert_eq!(port.kind, Some(ItemKind::Variable));
-        assert!(port.description.as_deref().is_some_and(|d| d.contains("int")));
+        assert!(port
+            .description
+            .as_deref()
+            .is_some_and(|d| d.contains("int")));
         let greet = items.iter().find(|i| i.replacement == "greet").unwrap();
         assert_eq!(greet.kind, Some(ItemKind::Function));
         assert_eq!(greet.span, line.len()..line.len());
@@ -2130,7 +2423,9 @@ mod tests {
     fn import_braces_with_missing_target_return_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let snap = snapshot_in(dir.path());
-        assert!(import_names(&snap, "import { } from \"nope.spar\";", "import { ".len()).is_empty());
+        assert!(
+            import_names(&snap, "import { } from \"nope.spar\";", "import { ".len()).is_empty()
+        );
         assert!(import_names(&snap, "import { ", "import { ".len()).is_empty());
         std::fs::create_dir(dir.path().join("d")).unwrap();
         assert!(import_names(&snap, "import { } from \"d\";", "import { ".len()).is_empty());
@@ -2156,7 +2451,10 @@ mod tests {
         let line = "import \"li";
         assert_eq!(import_names(&snap, line, line.len()), vec!["\"lib.spar\""]);
         let line = "import { port } from \"./li";
-        assert_eq!(import_names(&snap, line, line.len()), vec!["\"./lib.spar\""]);
+        assert_eq!(
+            import_names(&snap, line, line.len()),
+            vec!["\"./lib.spar\""]
+        );
     }
 
     #[test]
@@ -2307,7 +2605,10 @@ mod tests {
         let before = calls();
         let first = cached_exports(&target, dir.path(), false, WAIT);
         assert!(!first.is_empty());
-        assert_eq!(cached_exports(&target, dir.path(), false, WAIT).len(), first.len());
+        assert_eq!(
+            cached_exports(&target, dir.path(), false, WAIT).len(),
+            first.len()
+        );
         assert_eq!(calls() - before, 1);
     }
 
@@ -2329,7 +2630,11 @@ mod tests {
     fn the_cache_is_bounded() {
         let dir = temp_dir_with("lib.spar", LIB);
         for n in 0..(EXPORT_CACHE_LIMIT + 5) {
-            std::fs::write(dir.path().join(format!("m{n}.spar")), "export var a: int = 1;\n").unwrap();
+            std::fs::write(
+                dir.path().join(format!("m{n}.spar")),
+                "export var a: int = 1;\n",
+            )
+            .unwrap();
             let line = format!("import {{ }} from \"m{n}.spar\";");
             assert_eq!(pkg_names(&line, 9, dir.path()), vec!["a"]);
         }
@@ -2340,12 +2645,28 @@ mod tests {
     fn parse_error_cyclic_and_huge_libraries_do_not_panic() {
         let dir = temp_dir_with("bad.spar", "export var ok: int = 1;\nexport var = = ;\n");
         let names = pkg_names("import { } from \"bad.spar\";", 9, dir.path());
-        assert!(names.is_empty() || names.contains(&"ok".to_string()), "{names:?}");
-        std::fs::write(dir.path().join("a.spar"), "import { y } from \"b.spar\";\nexport var x: int = 1;\n").unwrap();
-        std::fs::write(dir.path().join("b.spar"), "import { x } from \"a.spar\";\nexport var y: int = 1;\n").unwrap();
+        assert!(
+            names.is_empty() || names.contains(&"ok".to_string()),
+            "{names:?}"
+        );
+        std::fs::write(
+            dir.path().join("a.spar"),
+            "import { y } from \"b.spar\";\nexport var x: int = 1;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("b.spar"),
+            "import { x } from \"a.spar\";\nexport var y: int = 1;\n",
+        )
+        .unwrap();
         let names = pkg_names("import { } from \"a.spar\";", 9, dir.path());
-        assert!(names.is_empty() || names.contains(&"x".to_string()), "{names:?}");
-        let big: String = (0..2000).map(|i| format!("export var name{i}: int = {i};\n")).collect();
+        assert!(
+            names.is_empty() || names.contains(&"x".to_string()),
+            "{names:?}"
+        );
+        let big: String = (0..2000)
+            .map(|i| format!("export var name{i}: int = {i};\n"))
+            .collect();
         std::fs::write(dir.path().join("big.spar"), big).unwrap();
         let started = std::time::Instant::now();
         let names = pkg_names("import { } from \"big.spar\";", 9, dir.path());
@@ -2365,7 +2686,9 @@ mod tests {
     #[test]
     fn import_detection_edge_cases() {
         let dir = temp_dir_with("lib.spar", LIB);
-        let fires = |line: &str, cursor: usize| pkg_names(line, cursor, dir.path()).contains(&"port".to_string());
+        let fires = |line: &str, cursor: usize| {
+            pkg_names(line, cursor, dir.path()).contains(&"port".to_string())
+        };
         let full = "import{ } from \"lib.spar\";";
         assert!(fires(full, "import{ ".len()));
         let after = "import { port } from \"lib.spar\";";
@@ -2394,13 +2717,19 @@ mod tests {
     const SCOPE_SESSION: &str = "var count: int = 1;";
 
     fn scope_names(session: &str, line: &str) -> Vec<String> {
-        member_items(session, line).into_iter().map(|i| i.replacement).collect()
+        member_items(session, line)
+            .into_iter()
+            .map(|i| i.replacement)
+            .collect()
     }
 
     #[test]
     fn a_session_variable_is_offered_after_var_x_eq() {
         let items = member_items(SCOPE_SESSION, "var x = co");
-        let count = items.iter().find(|i| i.replacement == "count").expect("count");
+        let count = items
+            .iter()
+            .find(|i| i.replacement == "count")
+            .expect("count");
         assert_eq!(count.kind, Some(ItemKind::Variable));
         assert_eq!(count.description.as_deref(), Some("int"));
         assert_eq!(count.span, 8..10);
@@ -2417,7 +2746,13 @@ mod tests {
     fn scope_items_win_over_snapshot_identifiers_without_duplicates() {
         let mut snapshot = member_snapshot(SCOPE_SESSION);
         snapshot.spar_identifiers.insert("count".into());
-        let items = complete(&snapshot, CompletionRequest { line: "var x = co", cursor: 12 });
+        let items = complete(
+            &snapshot,
+            CompletionRequest {
+                line: "var x = co",
+                cursor: 12,
+            },
+        );
         let hits: Vec<_> = items.iter().filter(|i| i.replacement == "count").collect();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].kind, Some(ItemKind::Variable));
@@ -2445,8 +2780,20 @@ mod tests {
     fn scope_completion_reuses_the_cached_analysis() {
         let snapshot = member_snapshot("var cached_scope_probe: int = 1;");
         let before = analyses();
-        complete(&snapshot, CompletionRequest { line: "var x = ca", cursor: 11 });
-        complete(&snapshot, CompletionRequest { line: "var y = ca", cursor: 11 });
+        complete(
+            &snapshot,
+            CompletionRequest {
+                line: "var x = ca",
+                cursor: 11,
+            },
+        );
+        complete(
+            &snapshot,
+            CompletionRequest {
+                line: "var y = ca",
+                cursor: 11,
+            },
+        );
         assert_eq!(analyses() - before, 1);
     }
 
@@ -2456,16 +2803,20 @@ mod tests {
 
     fn member_snapshot(session: &str) -> CompletionSnapshot {
         let mut snapshot = CompletionSnapshot::default();
-        snapshot.cwd = std::env::temp_dir();
+        snapshot.cwd = PathBuf::from("/nonexistent-sparsh-completion-test");
         snapshot.session_source = session.to_string();
-        snapshot.spar_identifiers = BTreeSet::from(["P".into(), "p".into(), "s".into(), "q".into()]);
+        snapshot.spar_identifiers =
+            BTreeSet::from(["P".into(), "p".into(), "s".into(), "q".into()]);
         snapshot
     }
 
     fn member_items(session: &str, line: &str) -> Vec<CompletionItem> {
         complete(
             &member_snapshot(session),
-            CompletionRequest { line, cursor: line.len() },
+            CompletionRequest {
+                line,
+                cursor: line.len(),
+            },
         )
     }
 
@@ -2494,7 +2845,10 @@ mod tests {
     fn partial_member_name_filters_and_spans_the_partial() {
         let items = member_items(SESSION, "p.na");
         assert_eq!(
-            items.iter().map(|i| i.replacement.as_str()).collect::<Vec<_>>(),
+            items
+                .iter()
+                .map(|i| i.replacement.as_str())
+                .collect::<Vec<_>>(),
             vec!["name"]
         );
         assert_eq!(items[0].span, 2..4);
@@ -2503,7 +2857,10 @@ mod tests {
     #[test]
     fn methods_are_labelled_as_methods() {
         let items = member_items("var s: str = \"x\";", "s.len");
-        let method = items.iter().find(|item| item.replacement == "length").unwrap();
+        let method = items
+            .iter()
+            .find(|item| item.replacement == "length")
+            .unwrap();
         assert_eq!(method.kind, Some(ItemKind::Method));
     }
 
@@ -2518,13 +2875,18 @@ mod tests {
     #[test]
     fn dot_on_a_command_line_offers_no_members() {
         let names = member_names(SESSION, "echo p.");
-        assert!(!names.contains(&"name".to_string()) && !names.contains(&"port".to_string()), "{names:?}");
-        assert!(member_names(SESSION, "ls -l p.").iter().all(|n| n != "name"));
+        assert!(
+            !names.contains(&"name".to_string()) && !names.contains(&"port".to_string()),
+            "{names:?}"
+        );
+        assert!(member_names(SESSION, "ls -l p.")
+            .iter()
+            .all(|n| n != "name"));
     }
 
     #[test]
     fn an_int_literal_is_not_a_receiver() {
-        assert!(member_names(SESSION, "x = 3.").is_empty());
+        assert!(member_names(SESSION, "x = 3.").is_empty(), "{:?}", member_names(SESSION, "x = 3."));
         assert!(member_names(SESSION, "x = 3.1").is_empty());
         assert!(member_names(SESSION, "var y = 3.").is_empty());
         // A name ending in digits is still a receiver.
@@ -2568,9 +2930,27 @@ mod tests {
     fn the_session_source_is_compiled_once_across_tabs() {
         let snapshot = member_snapshot(SESSION);
         let before = analyses();
-        let first = complete(&snapshot, CompletionRequest { line: "p.", cursor: 2 });
-        let second = complete(&snapshot, CompletionRequest { line: "p.na", cursor: 4 });
-        let third = complete(&snapshot, CompletionRequest { line: "var n = p.", cursor: 11 });
+        let first = complete(
+            &snapshot,
+            CompletionRequest {
+                line: "p.",
+                cursor: 2,
+            },
+        );
+        let second = complete(
+            &snapshot,
+            CompletionRequest {
+                line: "p.na",
+                cursor: 4,
+            },
+        );
+        let third = complete(
+            &snapshot,
+            CompletionRequest {
+                line: "var n = p.",
+                cursor: 11,
+            },
+        );
         assert_eq!(analyses() - before, 1);
         assert!(first.len() >= 2 && second.len() == 1 && !third.is_empty());
     }
@@ -2591,7 +2971,13 @@ mod tests {
     fn cached_results_equal_uncached_ones() {
         let snapshot = member_snapshot(SESSION);
         for line in ["p.", "p.na", "p.PO", "var n = p.", "nothing."] {
-            let cached = complete(&snapshot, CompletionRequest { line, cursor: line.len() });
+            let cached = complete(
+                &snapshot,
+                CompletionRequest {
+                    line,
+                    cursor: line.len(),
+                },
+            );
             let source = format!("{SESSION}\n{line}");
             let direct: Vec<_> = spar::intel::complete_members(&spar::intel::IntelRequest {
                 source: &source,
@@ -2613,7 +2999,10 @@ mod tests {
 
     #[test]
     fn non_ascii_partial_is_not_a_member_position() {
-        assert_eq!(member_context(&member_snapshot(SESSION), "p.n\u{e9}", "p.n\u{e9}".len()), None);
+        assert_eq!(
+            member_context(&member_snapshot(SESSION), "p.n\u{e9}", "p.n\u{e9}".len()),
+            None
+        );
         assert_eq!(member_names(SESSION, "p.na"), vec!["name"]);
     }
 
@@ -2633,7 +3022,9 @@ mod tests {
 
     fn call_snapshot(session: &str) -> CompletionSnapshot {
         let mut snapshot = member_snapshot(session);
-        snapshot.spar_functions.insert("build".into(), vec!["profile".into(), "release".into()]);
+        snapshot
+            .spar_functions
+            .insert("build".into(), vec!["profile".into(), "release".into()]);
         snapshot
     }
 
@@ -2645,7 +3036,10 @@ mod tests {
         assert_eq!(hint.text, "build(profile: str, release: bool = false)");
         assert_eq!(hint.active, 0);
         assert_eq!(&hint.text[hint.active_range.clone()], "profile: str");
-        assert_eq!(signature_hint(&snapshot, line, line.len()).as_deref(), Some(hint.text.as_str()));
+        assert_eq!(
+            signature_hint(&snapshot, line, line.len()).as_deref(),
+            Some(hint.text.as_str())
+        );
 
         let line = "build(profile: \"x\", ";
         let hint = signature_hint_info(&snapshot, line, line.len()).expect("hint");
@@ -2656,7 +3050,14 @@ mod tests {
     #[test]
     fn signature_hint_is_none_outside_a_call() {
         let snapshot = call_snapshot(BUILD);
-        for line in ["build", "build(profile: \"x\")", "ls -la", "echo build(", "", "var x = 1"] {
+        for line in [
+            "build",
+            "build(profile: \"x\")",
+            "ls -la",
+            "echo build(",
+            "",
+            "var x = 1",
+        ] {
             assert_eq!(signature_hint(&snapshot, line, line.len()), None, "{line}");
         }
     }
@@ -2697,15 +3098,33 @@ mod tests {
     #[test]
     fn named_parameter_items_describe_type_and_default() {
         let snapshot = call_snapshot(BUILD);
-        let items = complete(&snapshot, CompletionRequest { line: "build(", cursor: 6 });
+        let items = complete(
+            &snapshot,
+            CompletionRequest {
+                line: "build(",
+                cursor: 6,
+            },
+        );
         assert_eq!(items.len(), 1, "{items:?}");
         let line = "build(profile: \"x\", re";
-        let items = complete(&snapshot, CompletionRequest { line, cursor: line.len() });
+        let items = complete(
+            &snapshot,
+            CompletionRequest {
+                line,
+                cursor: line.len(),
+            },
+        );
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].replacement, "release: ");
         assert_eq!(items[0].description.as_deref(), Some("bool = false"));
         let line = "build(pro";
-        let items = complete(&snapshot, CompletionRequest { line, cursor: line.len() });
+        let items = complete(
+            &snapshot,
+            CompletionRequest {
+                line,
+                cursor: line.len(),
+            },
+        );
         assert_eq!(items[0].replacement, "profile: ");
         assert_eq!(items[0].description.as_deref(), Some("str"));
     }
@@ -2713,29 +3132,60 @@ mod tests {
     #[test]
     fn parameter_items_fall_back_when_the_session_does_not_know_the_function() {
         let mut snapshot = CompletionSnapshot::fixture();
-        snapshot.spar_functions.insert("create".into(), vec!["name".into()]);
-        let items = complete(&snapshot, CompletionRequest { line: "create(na", cursor: 9 });
+        snapshot
+            .spar_functions
+            .insert("create".into(), vec!["name".into()]);
+        let items = complete(
+            &snapshot,
+            CompletionRequest {
+                line: "create(na",
+                cursor: 9,
+            },
+        );
         assert_eq!(items[0].description.as_deref(), Some("parameter of create"));
     }
 
     fn kind_of(items: &[CompletionItem], name: &str) -> Option<ItemKind> {
-        items.iter().find(|i| i.replacement == name).unwrap_or_else(|| panic!("{name} missing")).kind
+        items
+            .iter()
+            .find(|i| i.replacement == name)
+            .unwrap_or_else(|| panic!("{name} missing"))
+            .kind
     }
 
     #[test]
     fn every_producer_sets_a_kind() {
         let snapshot = CompletionSnapshot::fixture();
-        let at = |line: &str| complete(&snapshot, CompletionRequest { line, cursor: line.len() });
+        let at = |line: &str| {
+            complete(
+                &snapshot,
+                CompletionRequest {
+                    line,
+                    cursor: line.len(),
+                },
+            )
+        };
         let items = at("g");
         assert_eq!(kind_of(&items, "git"), Some(ItemKind::Command));
         assert_eq!(kind_of(&items, "gs"), Some(ItemKind::Alias));
         assert_eq!(kind_of(&at("p"), "pwd"), Some(ItemKind::Builtin));
-        assert_eq!(kind_of(&at("var x = pro"), "project"), Some(ItemKind::Variable));
+        assert_eq!(
+            kind_of(&at("var x = pro"), "project"),
+            Some(ItemKind::Variable)
+        );
         assert_eq!(kind_of(&at("bu"), "build("), Some(ItemKind::Function));
-        assert_eq!(kind_of(&at("build(pro"), "profile: "), Some(ItemKind::Parameter));
+        assert_eq!(
+            kind_of(&at("build(pro"), "profile: "),
+            Some(ItemKind::Parameter)
+        );
         assert_eq!(kind_of(&at("cd ~"), "~/"), Some(ItemKind::Directory));
         for line in ["cd ", "cat ", "ls "] {
-            assert!(complete_in_fixture_dir(line).iter().all(|i| i.kind.is_some()), "{line}");
+            assert!(
+                complete_in_fixture_dir(line)
+                    .iter()
+                    .all(|i| i.kind.is_some()),
+                "{line}"
+            );
         }
         let dirs = complete_in_fixture_dir("cd ");
         assert!(dirs.iter().all(|i| i.kind == Some(ItemKind::Directory)));
@@ -2753,14 +3203,29 @@ mod tests {
         std::fs::create_dir_all(&b).unwrap();
         let mut snapshot = snapshot_in(root.path());
         snapshot.visited_dirs = vec![
-            crate::DirVisit { path: a.clone(), count: 1, last: 0 },
-            crate::DirVisit { path: b.clone(), count: 9, last: 0 },
-            crate::DirVisit { path: root.path().join("gone"), count: 99, last: 0 },
+            crate::DirVisit {
+                path: a.clone(),
+                count: 1,
+                last: 0,
+            },
+            crate::DirVisit {
+                path: b.clone(),
+                count: 9,
+                last: 0,
+            },
+            crate::DirVisit {
+                path: root.path().join("gone"),
+                count: 99,
+                last: 0,
+            },
         ];
         let all = complete_at(&snapshot, "z ", 2);
         let names: Vec<_> = all.iter().map(|item| item.replacement.clone()).collect();
         assert_eq!(names, ["alpine", "alpha"]);
-        assert_eq!(all[0].description.as_deref(), Some(b.display().to_string().as_str()));
+        assert_eq!(
+            all[0].description.as_deref(),
+            Some(b.display().to_string().as_str())
+        );
         let one = complete_at(&snapshot, "z alph", 6);
         assert_eq!(one.len(), 1);
         let two = complete_at(&snapshot, "z tmp alph", 10);
@@ -2771,26 +3236,46 @@ mod tests {
         // A shared folder name is ambiguous, so the full path is inserted instead.
         let other = root.path().join("x").join("alpha");
         std::fs::create_dir_all(&other).unwrap();
-        snapshot.visited_dirs.push(crate::DirVisit { path: other.clone(), count: 1, last: 0 });
-        let shared: Vec<_> = complete_at(&snapshot, "z alpha", 7).iter().map(|i| i.replacement.clone()).collect();
+        snapshot.visited_dirs.push(crate::DirVisit {
+            path: other.clone(),
+            count: 1,
+            last: 0,
+        });
+        let shared: Vec<_> = complete_at(&snapshot, "z alpha", 7)
+            .iter()
+            .map(|i| i.replacement.clone())
+            .collect();
         assert!(shared.contains(&a.display().to_string()), "{shared:?}");
         // A short name set with `z --set` is what the menu shows and inserts.
         snapshot.dir_aliases = vec![("web".into(), a.clone())];
-        let named: Vec<_> = complete_at(&snapshot, "z ", 2).iter().map(|i| i.replacement.clone()).collect();
+        let named: Vec<_> = complete_at(&snapshot, "z ", 2)
+            .iter()
+            .map(|i| i.replacement.clone())
+            .collect();
         assert!(named.contains(&"web".to_string()), "{named:?}");
     }
 
     #[test]
     fn await_offers_async_functions_pipes_offer_stages_and_formats() {
         let mut snapshot = CompletionSnapshot::fixture();
-        snapshot.spar_functions.insert("dadJokes".into(), vec!["term".into(), "limit".into()]);
-        snapshot.spar_functions.insert("select".into(), vec!["fields".into()]);
+        snapshot
+            .spar_functions
+            .insert("dadJokes".into(), vec!["term".into(), "limit".into()]);
+        snapshot
+            .spar_functions
+            .insert("select".into(), vec!["fields".into()]);
         snapshot.async_functions.insert("dadJokes".into());
         let names = |line: &str| -> Vec<String> {
-            complete(&snapshot, CompletionRequest { line, cursor: line.len() })
-                .into_iter()
-                .map(|item| item.replacement)
-                .collect()
+            complete(
+                &snapshot,
+                CompletionRequest {
+                    line,
+                    cursor: line.len(),
+                },
+            )
+            .into_iter()
+            .map(|item| item.replacement)
+            .collect()
         };
         assert_eq!(names("await "), ["dadJokes"]);
         assert_eq!(names("await dad"), ["dadJokes"]);
@@ -2799,5 +3284,192 @@ mod tests {
         assert!(names("dadJokes() |> to y").contains(&"yaml".to_string()));
         // Not an `await` position: ordinary completion still applies.
         assert!(!names("build ").contains(&"dadJokes".to_string()));
+    }
+
+    #[test]
+    fn command_options_values_and_subcommands_use_cursor_spans() {
+        let snapshot = CompletionSnapshot::fixture();
+        for (line, expected, span) in [
+            ("git --ver", "--version", 4..9),
+            ("git checkout -", "-b", 13..14),
+            ("cargo build --rel", "--release", 12..17),
+            ("ls --color=au", "auto", 11..13),
+            ("git --git-dir repo checkout -", "-b", 28..29),
+        ] {
+            let items = complete(
+                &snapshot,
+                CompletionRequest {
+                    line,
+                    cursor: line.len(),
+                },
+            );
+            assert!(
+                items
+                    .iter()
+                    .any(|item| item.replacement == expected && item.span == span),
+                "{line}: {items:?}"
+            );
+        }
+        let line = "git -- checkout -";
+        let items = complete(
+            &snapshot,
+            CompletionRequest {
+                line,
+                cursor: line.len(),
+            },
+        );
+        assert!(!items.iter().any(|item| item.replacement == "-b"));
+    }
+
+    fn names_at(snapshot: &CompletionSnapshot, line: &str) -> Vec<String> {
+        complete(snapshot, CompletionRequest { line, cursor: line.len() })
+            .into_iter()
+            .map(|item| item.replacement)
+            .collect()
+    }
+
+    fn workdir_snapshot() -> (tempfile::TempDir, CompletionSnapshot) {
+        let dir = tempfile::tempdir().unwrap();
+        for file in ["app.apk", "notes.txt", "photo.jpg"] {
+            std::fs::write(dir.path().join(file), "").unwrap();
+        }
+        std::fs::create_dir(dir.path().join("downloads")).unwrap();
+        let snapshot = CompletionSnapshot { cwd: dir.path().to_path_buf(), ..CompletionSnapshot::default() };
+        (dir, snapshot)
+    }
+
+    #[test]
+    fn adb_subcommands_come_from_the_specification() {
+        let names = names_at(&CompletionSnapshot::default(), "adb ins");
+        assert!(names.contains(&"install".to_string()) && !names.contains(&"push".to_string()), "{names:?}");
+    }
+
+    #[test]
+    fn adb_serial_option_never_offers_local_files() {
+        let (_dir, snapshot) = workdir_snapshot();
+        let names = names_at(&snapshot, "adb -s ");
+        assert!(names.iter().all(|n| !n.ends_with(".txt") && !n.ends_with(".apk") && n != "downloads/"), "{names:?}");
+    }
+
+    #[test]
+    fn adb_install_prefers_apk_files_and_keeps_directories() {
+        let (_dir, snapshot) = workdir_snapshot();
+        assert_eq!(names_at(&snapshot, "adb install "), ["app.apk", "downloads/"]);
+    }
+
+    #[test]
+    fn adb_push_and_pull_distinguish_local_and_remote_positions() {
+        let (_dir, snapshot) = workdir_snapshot();
+        let local = names_at(&snapshot, "adb push ");
+        assert!(local.contains(&"notes.txt".to_string()) && !local.iter().any(|n| n.starts_with("/sdcard")), "{local:?}");
+        let remote = names_at(&snapshot, "adb push notes.txt /sd");
+        assert!(remote.contains(&"/sdcard/".to_string()) && !remote.contains(&"notes.txt".to_string()), "{remote:?}");
+        let pulled_from = names_at(&snapshot, "adb pull /sd");
+        assert!(pulled_from.contains(&"/sdcard/".to_string()), "{pulled_from:?}");
+        assert_eq!(names_at(&snapshot, "adb pull /sdcard/x "), ["downloads/"], "local destination is a directory");
+    }
+
+    #[test]
+    fn serial_option_skips_before_the_subcommand_position() {
+        let (_dir, snapshot) = workdir_snapshot();
+        assert_eq!(names_at(&snapshot, "adb -s emulator-5554 install "), ["app.apk", "downloads/"]);
+    }
+
+    #[test]
+    fn git_checkout_offers_refs_not_files() {
+        let Ok(_) = std::process::Command::new("git").arg("--version").output() else { return };
+        let (dir, snapshot) = workdir_snapshot();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git").args(["-c", "user.email=t@t", "-c", "user.name=t", "-c", "init.defaultBranch=main"])
+                .args(args).current_dir(dir.path()).output().unwrap()
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "x"]);
+        git(&["branch", "feature-login"]);
+        let names = names_at(&snapshot, "git checkout fea");
+        assert_eq!(names, ["feature-login"], "refs only, no files");
+        assert!(!names_at(&snapshot, "git checkout ").contains(&"notes.txt".to_string()));
+    }
+
+    #[test]
+    fn a_backslash_escaped_space_stays_inside_the_word_being_completed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("my file.apk"), "").unwrap();
+        let snapshot = CompletionSnapshot { cwd: dir.path().to_path_buf(), ..CompletionSnapshot::default() };
+        let line = "cat my\\ f";
+        let items = complete(&snapshot, CompletionRequest { line, cursor: line.len() });
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0].replacement, "\"my file.apk\"");
+        assert_eq!(items[0].span, 4..line.len());
+    }
+
+    /// `cargo test --release -p sparsh-core --lib completion_benchmarks -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn completion_benchmarks() {
+        use std::time::Instant;
+        let time = |label: &str, runs: u32, mut f: Box<dyn FnMut()>| {
+            let started = Instant::now();
+            for _ in 0..runs { f(); }
+            eprintln!("BENCH {label:<44} {:>10.1} us/op", started.elapsed().as_secs_f64() * 1e6 / f64::from(runs));
+        };
+        let (_dir, snapshot) = workdir_snapshot();
+        let snapshot = std::rc::Rc::new(snapshot);
+        let line = "adb install ";
+        let s = snapshot.clone();
+        time("context parsing (classify)", 20_000, Box::new(move || { let _ = classify("adb push notes.txt /sd", 23); let _ = &s; }));
+        let s = snapshot.clone();
+        time("warm Tab: adb subcommand slot", 2_000, Box::new(move || { let _ = complete(&s, CompletionRequest { line: "adb p", cursor: 5 }); }));
+        let s = snapshot.clone();
+        time("warm Tab: adb install (4 files)", 2_000, Box::new(move || { let _ = complete(&s, CompletionRequest { line, cursor: line.len() }); }));
+        let s = snapshot.clone();
+        time("inline hint (no subprocess)", 2_000, Box::new(move || { let _ = inline_completion_tail(&s, "adb inst", 8); }));
+        for count in [100usize, 1_000, 10_000] {
+            let names: Vec<String> = (0..count).map(|i| format!("package-{i}-component")).collect();
+            time(&format!("rank {count} candidates (smart)"), 20, Box::new(move || { let _ = names.iter().filter_map(|n| match_score("pkc", n, MatchMode::Smart)).max(); }));
+        }
+    }
+
+    #[test]
+    fn cd_offers_directories_not_files() {
+        let (_dir, snapshot) = workdir_snapshot();
+        assert_eq!(names_at(&snapshot, "cd "), ["downloads/"]);
+    }
+
+    #[test]
+    fn match_modes_change_what_matches() {
+        let (_dir, snapshot) = workdir_snapshot();
+        let was = match_mode();
+        set_match_mode(MatchMode::Prefix);
+        let prefix = names_at(&snapshot, "cat otes");
+        set_match_mode(MatchMode::Smart);
+        let smart = names_at(&snapshot, "cat otes");
+        set_match_mode(was);
+        assert!(prefix.is_empty(), "{prefix:?}");
+        assert_eq!(smart, ["notes.txt"]);
+    }
+
+    #[test]
+    fn attached_include_option_completes_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("include")).unwrap();
+        let snapshot = CompletionSnapshot {
+            cwd: dir.path().to_path_buf(),
+            ..CompletionSnapshot::default()
+        };
+        let line = "gcc -Iin";
+        let items = complete(
+            &snapshot,
+            CompletionRequest {
+                line,
+                cursor: line.len(),
+            },
+        );
+        assert!(
+            items
+                .iter()
+                .any(|item| item.replacement == "include/" && item.span == (6..8)),
+            "{items:?}"
+        );
     }
 }

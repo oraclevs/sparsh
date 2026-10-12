@@ -511,8 +511,18 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 /// A timestamp for people: `9 October 2026, 10:54 AM`, in local time.
 pub fn human_datetime(seconds: i64) -> String {
     const MONTHS: [&str; 12] = [
-        "January", "February", "March", "April", "May", "June", "July", "August", "September",
-        "October", "November", "December",
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
     ];
     let time = seconds as libc::time_t;
     // SAFETY: `localtime_r` only writes into the zeroed `tm` we own.
@@ -579,7 +589,10 @@ mod tests {
         assert_eq!(parse_request("ls -a").unwrap().long, false);
         assert_eq!(parse_request("ls | wc -l"), None);
         assert_eq!(parse_request("ls *.rs"), None);
-        assert_eq!(parse_request("ls --color=auto"), Some(ListRequest::default()));
+        assert_eq!(
+            parse_request("ls --color=auto"),
+            Some(ListRequest::default())
+        );
         assert_eq!(parse_request("ls --color=bogus"), None);
         assert_eq!(parse_request("ls -R"), None);
         assert_eq!(parse_request("lsblk"), None);
@@ -652,13 +665,20 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(names, ["name", "type", "modified"]);
         let Value::Table(long) = list(
-            &ListRequest { long: true, ..ListRequest::default() },
+            &ListRequest {
+                long: true,
+                ..ListRequest::default()
+            },
             dir.path(),
         )
         .unwrap() else {
             panic!("table expected")
         };
-        assert!(long.schema().fields.iter().any(|field| field.name == "size"));
+        assert!(long
+            .schema()
+            .fields
+            .iter()
+            .any(|field| field.name == "size"));
     }
 
     #[test]
@@ -671,7 +691,9 @@ mod tests {
         let Value::Table(table) = list(&request, dir.path()).unwrap() else {
             panic!("table expected")
         };
-        let Value::Object(fields) = &table.rows()[0] else { panic!("record expected") };
+        let Value::Object(fields) = &table.rows()[0] else {
+            panic!("record expected")
+        };
         assert_eq!(fields["size"], Value::Int(7));
     }
 
@@ -681,15 +703,24 @@ mod tests {
         fs::write(dir.path().join("a"), "12345").unwrap();
         fs::create_dir(dir.path().join("sub")).unwrap();
         let Value::Table(table) = list(
-            &ListRequest { long: true, ..ListRequest::default() },
+            &ListRequest {
+                long: true,
+                ..ListRequest::default()
+            },
             dir.path(),
         )
         .unwrap() else {
             panic!("table expected")
         };
         let size = |name: &str| {
-            let row = table.rows().iter().find(|row| text(row, "name") == name).unwrap();
-            let Value::Object(fields) = row else { panic!("record expected") };
+            let row = table
+                .rows()
+                .iter()
+                .find(|row| text(row, "name") == name)
+                .unwrap();
+            let Value::Object(fields) = row else {
+                panic!("record expected")
+            };
             fields["size"].clone()
         };
         assert_eq!(size("a"), Value::Int(5));
@@ -706,7 +737,10 @@ mod tests {
         symlink("real", dir.path().join("link")).unwrap();
 
         let Value::Table(table) = list(
-            &ListRequest { long: true, ..ListRequest::default() },
+            &ListRequest {
+                long: true,
+                ..ListRequest::default()
+            },
             dir.path(),
         )
         .unwrap() else {
@@ -738,7 +772,16 @@ mod tests {
         fs::set_permissions(root.join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
         symlink("README.md", root.join("link")).unwrap();
 
-        let listing = rows(list(&ListRequest { long: true, ..ListRequest::default() }, root).unwrap());
+        let listing = rows(
+            list(
+                &ListRequest {
+                    long: true,
+                    ..ListRequest::default()
+                },
+                root,
+            )
+            .unwrap(),
+        );
         let kinds = listing
             .iter()
             .map(|row| (text(row, "name"), text(row, "type")))

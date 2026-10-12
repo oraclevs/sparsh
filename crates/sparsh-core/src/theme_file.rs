@@ -48,6 +48,21 @@ impl ThemeFileState {
 
     pub fn refresh(&mut self, home: &Path, force: bool) -> ThemeRefresh {
         let path = Self::path(home);
+        if !path.exists() {
+            for old in [
+                home.join(".sparsh/src/.generated/theme.generated.spar"),
+                home.join(".sparsh/src/theme.generated.spar"),
+            ] {
+                if old.is_file() && !old.is_symlink() {
+                    if let Some(parent) = path.parent() {
+                        if fs::create_dir_all(parent).is_ok() && !parent.is_symlink() {
+                            let _ = fs::copy(&old, &path);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
         let bytes = match fs::read(&path) {
             Ok(bytes) => Some(bytes),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -83,7 +98,7 @@ impl ThemeFileState {
     }
 
     pub fn path(home: &Path) -> PathBuf {
-        home.join(".sparsh/src/theme.generated.spar")
+        home.join(".sparsh/.compiled/theme.generated.spar")
     }
 
     fn apply(&mut self, source: Option<ThemeSource>, layer: ThemeLayer) -> ThemeRefresh {
@@ -127,12 +142,11 @@ pub(crate) fn load_source(source: &str, path: &Path) -> Result<(ThemeSource, The
         .value("themeState")
         .ok_or("theme file did not define themeState")?;
     let root = expect_object(value, "themeState")?;
-    let meta = root
-        .get("source")
-        .ok_or("themeState.source is required")?;
+    let meta = root.get("source").ok_or("themeState.source is required")?;
     let meta = expect_object(meta, "themeState.source")?;
     let kind = expect_string(
-        meta.get("kind").ok_or("themeState.source.kind is required")?,
+        meta.get("kind")
+            .ok_or("themeState.source.kind is required")?,
         "themeState.source.kind",
     )?;
     if !SOURCE_KINDS.contains(&kind) {

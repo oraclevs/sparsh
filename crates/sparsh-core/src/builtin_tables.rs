@@ -12,7 +12,11 @@ pub(crate) fn text(value: impl Into<String>) -> Value {
 }
 
 pub(crate) fn optional_text(value: &str) -> Value {
-    if value.is_empty() { Value::Void } else { Value::String(value.to_string()) }
+    if value.is_empty() {
+        Value::Void
+    } else {
+        Value::String(value.to_string())
+    }
 }
 
 pub(crate) fn number(value: usize) -> Value {
@@ -21,7 +25,11 @@ pub(crate) fn number(value: usize) -> Value {
 
 /// ISO 8601 for a stored unix time; `0` means unknown.
 pub(crate) fn when(seconds: u64) -> Value {
-    if seconds == 0 { Value::Void } else { Value::String(crate::listing::format_iso8601(seconds as i64)) }
+    if seconds == 0 {
+        Value::Void
+    } else {
+        Value::String(crate::listing::format_iso8601(seconds as i64))
+    }
 }
 
 /// A table whose columns keep the order the rows were written in.
@@ -37,11 +45,18 @@ pub(crate) fn table(rows: Vec<Row>, columns: &[&str]) -> Result<Value, String> {
         })
         .collect();
     if rows.is_empty() {
-        return Ok(Value::Table(TableValue::with_schema(Vec::new(), spar::Schema::default()).into()));
+        return Ok(Value::Table(
+            TableValue::with_schema(Vec::new(), spar::Schema::default()).into(),
+        ));
     }
     let mut schema = spar::Schema::infer_records(&rows)
         .map_err(|error| format!("cannot build table: {error:?}"))?;
-    let rank = |name: &str| columns.iter().position(|column| *column == name).unwrap_or(columns.len());
+    let rank = |name: &str| {
+        columns
+            .iter()
+            .position(|column| *column == name)
+            .unwrap_or(columns.len())
+    };
     schema.fields.sort_by_key(|field| rank(&field.name));
     Ok(Value::Table(TableValue::with_schema(rows, schema).into()))
 }
@@ -53,8 +68,15 @@ mod tests {
     #[test]
     fn columns_follow_the_requested_order_and_empty_tables_are_valid() {
         let rows = vec![vec![("b", text("x")), ("a", number(1))]];
-        let Value::Table(table_value) = table(rows, &["a", "b"]).unwrap() else { panic!() };
-        let names: Vec<_> = table_value.schema().fields.iter().map(|f| f.name.clone()).collect();
+        let Value::Table(table_value) = table(rows, &["a", "b"]).unwrap() else {
+            panic!()
+        };
+        let names: Vec<_> = table_value
+            .schema()
+            .fields
+            .iter()
+            .map(|f| f.name.clone())
+            .collect();
         assert_eq!(names, ["a", "b"]);
         assert!(table(Vec::new(), &["a"]).is_ok());
     }

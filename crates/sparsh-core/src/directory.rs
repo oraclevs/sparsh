@@ -117,7 +117,9 @@ impl DirectoryService {
 
     /// The current directory first, then the `pushd` stack.
     pub(crate) fn all(&self) -> Vec<PathBuf> {
-        std::iter::once(self.current.clone()).chain(self.stack.iter().cloned()).collect()
+        std::iter::once(self.current.clone())
+            .chain(self.stack.iter().cloned())
+            .collect()
     }
 
     pub(crate) fn render(&self) -> String {

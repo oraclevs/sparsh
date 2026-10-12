@@ -273,7 +273,10 @@ pub(crate) fn expect_object<'a>(
     }
 }
 
-pub(crate) fn expect_string<'a>(value: &'a spar::ConfigValue, path: &str) -> Result<&'a str, String> {
+pub(crate) fn expect_string<'a>(
+    value: &'a spar::ConfigValue,
+    path: &str,
+) -> Result<&'a str, String> {
     match unwrap_option(value) {
         spar::ConfigValue::Str(text) => Ok(text),
         other => Err(format!("{path} must be str, got {}", other.type_name())),

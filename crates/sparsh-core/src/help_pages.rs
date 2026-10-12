@@ -28,7 +28,12 @@ fn page(
     examples: &[Pair],
     see_also: &[&str],
 ) -> HelpPage {
-    let owned = |pairs: &[Pair]| pairs.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+    let owned = |pairs: &[Pair]| {
+        pairs
+            .iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect()
+    };
     HelpPage {
         name: name.into(),
         summary: summary.into(),
@@ -43,14 +48,29 @@ fn page(
 /// The page for `name`, written by hand when one exists and otherwise built
 /// from the builtin's registered description and usage.
 pub fn help_page(name: &str, registry: &BuiltinRegistry) -> Option<HelpPage> {
+    if name == "prompt" || name.starts_with("prompt ") {
+        return written(name);
+    }
     let entry = registry.find(name)?;
     Some(written(entry.name).unwrap_or_else(|| {
-        page(entry.name, entry.description, "", &[entry.usage], &[], &[], &[])
+        page(
+            entry.name,
+            entry.description,
+            "",
+            &[entry.usage],
+            &[],
+            &[],
+            &[],
+        )
     }))
 }
 
 fn written(name: &str) -> Option<HelpPage> {
     Some(match name {
+        "prompt" => page("prompt", "Manage the native prompt", "Profiles control layout and modules. Themes control colors and styling.", &["prompt profile list|current|preview NAME|use NAME|save NAME", "prompt theme list|current|preview NAME|use NAME|save NAME", "prompt module list|inspect ID|enable ID|disable ID", "prompt status|doctor|timings|reload|cache clear"], &[], &[("prompt profile list", "show installed profiles"), ("prompt profile save powerline", "use a profile in new sessions"), ("prompt module list", "show active modules")], &["reload"]),
+        "prompt profile" => page("prompt profile", "Select a prompt layout", "A profile chooses layout and modules. `use` changes this session; `save` also restores the choice in new sessions.", &["prompt profile list", "prompt profile current", "prompt profile preview NAME [THEME]", "prompt profile use NAME", "prompt profile save NAME"], &[], &[("prompt profile list", "show available profiles"), ("prompt profile preview minimal", "render without changing the current profile"), ("prompt profile save powerline", "save a profile for new sessions")], &["prompt theme", "prompt module"]),
+        "prompt theme" => page("prompt theme", "Select prompt styling", "A theme changes colors and styling while the profile keeps its layout and modules.", &["prompt theme list", "prompt theme current", "prompt theme preview NAME", "prompt theme use NAME", "prompt theme save NAME"], &[], &[("prompt theme list", "show available themes"), ("prompt theme use gruvbox", "change styling for this session")], &["prompt profile"]),
+        "prompt module" => page("prompt module", "Inspect prompt modules", "Modules supply segments and optional detectors. Disabled modules do not run.", &["prompt module list", "prompt module inspect ID", "prompt module enable ID", "prompt module disable ID"], &[], &[("prompt module list", "show registered modules"), ("prompt module inspect sparsh-detectors/git", "show detector and cache settings")], &["prompt profile"]),
         "cd" => page(
             "cd",
             "Change the current directory",
@@ -238,7 +258,11 @@ pub fn render_text(page: &HelpPage) -> String {
         out.push_str(&format!("\n{}\n", page.details));
     }
     out.push('\n');
-    out.push_str(if page.usage.len() == 1 { "usage: " } else { "usage:\n  " });
+    out.push_str(if page.usage.len() == 1 {
+        "usage: "
+    } else {
+        "usage:\n  "
+    });
     out.push_str(&page.usage.join("\n  "));
     out.push('\n');
     if !page.options.is_empty() {
@@ -274,7 +298,19 @@ mod tests {
         }
         for name in ["cd", "z", "history", "alias", "ls", "jobs", "path"] {
             let page = written(name).expect(name);
-            assert!(!page.details.is_empty() && !page.examples.is_empty(), "{name}");
+            assert!(
+                !page.details.is_empty() && !page.examples.is_empty(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn prompt_namespace_has_help_pages() {
+        let registry = BuiltinRegistry::new();
+        for name in ["prompt", "prompt profile", "prompt theme", "prompt module"] {
+            let text = render_text(&help_page(name, &registry).expect(name));
+            assert!(text.contains("usage"), "{name}");
         }
     }
 

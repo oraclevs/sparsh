@@ -68,8 +68,17 @@ impl Default for PromptTimeConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PromptBackend {
+    Builtin,
+    #[default]
+    Native,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PromptConfig {
+    pub backend: PromptBackend,
+    pub native_factory: Option<String>,
     pub show_status: bool,
     pub show_duration: bool,
     pub duration_threshold_ms: u64,
@@ -84,6 +93,8 @@ pub struct PromptConfig {
 impl Default for PromptConfig {
     fn default() -> Self {
         Self {
+            backend: PromptBackend::Native,
+            native_factory: None,
             show_status: true,
             show_duration: true,
             duration_threshold_ms: 2_000,
@@ -115,11 +126,12 @@ impl Default for HistoryConfig {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompletionConfig {
     pub enabled: bool,
+    pub match_mode: crate::MatchMode,
 }
 
 impl Default for CompletionConfig {
     fn default() -> Self {
-        Self { enabled: true }
+        Self { enabled: true, match_mode: crate::MatchMode::default() }
     }
 }
 
@@ -148,11 +160,14 @@ pub struct ThemeKindConfig {
     pub name: String,
     pub description: Option<String>,
     pub layer: crate::ThemeLayer,
+    /// Package module and export (`module#symbol`) loaded when selected.
+    pub source: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SparshConfig {
     pub aliases: Vec<(String, Vec<String>)>,
+    pub abbreviations: Vec<crate::Abbreviation>,
     pub environment: Vec<EnvironmentVariableConfig>,
     pub prompt: PromptConfig,
     pub history: HistoryConfig,
@@ -194,6 +209,13 @@ impl SparshConfig {
         }
         let mut aliases = AliasService::new();
         aliases.define_many(&self.aliases)?;
+        let mut names = std::collections::BTreeSet::new();
+        for abbreviation in &self.abbreviations {
+            crate::abbreviation::validate(abbreviation)?;
+            if !names.insert(&abbreviation.name) {
+                return Err(format!("duplicate abbreviation `{}`", abbreviation.name));
+            }
+        }
 
         let mut environment = EnvironmentService::from_pairs_for_validation();
         environment.ensure_many(
@@ -295,14 +317,64 @@ pub(crate) fn evaluate_source_in_session(
         session.eval(source).map_err(ConfigLoadError::Spar)?;
     }
 
-    let config = if let Some(value) = session.value("configuration") {
+    let config = if session.function_names().any(|name| name == "configuration") {
+        config_from_function(session)?
+    } else if let Some(value) = session.value("configuration") {
         config_from_value(value).map_err(ConfigLoadError::Invalid)?
     } else {
-        match session.construct_default("Config").map_err(ConfigLoadError::Spar)? {
+        match session
+            .construct_default("Config")
+            .map_err(ConfigLoadError::Spar)?
+        {
             Some(value) => config_from_value(&value).map_err(ConfigLoadError::Invalid)?,
             None => SparshConfig::default(),
         }
     };
+    config.validate().map_err(ConfigLoadError::Invalid)?;
+    Ok(config)
+}
+
+fn config_from_function(session: &spar::Session) -> Result<SparshConfig, ConfigLoadError> {
+    let program = session.compile_committed().map_err(ConfigLoadError::Spar)?;
+    let value = configuration_runtime_value(&program)?;
+    config_from_runtime_value(value)
+}
+
+pub(crate) fn configuration_runtime_value(
+    program: &std::sync::Arc<spar::CompiledProgram>,
+) -> Result<spar::Value, ConfigLoadError> {
+    let prepared = spar::PreparedRuntime::new(
+        std::sync::Arc::clone(program),
+        spar::RuntimeContext::for_base_dir(program.base_dir()),
+    ).map_err(ConfigLoadError::Spar)?;
+    let entry = program.function_entry("configuration")
+        .ok_or_else(|| ConfigLoadError::Invalid("configuration() is unavailable".into()))?;
+    prepared.call(
+        spar::Value::Function(entry),
+        vec![],
+        spar::RuntimeContext::for_base_dir(program.base_dir()),
+    ).map_err(ConfigLoadError::Spar)
+}
+
+pub(crate) fn config_from_runtime_value(value: spar::Value) -> Result<SparshConfig, ConfigLoadError> {
+    let spar::Value::Object(mut root) = value else {
+        return Err(ConfigLoadError::Invalid("configuration() must return SparshConfig".into()));
+    };
+    let prompt = root.remove("prompt");
+    let static_value = spar::Value::Object(root).try_into_config(&spar::Span::dummy())
+        .map_err(|error| ConfigLoadError::Spar(vec![error]))?;
+    let mut config = config_from_value(&static_value).map_err(ConfigLoadError::Invalid)?;
+    if let Some(spar::Value::Option(Some(prompt))) = prompt {
+        if let spar::Value::Object(fields) = *prompt {
+            if let Some(settings) = fields.get("settings") {
+                let static_settings = settings.clone().try_into_config(&spar::Span::dummy())
+                    .map_err(|error| ConfigLoadError::Spar(vec![error]))?;
+                let (parsed, issues) = crate::prompt_config::parse_prompt(&normalize_optional_config(static_settings));
+                config.prompt = parsed;
+                config.prompt_issues = issues;
+            }
+        }
+    }
     config.validate().map_err(ConfigLoadError::Invalid)?;
     Ok(config)
 }
@@ -329,6 +401,7 @@ fn config_from_value(value: &ConfigValue) -> Result<SparshConfig, String> {
         "config",
         &[
             "aliases",
+            "abbreviations",
             "environment",
             "prompt",
             "history",
@@ -355,6 +428,34 @@ fn config_from_value(value: &ConfigValue) -> Result<SparshConfig, String> {
                     &format!("{path}.command"),
                 )?;
                 Ok((name, command))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+    }
+
+    if let Some(value) = root.get("abbreviations") {
+        config.abbreviations = expect_list(value, "config.abbreviations")?
+            .iter()
+            .enumerate()
+            .map(|(index, value)| {
+                let path = format!("config.abbreviations[{index}]");
+                let entry = expect_section(value, &path)?;
+                ensure_allowed_fields(entry, &path, &["name", "expansion", "anywhere", "command"])?;
+                Ok(crate::Abbreviation {
+                    name: expect_string(required(entry, "name", &path)?, &format!("{path}.name"))?,
+                    expansion: expect_string(
+                        required(entry, "expansion", &path)?,
+                        &format!("{path}.expansion"),
+                    )?,
+                    anywhere: entry
+                        .get("anywhere")
+                        .map(|value| expect_bool(value, &format!("{path}.anywhere")))
+                        .transpose()?
+                        .unwrap_or(false),
+                    command: entry
+                        .get("command")
+                        .map(|value| expect_string(value, &format!("{path}.command")))
+                        .transpose()?,
+                })
             })
             .collect::<Result<Vec<_>, String>>()?;
     }
@@ -396,7 +497,11 @@ fn config_from_value(value: &ConfigValue) -> Result<SparshConfig, String> {
         // Prompt problems are soft: defaults are used for anything invalid and
         // the issues are reported, so a prompt typo never discards the rest of
         // the configuration.
-        let (prompt, issues) = crate::prompt_config::parse_prompt(value);
+        let settings = match value {
+            ConfigValue::Object(fields) => fields.get("settings").unwrap_or(value),
+            _ => value,
+        };
+        let (prompt, issues) = crate::prompt_config::parse_prompt(settings);
         config.prompt = prompt;
         config.prompt_issues = issues;
     }
@@ -424,7 +529,13 @@ fn config_from_value(value: &ConfigValue) -> Result<SparshConfig, String> {
 
     if let Some(value) = root.get("completion") {
         let completion = expect_section(value, "config.completion")?;
-        ensure_allowed_fields(completion, "config.completion", &["enabled"])?;
+        ensure_allowed_fields(completion, "config.completion", &["enabled", "matchMode"])?;
+        if let Some(value) = completion.get("matchMode") {
+            let name = expect_string(value, "config.completion.matchMode")?;
+            config.completion.match_mode = crate::MatchMode::parse(&name).ok_or_else(|| {
+                format!("config.completion.matchMode must be Exact, Prefix, Fuzzy or Smart, got `{name}`")
+            })?;
+        }
         if let Some(value) = completion.get("enabled") {
             config.completion.enabled = expect_bool(value, "config.completion.enabled")?;
         }
@@ -437,17 +548,27 @@ fn config_from_value(value: &ConfigValue) -> Result<SparshConfig, String> {
             .map(|(index, value)| {
                 let path = format!("config.themes[{index}]");
                 let entry = expect_section(value, &path)?;
-                ensure_allowed_fields(entry, &path, &["name", "description", "theme"])?;
+                ensure_allowed_fields(entry, &path, &["name", "description", "theme", "source"])?;
                 let name = expect_string(required(entry, "name", &path)?, &format!("{path}.name"))?;
                 let description = entry
                     .get("description")
                     .map(|value| expect_string(value, &format!("{path}.description")))
                     .transpose()?;
-                let layer = crate::ThemeLayer::parse(
-                    required(entry, "theme", &path)?,
-                    &format!("{path}.theme"),
-                )?;
-                Ok(ThemeKindConfig { name, description, layer })
+                let layer = entry
+                    .get("theme")
+                    .map(|value| crate::ThemeLayer::parse(value, &format!("{path}.theme")))
+                    .transpose()?
+                    .unwrap_or_default();
+                let source = entry
+                    .get("source")
+                    .map(|value| expect_string(value, &format!("{path}.source")))
+                    .transpose()?;
+                Ok(ThemeKindConfig {
+                    name,
+                    description,
+                    layer,
+                    source,
+                })
             })
             .collect::<Result<Vec<_>, String>>()?;
     }
@@ -640,7 +761,10 @@ mod tests {
     use crate::environment::EnvironmentService;
 
     fn wrapped_config(body: &str) -> String {
-        format!("{}\nstruct Config {{\n{body}\n}};\n", include_str!("../../../examples/sparsh-types.spar"))
+        format!(
+            "{}\nstruct Config {{\n{body}\n}};\n",
+            include_str!("../../../examples/sparsh-types.spar")
+        )
     }
 
     fn example_typed_config(body: &str) -> String {
@@ -654,10 +778,10 @@ mod tests {
         fs::write(
             &file,
             configuration_source(
-                r##"    themes: some(value: [
+                r##"    themes: [
         SparshThemeKind(name: "gruvbox", description: some(value: "warm"), theme: SparshTheme(palette: some(value: SparshThemePalette(accent: some(value: "#fabd2f"))))),
         SparshThemeKind(name: "plain", theme: SparshTheme()),
-    ]),"##,
+    ],"##,
             ),
         )
         .unwrap();
@@ -675,16 +799,28 @@ mod tests {
     #[test]
     fn themes_registry_rejects_bad_names() {
         for (names, needle) in [
-            (r#"SparshThemeKind(name: "a", theme: SparshTheme()), SparshThemeKind(name: "a", theme: SparshTheme())"#, "duplicate"),
-            (r#"SparshThemeKind(name: "", theme: SparshTheme())"#, "config.themes[0].name"),
-            (r#"SparshThemeKind(name: "two words", theme: SparshTheme())"#, "config.themes[0].name"),
-            (r#"SparshThemeKind(name: "default", theme: SparshTheme())"#, "reserved"),
+            (
+                r#"SparshThemeKind(name: "a", theme: SparshTheme()), SparshThemeKind(name: "a", theme: SparshTheme())"#,
+                "duplicate",
+            ),
+            (
+                r#"SparshThemeKind(name: "", theme: SparshTheme())"#,
+                "config.themes[0].name",
+            ),
+            (
+                r#"SparshThemeKind(name: "two words", theme: SparshTheme())"#,
+                "config.themes[0].name",
+            ),
+            (
+                r#"SparshThemeKind(name: "default", theme: SparshTheme())"#,
+                "reserved",
+            ),
         ] {
             let dir = tempdir().unwrap();
             let file = dir.path().join("config.spar");
             fs::write(
                 &file,
-                configuration_source(&format!("    themes: some(value: [{names}]),")),
+                configuration_source(&format!("    themes: [{names}],")),
             )
             .unwrap();
             let error = load_candidate(&file).unwrap_err().to_string();
@@ -713,13 +849,54 @@ mod tests {
     }
 
     #[test]
+    fn configuration_function_sets_static_fields_without_prompt_callbacks() {
+        let mut session = spar::Engine::default().session();
+        let config = evaluate_source_in_session(&mut session, r#"
+fn configuration() -> Record {
+    return { history: { maxEntries: 42; dedupeConsecutive: false; }; };
+};
+"#).unwrap();
+        assert_eq!(config.history.max_entries, 42);
+        assert!(!config.history.dedupe_consecutive);
+    }
+
+    /// Compiled startup state for a catalog of `n` themes that are only listed
+    /// by name and package locator, as the official theme package does.
+    fn catalog_artifact(n: usize) -> (usize, std::time::Duration, usize) {
+        let themes = (0..n)
+            .map(|i| format!(r#"{{ name: "t{i}"; description: "Theme {i}"; source: "pkg/themes/t{i}#t{i}"; }}"#))
+            .collect::<Vec<_>>().join(", ");
+        let mut session = spar::Engine::default().session();
+        evaluate_source_in_session(&mut session, &format!(
+            "fn configuration() -> Record {{ return {{ themes: [{themes}]; }}; }};"
+        )).unwrap();
+        let program = session.compile_committed().unwrap();
+        let value = configuration_runtime_value(&program).unwrap();
+        let bytes = value.to_cache_bytes().unwrap();
+        let started = std::time::Instant::now();
+        let restored = spar::Value::from_cache_bytes(&bytes).unwrap();
+        let decode = started.elapsed();
+        (bytes.len(), decode, config_from_runtime_value(restored).unwrap().themes.len())
+    }
+
+    #[test]
+    fn theme_catalog_scales_as_an_index_not_as_full_themes() {
+        let (one, _, _) = catalog_artifact(1);
+        let (many, decode, listed) = catalog_artifact(300);
+        eprintln!("catalog bytes: 1 theme={one}, 300 themes={many}, decode(300)={decode:?}");
+        assert_eq!(listed, 300);
+        assert!((many - one) / 299 < 160, "per-theme index entry must stay small: {} bytes", (many - one) / 299);
+        assert!(decode < std::time::Duration::from_millis(50));
+    }
+
+    #[test]
     fn configuration_variable_is_the_entry_point() {
         let dir = tempdir().unwrap();
         let file = dir.path().join("config.spar");
         fs::write(
             &file,
             configuration_source(
-                r##"    history: some(value: SparshHistory(maxEntries: some(value: 77))),
+                r##"    history: SparshHistory(maxEntries: 77),
     theme: some(value: SparshTheme(palette: some(value: SparshThemePalette(accent: some(value: "#8ab4f8"))))),"##,
             ),
         )
@@ -737,10 +914,10 @@ mod tests {
         let dir = tempdir().unwrap();
         let file = dir.path().join("config.spar");
         let mut source = configuration_source(
-            "    history: some(value: SparshHistory(maxEntries: some(value: 11))),",
+            "    history: SparshHistory(maxEntries: 11),",
         );
         source.push_str(
-            "struct Config {\n    history: Option<SparshHistory> = some(value: SparshHistory(maxEntries: some(value: 22)));\n};\n",
+            "struct Config {\n    history: Option<SparshHistory> = some(value: SparshHistory(maxEntries: 22));\n};\n",
         );
         fs::write(&file, source).unwrap();
         assert_eq!(load_candidate(&file).unwrap().history.max_entries, 11);
@@ -752,7 +929,10 @@ mod tests {
         let file = dir.path().join("config.spar");
         fs::write(&file, include_str!("../../../examples/sparsh-types.spar")).unwrap();
         let config = load_candidate(&file).unwrap();
-        assert_eq!(config.history.max_entries, HistoryConfig::default().max_entries);
+        assert_eq!(
+            config.history.max_entries,
+            HistoryConfig::default().max_entries
+        );
     }
 
     #[test]
@@ -762,7 +942,7 @@ mod tests {
         fs::write(
             &file,
             example_typed_config(r#"    aliases: Option<List<SparshAlias>> = some(value: [SparshAlias(name: "gs", command: ["git", "status"])]);
-    prompt: Option<SparshPrompt> = some(value: SparshPrompt(path: some(value: SparshPromptPath(parentLength: some(value: 0))), right: some(value: SparshPromptRight(slot2: some(value: SparshPromptSlot(text: "{cpuu}"))))));"#,
+    prompt: Option<SparshPrompt> = some(value: SparshPrompt(settings: SparshPromptSettings(path: some(value: SparshPromptPath(parentLength: some(value: 0))), right: some(value: SparshPromptRight(slot2: some(value: SparshPromptSlot(text: "{cpuu}")))))));"#,
             ),
         )
         .unwrap();
@@ -802,10 +982,19 @@ mod tests {
             ));"##),
         ).unwrap();
         let config = load_candidate(&file).unwrap();
-        assert_eq!(config.theme.palette[&crate::PaletteKey::Accent], crate::ColorSpec::Rgb(138, 180, 248));
+        assert_eq!(
+            config.theme.palette[&crate::PaletteKey::Accent],
+            crate::ColorSpec::Rgb(138, 180, 248)
+        );
         let selected = &config.theme.roles[&crate::ThemeRole::MenuSelected];
-        assert_eq!(selected.foreground, Some(crate::ThemeColor::Palette(crate::PaletteKey::Accent)));
-        assert_eq!(selected.background, Some(crate::ThemeColor::Literal(crate::ColorSpec::Indexed(0))));
+        assert_eq!(
+            selected.foreground,
+            Some(crate::ThemeColor::Palette(crate::PaletteKey::Accent))
+        );
+        assert_eq!(
+            selected.background,
+            Some(crate::ThemeColor::Literal(crate::ColorSpec::Indexed(0)))
+        );
     }
 
     #[test]
@@ -850,9 +1039,9 @@ mod tests {
             &path,
             wrapped_config(r#"    aliases: List<SparshAlias> = [SparshAlias(name: "ll", command: ["ls", "-la"])];
     environment: List<SparshEnvironmentVariable> = [SparshEnvironmentVariable(name: "EDITOR", value: some(value: "nvim")), SparshEnvironmentVariable(name: "PATH", prepend: some(value: ["$HOME/.local/bin", "$HOME/.cargo/bin"]), append: some(value: ["$HOME/.pub-cache/bin"]))];
-    prompt: SparshPrompt = SparshPrompt(showDuration: some(value: false));
-    history: SparshHistory = SparshHistory(path: some(value: "/tmp/sparsh-history"), maxEntries: some(value: 5000), dedupeConsecutive: some(value: false));
-    completion: SparshCompletion = SparshCompletion(enabled: some(value: false));
+    prompt: SparshPrompt = SparshPrompt(settings: SparshPromptSettings(showDuration: some(value: false)));
+    history: SparshHistory = SparshHistory(path: some(value: "/tmp/sparsh-history"), maxEntries: 5000, dedupeConsecutive: false);
+    completion: SparshCompletion = SparshCompletion(enabled: false, matchMode: SparshMatchMode::Fuzzy);
     keybindings: List<SparshKeybinding> = [SparshKeybinding(key: "ctrl+r", action: "historySearch"), SparshKeybinding(key: "alt+e", action: "openEditor")];"#,
             ),
         )
@@ -884,6 +1073,7 @@ mod tests {
         assert_eq!(config.history.max_entries, 5000);
         assert!(!config.history.dedupe_consecutive);
         assert!(!config.completion.enabled);
+        assert_eq!(config.completion.match_mode, crate::MatchMode::Fuzzy);
         assert_eq!(config.keybindings.len(), 2);
         assert_eq!(
             config.keybindings[0].action,
@@ -915,7 +1105,7 @@ mod tests {
         let path = dir.path().join("sparsh.spar");
         fs::write(
             &path,
-            wrapped_config(r#"    prompt: SparshPrompt = SparshPrompt(showStatus: some(value: false), showDuration: some(value: true), durationThresholdMs: some(value: 125), path: some(value: SparshPromptPath(enabled: some(value: true), parentLength: some(value: 1), maxLastLength: some(value: 18), maxWidth: some(value: 40))), git: some(value: SparshPromptGit(enabled: some(value: true), showBranch: some(value: false), showAheadBehind: some(value: false), showStaged: some(value: false), showModified: some(value: false), showUntracked: some(value: false), showConflicts: some(value: false))), time: some(value: SparshPromptTime(enabled: some(value: true), format: some(value: "HH:mm"))));"#,
+            wrapped_config(r#"    prompt: SparshPrompt = SparshPrompt(settings: SparshPromptSettings(showStatus: some(value: false), showDuration: some(value: true), durationThresholdMs: some(value: 125), path: some(value: SparshPromptPath(enabled: some(value: true), parentLength: some(value: 1), maxLastLength: some(value: 18), maxWidth: some(value: 40))), git: some(value: SparshPromptGit(enabled: some(value: true), showBranch: some(value: false), showAheadBehind: some(value: false), showStaged: some(value: false), showModified: some(value: false), showUntracked: some(value: false), showConflicts: some(value: false))), time: some(value: SparshPromptTime(enabled: some(value: true), format: some(value: "HH:mm")))));"#,
             ),
         )
         .unwrap();
@@ -943,7 +1133,8 @@ mod tests {
         let path = dir.path().join("sparsh.spar");
         fs::write(
             &path,
-            wrapped_config(r#"    aliases: List<SparshAlias> = [SparshAlias(name: "g", command: ["git"])];"#,
+            wrapped_config(
+                r#"    aliases: List<SparshAlias> = [SparshAlias(name: "g", command: ["git"])];"#,
             ),
         )
         .unwrap();
@@ -992,6 +1183,16 @@ mod tests {
             .validate()
             .unwrap_err()
             .contains("greater than zero"));
+    }
+
+    #[test]
+    fn spa_config_accepts_typed_abbreviations() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.spar");
+        fs::write(&path, "struct Config { abbreviations: List<Record> = [{ name: \"gs\"; expansion: \"git status\"; anywhere: true; }]; };").unwrap();
+        let config = load_candidate(&path).unwrap();
+        assert_eq!(config.abbreviations[0].name, "gs");
+        assert!(config.abbreviations[0].anywhere);
     }
 
     #[test]

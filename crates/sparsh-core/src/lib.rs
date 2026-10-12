@@ -1,8 +1,10 @@
+mod abbreviation;
 mod alias;
 pub mod builtin;
 mod builtin_tables;
 mod command_args;
 mod completion;
+pub mod compiled_config;
 mod config;
 mod config_home;
 mod directory;
@@ -15,27 +17,33 @@ mod history;
 mod job;
 mod keybinding;
 pub mod listing;
+pub mod native_prompt;
 mod path;
 mod prompt_config;
+pub mod prompt_worker;
 mod resolver;
 mod services;
 mod session;
 mod shell_input;
+mod spa_source;
 mod template;
-mod theme_config;
 mod theme_command;
+mod theme_config;
 mod theme_file;
 pub mod value;
 mod zdir;
 
+pub use abbreviation::Abbreviation;
 pub use builtin::{BuiltinError, BuiltinMetadata, BuiltinOutput, BuiltinRegistry};
 pub use completion::{
-    complete, signature_hint, signature_hint_info, CompletionContext, CompletionItem,
-    CompletionRequest, CompletionSnapshot, ItemKind, SignatureHint,
+    clear_completion_cache, complete, completion_cache_entries, inspect_completion_spec,
+    inline_completion_tail, signature_hint, signature_hint_info, update_man_completions, CompletionContext, CompletionItem,
+    CompletionRequest, CompletionSnapshot, ItemKind, MatchMode, SignatureHint, match_mode, set_match_mode,
 };
 pub use config::{
-    CompletionConfig, ConfigLoadError, EnvironmentVariableConfig, HistoryConfig, PromptConfig,
-    PromptGitConfig, PromptPathConfig, PromptTimeConfig, SparshConfig, ThemeKindConfig,
+    CompletionConfig, ConfigLoadError, EnvironmentVariableConfig, HistoryConfig, PromptBackend,
+    PromptConfig, PromptGitConfig, PromptPathConfig, PromptTimeConfig, SparshConfig,
+    ThemeKindConfig,
 };
 pub use help_pages::{help_page, render_text as render_help_text, HelpPage};
 pub use history::{HistoryAccess, HistoryRecord, HistorySettings};
@@ -44,6 +52,11 @@ pub use keybinding::{
     default_pager_keybindings, merged_pager_keybindings, KeyChord, KeybindingAction,
     KeybindingConfig, KeybindingKey, PagerAction, PagerKeybindingConfig, KEYBINDING_ACTION_NAMES,
     PAGER_ACTION_NAMES,
+};
+pub use native_prompt::{
+    NativePromptContext, NativePromptEngine, NativePromptLayoutNode, NativePromptModuleInfo,
+    NativePromptOutput, NativePromptSegment, NativePromptStyle, NativePromptTheme,
+    NativePromptTiming,
 };
 pub use prompt_config::{
     legacy_time_format_to_strftime, parse_color, ColorSpec, NeededWidgets, PromptIssue,

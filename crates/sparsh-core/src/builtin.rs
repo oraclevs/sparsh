@@ -449,6 +449,24 @@ impl BuiltinRegistry {
                     pkg::pkg
                 ),
                 builtin!(
+                    "completions",
+                    "Manage command completion specifications",
+                    "completions update [COMMAND] | rebuild [COMMAND] | list | inspect COMMAND | clear-cache",
+                    "session",
+                    false,
+                    true,
+                    completions
+                ),
+                builtin!(
+                    "abbr",
+                    "Manage editor abbreviations",
+                    "abbr [list | show NAME | add [--anywhere] NAME EXPANSION | set [--anywhere] NAME EXPANSION | remove NAME | rename OLD NEW]",
+                    "session",
+                    true,
+                    true,
+                    abbr
+                ),
+                builtin!(
                     "theme",
                     "Show and manage colors",
                     "theme [list | set NAME | set default | set --accent #rrggbb | import pywal|FILE | export FILE]",
@@ -541,7 +559,11 @@ fn cd(args: &[String], context: &mut BuiltinContext<'_>, _: &BuiltinRegistry) ->
     Ok(success(None))
 }
 
-fn z(args: &[String], context: &mut BuiltinContext<'_>, registry: &BuiltinRegistry) -> BuiltinResult {
+fn z(
+    args: &[String],
+    context: &mut BuiltinContext<'_>,
+    registry: &BuiltinRegistry,
+) -> BuiltinResult {
     let direct = args.len() == 1
         && !args[0].starts_with("--")
         && (args[0] == "-" || args[0].starts_with(['/', '~', '.']));
@@ -572,7 +594,8 @@ fn z(args: &[String], context: &mut BuiltinContext<'_>, registry: &BuiltinRegist
                             .environment
                             .get("HOME")
                             .ok_or_else(|| error("z: HOME is not set"))?;
-                        std::path::PathBuf::from(home).join(target.trim_start_matches('~').trim_start_matches('/'))
+                        std::path::PathBuf::from(home)
+                            .join(target.trim_start_matches('~').trim_start_matches('/'))
                     } else {
                         current.join(target)
                     };
@@ -616,7 +639,9 @@ fn z(args: &[String], context: &mut BuiltinContext<'_>, registry: &BuiltinRegist
             }
             Ok(success(Some(text)))
         }
-        flag if flag.starts_with("--") => Err(usage_error("z [words...] | z --set NAME [DIRECTORY] | z --unset NAME | z --list")),
+        flag if flag.starts_with("--") => Err(usage_error(
+            "z [words...] | z --set NAME [DIRECTORY] | z --unset NAME | z --list",
+        )),
         _ => {
             let visits = history.directories().map_err(error)?;
             let aliases = history.dir_aliases().map_err(error)?;
@@ -627,7 +652,10 @@ fn z(args: &[String], context: &mut BuiltinContext<'_>, registry: &BuiltinRegist
                 .into_iter()
                 .find(|path| path.is_dir())
                 .ok_or_else(|| {
-                    error(format!("z: no visited directory matches `{}`", args.join(" ")))
+                    error(format!(
+                        "z: no visited directory matches `{}`",
+                        args.join(" ")
+                    ))
                 })?;
             context
                 .services
@@ -1034,6 +1062,32 @@ fn srepl(args: &[String], context: &mut BuiltinContext<'_>, _: &BuiltinRegistry)
     Ok(success(None))
 }
 
+fn completions(args: &[String], _: &mut BuiltinContext<'_>, _: &BuiltinRegistry) -> BuiltinResult {
+    let text = match args {
+        [action] if action == "list" => crate::completion_cache_entries().map_err(io_error)?.join("\n") + "\n",
+        [action, command] if action == "inspect" => crate::inspect_completion_spec(command)
+            .ok_or_else(|| error(format!("no completion specification for `{command}`")))?,
+        [action] if action == "clear-cache" => format!("cleared {} specifications\n", crate::clear_completion_cache().map_err(io_error)?),
+        [action] if action == "update" || action == "rebuild" =>
+            format!("updated {} specifications\n", crate::update_man_completions(None).map_err(io_error)?),
+        [action, command] if action == "update" || action == "rebuild" =>
+            format!("updated {} specifications\n", crate::update_man_completions(Some(command)).map_err(io_error)?),
+        _ => return Err(usage_error("completions update [COMMAND] | rebuild [COMMAND] | list | inspect COMMAND | clear-cache")),
+    };
+    Ok(success(Some(text)))
+}
+
+fn abbr(args: &[String], context: &mut BuiltinContext<'_>, _: &BuiltinRegistry) -> BuiltinResult {
+    let home = context
+        .services
+        .environment
+        .get("HOME")
+        .ok_or_else(|| error("HOME is not set"))?;
+    let (text, changed) = crate::abbreviation::run(args, Path::new(home)).map_err(error)?;
+    context.requested_reload_config = changed;
+    Ok(success(Some(text)))
+}
+
 fn theme(args: &[String], context: &mut BuiltinContext<'_>, _: &BuiltinRegistry) -> BuiltinResult {
     context.requested_theme = Some(args.to_vec());
     Ok(success(None))
@@ -1158,6 +1212,8 @@ mod tests {
             "deactivate",
             "reload",
             "theme",
+            "abbr",
+            "completions",
             "srepl",
             "pkg",
             "exit",

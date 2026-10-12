@@ -3,11 +3,11 @@ use std::fs::{self, File, FileTimes};
 use std::path::Path;
 
 fn setup(home: &Path) {
-    fs::create_dir_all(home.join(".sparsh/src")).unwrap();
+    fs::create_dir_all(home.join(".sparsh/.compiled")).unwrap();
 }
 
 fn theme_path(home: &Path) -> std::path::PathBuf {
-    home.join(".sparsh/src/theme.generated.spar")
+    home.join(".sparsh/.compiled/theme.generated.spar")
 }
 
 fn source(color: &str) -> String {
@@ -69,7 +69,11 @@ fn state_file_rejects_code_and_keeps_last_valid() {
 fn state_file_rejects_unknown_source_kind() {
     let home = tempfile::tempdir().unwrap();
     setup(home.path());
-    fs::write(theme_path(home.path()), STATE.replace("registered", "mystery")).unwrap();
+    fs::write(
+        theme_path(home.path()),
+        STATE.replace("registered", "mystery"),
+    )
+    .unwrap();
     let mut state = ThemeFileState::default();
     let refresh = state.refresh(home.path(), false);
     assert!(refresh.notice.unwrap().contains("source.kind"));
@@ -145,4 +149,17 @@ fn reloads_same_size_replacement_even_with_same_mtime() {
         state.layer().palette[&PaletteKey::Accent],
         ColorSpec::Rgb(0x44, 0x55, 0x66)
     );
+}
+
+#[test]
+fn copies_legacy_generated_theme_into_compiled_directory() {
+    let home = tempfile::tempdir().unwrap();
+    fs::create_dir_all(home.path().join(".sparsh/src")).unwrap();
+    let old = home.path().join(".sparsh/src/theme.generated.spar");
+    fs::write(&old, STATE).unwrap();
+    let mut state = ThemeFileState::default();
+    let refresh = state.refresh(home.path(), false);
+    assert!(refresh.changed);
+    assert!(old.exists());
+    assert!(theme_path(home.path()).is_file());
 }

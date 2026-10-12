@@ -12,9 +12,14 @@ pub(crate) struct FunctionOutput {
     pub status: i32,
 }
 
-pub(crate) fn shell_result_output(value: spar::InteractiveEvalResult) -> Result<FunctionOutput, ShellError> {
+pub(crate) fn shell_result_output(
+    value: spar::InteractiveEvalResult,
+) -> Result<FunctionOutput, ShellError> {
     let spar::InteractiveEvalResult::Value(spar::ConfigValue::Result(result)) = value else {
-        return Err(ShellError::Process { message: "ShellResult function did not return ok or err".into(), status: 2 });
+        return Err(ShellError::Process {
+            message: "ShellResult function did not return ok or err".into(),
+            status: 2,
+        });
     };
     match result {
         Ok(value) => {
@@ -23,12 +28,25 @@ pub(crate) fn shell_result_output(value: spar::InteractiveEvalResult) -> Result<
                 spar::ConfigValue::Str(text) => line_bytes(text),
                 other => {
                     let runtime = spar::Value::from_config(other);
-                    let bytes = spar::StructuredFormatRegistry::builtin().encode_values("json", &[runtime])
-                        .map_err(|error| ShellError::Process { message: format!("cannot encode ShellResult value: {error}"), status: 2 })?;
-                    line_bytes(String::from_utf8(bytes).map_err(|error| ShellError::Process { message: error.to_string(), status: 2 })?)
+                    let bytes = spar::StructuredFormatRegistry::builtin()
+                        .encode_values("json", &[runtime])
+                        .map_err(|error| ShellError::Process {
+                            message: format!("cannot encode ShellResult value: {error}"),
+                            status: 2,
+                        })?;
+                    line_bytes(
+                        String::from_utf8(bytes).map_err(|error| ShellError::Process {
+                            message: error.to_string(),
+                            status: 2,
+                        })?,
+                    )
                 }
             };
-            Ok(FunctionOutput { stdout, stderr: Vec::new(), status: 0 })
+            Ok(FunctionOutput {
+                stdout,
+                stderr: Vec::new(),
+                status: 0,
+            })
         }
         Err(error) => Ok(FunctionOutput {
             stdout: Vec::new(),
@@ -38,22 +56,44 @@ pub(crate) fn shell_result_output(value: spar::InteractiveEvalResult) -> Result<
     }
 }
 
-pub(crate) fn shell_result_runtime_output(value: spar::Value) -> Result<FunctionOutput, ShellError> {
+pub(crate) fn shell_result_runtime_output(
+    value: spar::Value,
+) -> Result<FunctionOutput, ShellError> {
     let spar::Value::Result(result) = value else {
-        return Err(ShellError::Process { message: "ShellResult function did not return ok or err".into(), status: 2 });
+        return Err(ShellError::Process {
+            message: "ShellResult function did not return ok or err".into(),
+            status: 2,
+        });
     };
     match result {
-        Ok(value) if value.quiet => Ok(FunctionOutput { stdout: Vec::new(), stderr: Vec::new(), status: 0 }),
+        Ok(value) if value.quiet => Ok(FunctionOutput {
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            status: 0,
+        }),
         Ok(value) => {
             let stdout = match *value.value {
                 spar::Value::String(text) => line_bytes(text),
                 other => {
-                    let bytes = spar::StructuredFormatRegistry::builtin().encode_values("json", &[other])
-                        .map_err(|error| ShellError::Process { message: format!("cannot encode ShellResult value: {error}"), status: 2 })?;
-                    line_bytes(String::from_utf8(bytes).map_err(|error| ShellError::Process { message: error.to_string(), status: 2 })?)
+                    let bytes = spar::StructuredFormatRegistry::builtin()
+                        .encode_values("json", &[other])
+                        .map_err(|error| ShellError::Process {
+                            message: format!("cannot encode ShellResult value: {error}"),
+                            status: 2,
+                        })?;
+                    line_bytes(
+                        String::from_utf8(bytes).map_err(|error| ShellError::Process {
+                            message: error.to_string(),
+                            status: 2,
+                        })?,
+                    )
                 }
             };
-            Ok(FunctionOutput { stdout, stderr: Vec::new(), status: 0 })
+            Ok(FunctionOutput {
+                stdout,
+                stderr: Vec::new(),
+                status: 0,
+            })
         }
         Err(error) => Ok(FunctionOutput {
             stdout: Vec::new(),
@@ -64,7 +104,9 @@ pub(crate) fn shell_result_runtime_output(value: spar::Value) -> Result<Function
 }
 
 fn line_bytes(mut value: String) -> Vec<u8> {
-    if !value.ends_with('\n') { value.push('\n'); }
+    if !value.ends_with('\n') {
+        value.push('\n');
+    }
     value.into_bytes()
 }
 
@@ -114,7 +156,11 @@ pub(crate) fn compose_function_pipeline(
     last_status: i32,
 ) -> Result<Option<ComposedFunctionPipeline>, ShellError> {
     let stages = split_top_level_pipeline(source);
-    if stages.len() < 2 || !stages.iter().any(|stage| is_explicit_call(strip_await(stage.trim()))) {
+    if stages.len() < 2
+        || !stages
+            .iter()
+            .any(|stage| is_explicit_call(strip_await(stage.trim())))
+    {
         return Ok(None);
     }
 
@@ -144,7 +190,8 @@ pub(crate) fn compose_function_pipeline(
             let shell_result = matches!(spar.function_return_type(name),
                 Some(spar::ast::SparType::Applied { name, arguments }) if name == "ShellResult" && arguments.len() == 2);
             if shell_result {
-                let value = spar.eval_transient_with_context(stage, cwd, environment)
+                let value = spar
+                    .eval_transient_with_context(stage, cwd, environment)
                     .map_err(|errors| ShellError::from_spar(errors, stage))?;
                 captured_outputs.push(shell_result_output(value)?);
                 commands.push(virtual_command(CAPTURED_OUTPUT_PROGRAM, Vec::new()));
@@ -161,7 +208,11 @@ pub(crate) fn compose_function_pipeline(
             };
             commands.extend(flatten_single_pipeline(plan)?);
             if !captured.is_empty() {
-                captured_outputs.push(FunctionOutput { stdout: captured, stderr: Vec::new(), status: 0 });
+                captured_outputs.push(FunctionOutput {
+                    stdout: captured,
+                    stderr: Vec::new(),
+                    status: 0,
+                });
                 commands.push(virtual_command(CAPTURED_OUTPUT_PROGRAM, Vec::new()));
             }
         } else if let Some(format) = stage.strip_prefix("from ") {
@@ -213,11 +264,23 @@ fn data_value_output(value: spar::Value) -> Result<FunctionOutput, ShellError> {
         other => {
             let bytes = spar::StructuredFormatRegistry::builtin()
                 .encode_values("json", &[other])
-                .map_err(|error| ShellError::Process { message: format!("cannot encode value: {error}"), status: 2 })?;
-            line_bytes(String::from_utf8(bytes).map_err(|error| ShellError::Process { message: error.to_string(), status: 2 })?)
+                .map_err(|error| ShellError::Process {
+                    message: format!("cannot encode value: {error}"),
+                    status: 2,
+                })?;
+            line_bytes(
+                String::from_utf8(bytes).map_err(|error| ShellError::Process {
+                    message: error.to_string(),
+                    status: 2,
+                })?,
+            )
         }
     };
-    Ok(FunctionOutput { stdout, stderr: Vec::new(), status: 0 })
+    Ok(FunctionOutput {
+        stdout,
+        stderr: Vec::new(),
+        status: 0,
+    })
 }
 
 fn virtual_command(program: &str, args: Vec<String>) -> CommandPlan {

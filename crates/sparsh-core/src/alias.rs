@@ -71,8 +71,10 @@ impl AliasService {
             let Some(expansion) = self.entries.get(&words[0]) else {
                 // `ll` works inside chains (`ll && ls`) even with no alias.
                 if words[0] == "ll" && chain.is_empty() {
-                    let mut expanded: Vec<String> =
-                        BUILTIN_LL_ALIAS.iter().map(|word| word.to_string()).collect();
+                    let mut expanded: Vec<String> = BUILTIN_LL_ALIAS
+                        .iter()
+                        .map(|word| word.to_string())
+                        .collect();
                     expanded.push("--color=auto".into());
                     expanded.extend(words.into_iter().skip(1));
                     return Ok(expanded);
@@ -107,7 +109,9 @@ impl AliasService {
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, &[String])> {
-        self.entries.iter().map(|(name, words)| (name.as_str(), words.as_slice()))
+        self.entries
+            .iter()
+            .map(|(name, words)| (name.as_str(), words.as_slice()))
     }
 
     pub(crate) fn render(&self) -> String {

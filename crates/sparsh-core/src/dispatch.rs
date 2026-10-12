@@ -125,7 +125,9 @@ pub(crate) fn is_explicit_call(input: &str) -> bool {
     let name = input[..open].trim();
     let name = name.split_once('<').map_or(name, |(base, _)| base);
     !name.is_empty()
-        && name.split("::").all(|part| part.split('.').all(is_identifier))
+        && name
+            .split("::")
+            .all(|part| part.split('.').all(is_identifier))
 }
 
 /// A real shell byte pipe feeding Spar's explicit decoder (`... | from FORMAT`).

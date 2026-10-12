@@ -337,7 +337,10 @@ impl SparshExecutor<'_> {
                     let mut bytes = input.take().unwrap_or_default();
                     bytes.extend_from_slice(&captured.stdout);
                     if !captured.stderr.is_empty() {
-                        io::stderr().lock().write_all(&captured.stderr).map_err(process_error)?;
+                        io::stderr()
+                            .lock()
+                            .write_all(&captured.stderr)
+                            .map_err(process_error)?;
                     }
                     statuses.push(spar_process::ExitStatus {
                         success: captured.status == 0,
@@ -709,7 +712,7 @@ impl SparshExecutor<'_> {
             requested_reload_config: false,
             requested_exec: None,
             requested_source: None,
-        requested_theme: None,
+            requested_theme: None,
             stdin,
             stdin_available,
             login_shell,
