@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -796,20 +797,60 @@ impl ShellSession {
                     ),
                 };
                 plan.map_err(|errors| ShellError::from_spar(errors, command))
-                    .and_then(|plan| {
-                        crate::execute::execute_plan_with_input(
-                            &plan,
-                            &self.builtins,
-                            &mut self.services,
-                            self.last_status,
-                            self.mode,
-                            heredoc_input,
-                        )
-                    })
+                    .and_then(|plan| self.run_plan_list(plan, heredoc_input))
             }
         };
 
         self.finish_submission(result)
+    }
+
+    /// Runs a command list. `reload`, `source`, `theme` and `exec` need the session, so the
+    /// executor stops at them; they are applied here and the rest of the list continues with
+    /// that command's status. The final result is returned unapplied, as for any other list.
+    fn run_plan_list(
+        &mut self,
+        plan: spar_command::ShellPlan,
+        mut input: Option<Vec<u8>>,
+    ) -> Result<ShellResult, ShellError> {
+        let mut current = plan;
+        let mut success = true;
+        loop {
+            let (result, rest) = crate::execute::execute_plan_resumable(
+                &current,
+                &self.builtins,
+                &mut self.services,
+                self.last_status,
+                success,
+                self.mode,
+                input.take(),
+                Vec::new(),
+            )?;
+            let Some(rest) = rest else { return Ok(result) };
+            if matches!(result, ShellResult::EditorMode(_)) {
+                return Err(ShellError::Process {
+                    message: format!(
+                        "an editor mode change must be the last command in a list; {} command(s) after it were not run",
+                        rest.steps.len()
+                    ),
+                    status: 2,
+                });
+            }
+            match self.finish_submission(Ok(result)) {
+                Ok(ShellResult::Builtin(output)) => {
+                    let _ = io::stdout().write_all(&output.stdout);
+                    let _ = io::stdout().flush();
+                    let _ = io::stderr().write_all(&output.stderr);
+                    success = output.status == 0;
+                }
+                Ok(_) => success = self.last_status == 0,
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    self.last_status = error.status();
+                    success = false;
+                }
+            }
+            current = rest;
+        }
     }
 
     pub fn submit(&mut self, input: &str) -> Result<ShellResult, ShellError> {

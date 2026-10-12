@@ -65,6 +65,44 @@ pub(crate) fn execute_plan_with_captured(
     input: Option<Vec<u8>>,
     captured_outputs: Vec<crate::function_pipeline::FunctionOutput>,
 ) -> Result<ShellResult, ShellError> {
+    let (result, rest) = execute_plan_resumable(
+        plan,
+        registry,
+        services,
+        last_status,
+        true,
+        mode,
+        input,
+        captured_outputs,
+    )?;
+    match rest {
+        // Callers that cannot apply the request in the middle of a list must not lose the rest silently.
+        Some(rest) => Err(ShellError::Process {
+            message: format!(
+                "{} command(s) after this configuration change were not run; run it as its own command",
+                rest.steps.len()
+            ),
+            status: 2,
+        }),
+        None => Ok(result),
+    }
+}
+
+/// Runs `plan` until a command asks the session to change itself (`reload`, `source`, `theme`,
+/// `exec`). Those need the session, so the executor stops there and returns the steps that
+/// follow; the session applies the request and runs them. `initial_success` is the status the
+/// first step's `&&`/`||` join sees.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_plan_resumable(
+    plan: &ShellPlan,
+    registry: &BuiltinRegistry,
+    services: &mut ShellServices,
+    last_status: i32,
+    initial_success: bool,
+    mode: SessionMode,
+    input: Option<Vec<u8>>,
+    captured_outputs: Vec<crate::function_pipeline::FunctionOutput>,
+) -> Result<(ShellResult, Option<ShellPlan>), ShellError> {
     let mut executor = SparshExecutor {
         captured_outputs: captured_outputs.into(),
         pending_stdin: input,
@@ -81,47 +119,92 @@ pub(crate) fn execute_plan_with_captured(
         last_result: None,
         deferred_error: None,
     };
-    let outcome = spar_process::run_plan(plan, &mut executor)?;
+    let mut outcome = spar_process::PlanOutcome {
+        success: initial_success,
+        exit_code: if initial_success { 0 } else { last_status },
+    };
+    let mut rest = None;
+    for (index, (join, step)) in plan.steps.iter().enumerate() {
+        let should_run = match join {
+            spar_command::Join::Always => true,
+            spar_command::Join::OnSuccess => outcome.success,
+            spar_command::Join::OnFailure => !outcome.success,
+        };
+        if !should_run {
+            continue;
+        }
+        let status = match step {
+            spar_command::Step::Command(command) => {
+                spar_process::StepExecutor::run_command(&mut executor, command)?
+            }
+            spar_command::Step::Pipeline(pipeline) => {
+                spar_process::StepExecutor::run_pipeline(&mut executor, pipeline)?
+            }
+        };
+        outcome = spar_process::PlanOutcome {
+            success: status.success,
+            exit_code: status.code.unwrap_or(if status.success { 0 } else { 1 }),
+        };
+        if spar_process::StepExecutor::should_stop(&executor) {
+            if index + 1 < plan.steps.len() {
+                rest = Some(ShellPlan {
+                    steps: plan.steps[index + 1..].to_vec(),
+                });
+            }
+            break;
+        }
+    }
     if let Some(error) = executor.deferred_error.take() {
         return Err(ShellError::Builtin(error));
     }
     if let Some(status) = executor.requested_exit {
-        return Ok(ShellResult::Exit(status));
+        // `echo a; exit` must still print `a`.
+        executor.flush_previous_builtin_output();
+        return Ok((ShellResult::Exit(status), None));
     }
     if let Some(mode) = executor.requested_editor_mode {
-        return Ok(ShellResult::EditorMode(mode));
+        return Ok((ShellResult::EditorMode(mode), rest));
     }
     if executor.requested_reload_config {
-        return Ok(match executor.last_result {
+        let result = match executor.last_result {
             Some(ShellResult::Builtin(output))
                 if !output.stdout.is_empty() || !output.stderr.is_empty() =>
             {
                 ShellResult::ReloadConfigWith(output)
             }
             _ => ShellResult::ReloadConfig,
-        });
+        };
+        return Ok((result, rest));
     }
-    if let Some((words, template)) = executor.requested_exec {
-        return Ok(ShellResult::ExecRequest {
-            words,
-            template: Box::new(template),
-        });
+    if let Some((words, template)) = executor.requested_exec.take() {
+        // A successful exec never returns, so earlier output must be written first.
+        executor.flush_previous_builtin_output();
+        return Ok((
+            ShellResult::ExecRequest {
+                words,
+                template: Box::new(template),
+            },
+            rest,
+        ));
     }
     if let Some(request) = executor.requested_source {
-        return Ok(ShellResult::SourceRequest(request));
+        return Ok((ShellResult::SourceRequest(request), rest));
     }
     if let Some(args) = executor.requested_theme {
-        return Ok(ShellResult::ThemeRequest(args));
+        return Ok((ShellResult::ThemeRequest(args), rest));
     }
-    Ok(executor.last_result.unwrap_or({
-        ShellResult::Process(spar::ShellPlanOutcome {
-            success: outcome.success,
-            exit_code: outcome.exit_code,
-            signal: None,
-            pid: 0,
-            pipeline: Vec::new(),
-        })
-    }))
+    Ok((
+        executor.last_result.unwrap_or({
+            ShellResult::Process(spar::ShellPlanOutcome {
+                success: outcome.success,
+                exit_code: outcome.exit_code,
+                signal: None,
+                pid: 0,
+                pipeline: Vec::new(),
+            })
+        }),
+        None,
+    ))
 }
 
 struct SparshExecutor<'a> {
