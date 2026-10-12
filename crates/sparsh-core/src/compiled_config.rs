@@ -94,27 +94,26 @@ fn hash(bytes: &[u8]) -> String {
     hex(&digest(bytes))
 }
 
-/// Content digest of an input. The running executable is the exception: hashing
-/// its ~28 MB on every start cost more than the rest of a cached startup, so it
-/// is identified by length and modification time. A replaced binary gets a new
-/// mtime, which only ever invalidates the cache (the safe direction).
+/// Content digest of an input.
 fn file_hash(path: &Path) -> Result<String, String> {
-    let fail = |error: std::io::Error| format!("{}: {error}", path.display());
-    if std::env::current_exe().ok().and_then(|exe| exe.canonicalize().ok()).is_some_and(|exe| exe == path) {
-        let meta = fs::metadata(path).map_err(fail)?;
-        let nanos = meta.modified().ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
-        return Ok(hash(format!("exe:{}:{nanos}", meta.len()).as_bytes()));
-    }
-    fs::read(path).map(|bytes| hash(&bytes)).map_err(fail)
+    fs::read(path).map(|bytes| hash(&bytes)).map_err(|error| format!("{}: {error}", path.display()))
 }
 
 fn normalized(path: &Path) -> Result<PathBuf, String> {
     path.canonicalize().map_err(|error| format!("{}: {error}", path.display()))
 }
 
+/// Identifies the Spar compiler/runtime that wrote an artifact (a content hash of its sources,
+/// computed by `build.rs`), the Bitcode version and [`COMPAT_EPOCH`]. Artifacts from any other
+/// runtime are refused before decoding; the same runtime in a rebuilt executable is accepted.
+pub const RUNTIME_ID: &str = env!("SPARSH_RUNTIME_ID");
+
+/// Bump when sparsh changes what it expects from a compiled configuration in a way the Spar
+/// sources do not show (for example a new required field of `SparshConfig`).
+const COMPAT_EPOCH: u32 = 1;
+
 fn compatibility() -> [u8; 32] {
-    digest(format!("{}:{BITCODE_VERSION}", env!("CARGO_PKG_VERSION")).as_bytes())
+    digest(format!("{RUNTIME_ID}:{BITCODE_VERSION}:{COMPAT_EPOCH}").as_bytes())
 }
 
 fn generation(inputs: &[Input], artifacts: &Artifacts) -> [u8; 32] {
@@ -154,7 +153,7 @@ fn decode_envelope<'a>(bytes: &'a [u8], kind: u8, expected_generation: Option<&[
     if expected_generation.is_some_and(|expected| expected != &generation) {
         return Err("compiled artifact generation mismatch".into());
     }
-    if bytes[44..76] != compatibility() { return Err("compiled artifact runtime or Bitcode version changed".into()); }
+    if bytes[44..76] != compatibility() { return Err("written by a different Spar runtime build, so it is not decoded".into()); }
     let length = u64::from_le_bytes(bytes[76..84].try_into().unwrap());
     let payload = &bytes[HEADER_LEN..];
     if length != payload.len() as u64 || digest(payload) != bytes[84..116] {

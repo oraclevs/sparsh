@@ -12,18 +12,11 @@ const BOOT_DIR: &str = ".boot";
 const FAILED_DIR: &str = ".failed";
 const KEEP_FAILED: usize = 8;
 
-/// Inputs every compiled generation must still match to be activated: the
-/// running binary (native layouts) and the package lock.
+/// Inputs every compiled generation must still match to be activated: the package lock. (The
+/// Spar runtime that wrote it is checked separately, through the artifact's compatibility id.)
 pub(crate) fn required_inputs(root: &Path) -> Vec<PathBuf> {
-    let mut inputs = Vec::new();
-    if let Ok(binary) = std::env::current_exe() {
-        inputs.push(binary);
-    }
     let lock = root.join("spar.package.lock.spar");
-    if lock.is_file() {
-        inputs.push(lock);
-    }
-    inputs
+    if lock.is_file() { vec![lock] } else { Vec::new() }
 }
 
 pub fn is_disabled(root: &Path) -> bool {
@@ -102,12 +95,10 @@ pub fn fingerprint(root: &Path, inputs: &[PathBuf]) -> String {
     use sha2::{Digest, Sha256};
     let mut files = inputs.to_vec();
     files.push(root.join(".compiled/manifest.bin"));
-    if let Ok(binary) = std::env::current_exe() {
-        files.push(binary);
-    }
     files.sort();
     files.dedup();
     let mut hasher = Sha256::new();
+    hasher.update(compiled_config::RUNTIME_ID.as_bytes());
     for file in files {
         hasher.update(file.to_string_lossy().as_bytes());
         match fs::metadata(&file) {

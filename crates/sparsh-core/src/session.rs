@@ -1746,13 +1746,43 @@ impl ShellSession {
                 let generations = crate::compiled_config::generations(&root, &required).unwrap_or_default();
                 let active = generations.iter().find(|g| g.active);
                 let state = self.config_bypass.clone().unwrap_or_else(|| "loaded".into());
+                let newest = generations.iter().map(|g| g.seq).max();
+                let pinned = match (active, newest) {
+                    (Some(a), Some(n)) if a.seq < n => {
+                        format!("yes: generation {} is active but {n} is newer (`reload` recompiles the source and ends this)", a.seq)
+                    }
+                    _ => "no".into(),
+                };
+                let source_state = match active {
+                    None => "no compiled generation yet".to_string(),
+                    Some(g) => match crate::compiled_config::changed_dependencies(&root) {
+                        Ok(changed) if changed.is_empty() => format!("unchanged since generation {}", g.seq),
+                        Ok(changed) => format!(
+                            "changed since generation {}: {} (`reload` applies it)",
+                            g.seq,
+                            changed.iter().take(3).map(|p| p.file_name().map_or(p.display().to_string(), |n| n.to_string_lossy().into_owned())).collect::<Vec<_>>().join(", ")
+                                + if changed.len() > 3 { ", ..." } else { "" }
+                        ),
+                        Err(error) => format!("unknown ({error})"),
+                    },
+                };
+                let failed = crate::recovery::failed_load(&root, &self.load_fingerprint(&root));
                 let rows = [
                     ("state", state),
                     ("config root", root.display().to_string()),
                     ("source", crate::config::config_path(&self.services.environment).map(|p| p.display().to_string()).unwrap_or_default()),
                     ("cache", self.config_cache_status.clone()),
                     ("active generation", active.map_or("none".into(), |g| g.seq.to_string())),
+                    ("active created", active.map_or("-".into(), |g| crate::recovery::created_text(g.created))),
+                    ("active usable by this build", active.map_or("-".into(), |g| g.problem.clone().unwrap_or_else(|| "yes".into()))),
+                    ("pinned (rolled back)", pinned),
+                    ("source vs active", source_state),
+                    ("needs repair", match failed {
+                        Some(f) => format!("yes: this source did not finish loading ({} while {}); fix it, then `reload`", f.reason, f.phase),
+                        None => "no".into(),
+                    }),
                     ("retained generations", format!("{} ({} usable)", generations.len(), generations.iter().filter(|g| g.valid).count())),
+                    ("runtime id", crate::compiled_config::RUNTIME_ID.chars().take(12).collect()),
                     ("disabled", crate::recovery::is_disabled(&root).to_string()),
                     ("safe mode", self.safe_mode.to_string()),
                 ]

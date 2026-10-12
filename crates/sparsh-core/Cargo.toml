@@ -19,5 +19,8 @@ spar = { path = "../../../spar", version = "0.6.0" }
 spar-command = { path = "../../../spar-command", version = "0.1.0" }
 spar-process = { path = "../../../spar-process", version = "0.1.0" }
 
+[build-dependencies]
+sha2 = "0.10"
+
 [dev-dependencies]
 tempfile = "3"
