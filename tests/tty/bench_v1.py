@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""Release-build startup and output latency, run against one or more binaries with a
+disposable HOME. Usage: python3 tests/tty/bench_v1.py LABEL=BINARY [LABEL=BINARY ...]
+Prints median and p95 of N runs per scenario (N from BENCH_RUNS, default 30)."""
+import os, statistics, subprocess, sys, tempfile, time
+
+RUNS = int(os.environ.get("BENCH_RUNS", "30"))
+CONFIG = ('struct SparshConfig { aliases: List<Record> = []; };\n'
+          'function configuration() -> SparshConfig { return SparshConfig(); };\n')
+
+
+def home_with_config(real=False):
+    home = tempfile.mkdtemp(prefix="sparsh-bench-")
+    if real:
+        import shutil
+        source = os.path.expanduser("~/.sparsh")
+        shutil.copytree(source, os.path.join(home, ".sparsh"), ignore=shutil.ignore_patterns(".compiled"))
+    else:
+        os.makedirs(os.path.join(home, ".sparsh", "src"))
+        open(os.path.join(home, ".sparsh", "src", "config.spar"), "w").write(CONFIG)
+    return home
+
+
+def env_for(home):
+    return dict(os.environ, HOME=home, XDG_CACHE_HOME=home + "/.cache", XDG_DATA_HOME=home + "/.local/share",
+                XDG_CONFIG_HOME=home + "/.config")
+
+
+def measure(binary, home, args):
+    env = env_for(home)
+    subprocess.run([binary] + args, env=env, capture_output=True)  # warm: fills caches
+    times = []
+    for _ in range(RUNS):
+        start = time.perf_counter()
+        subprocess.run([binary] + args, env=env, capture_output=True)
+        times.append((time.perf_counter() - start) * 1000)
+    times.sort()
+    return statistics.median(times), times[max(0, int(len(times) * 0.95) - 1)]
+
+
+def main():
+    binaries = [arg.split("=", 1) for arg in sys.argv[1:]]
+    scenarios = [
+        ("start, minimal config (cache hit)", False, ["-c", "true"], False),
+        ("start, no config", None, ["-c", "true"], False),
+        ("start, real ~/.sparsh config (cache hit)", True, ["-c", "true"], False),
+        ("start, safe mode", False, ["--safe", "-c", "true"], True),
+        ("builtin text output: alias", False, ["-c", "alias"], False),
+        ("builtin text output: type ls", False, ["-c", "type ls"], False),
+        ("builtin value pipeline: abbr |> take", False, ["-c", "abbr |> take(count: 1)"], True),
+        ("help page as text", False, ["-c", "help abbr"], False),
+        ("help page as record + to json", False, ["-c", "help abbr |> to json"], True),
+        ("config generations (3 retained)", False, ["-c", "config generations"], True),
+    ]
+    print(f"{'scenario':46}" + "".join(f"{label:>24}" for label, _ in binaries))
+    for name, real, args, new_only in scenarios:
+        cells = []
+        for label, binary in binaries:
+            if new_only and label != binaries[-1][0]:
+                cells.append(f"{'n/a':>24}")
+                continue
+            home = home_with_config(True) if real else (tempfile.mkdtemp(prefix="sparsh-bench-") if real is None else home_with_config())
+            if "config generations" in name:
+                for i in range(3):
+                    open(os.path.join(home, ".sparsh", "src", "config.spar"), "a").write(f"// {i}\n")
+                    subprocess.run([binary, "-c", "reload"], env=env_for(home), capture_output=True)
+            median, p95 = measure(binary, home, args)
+            cells.append(f"{median:9.1f} / {p95:9.1f} ms ")
+        print(f"{name:46}" + "".join(f"{c:>24}" for c in cells))
+
+
+main()

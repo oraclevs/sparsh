@@ -710,9 +710,10 @@ sparsh -c 'git status'
 printf 'pwd\n' | sparsh
 sparsh --login
 sparsh --remote-command 'pwd'
+sparsh --safe            # also --no-config, or SPARSH_SAFE=1
 ```
 
-`--help` and `--version` do not initialize a shell session.
+`--help` and `--version` do not initialize a shell session. `--safe` skips all user configuration, packages, the startup hook and prompt callbacks; see [Recovery](#recovery-safe-mode-and-configuration-rollback). A login shell started by `sshd` (`argv[0]` of `-sparsh`) is treated as `--login`.
 
 ## Verification status
 
@@ -732,11 +733,12 @@ Use `prompt timings` for module times and cache hits. The [native prompt API](PR
 ### Abbreviations
 
 Abbreviations change the visible edit buffer on Space or Enter. They do not
-change command resolution like aliases. For example, run
+change command resolution like aliases: an alias is replaced when the command runs, an abbreviation is replaced in the editor and history stores the expanded command. For example, run
 `abbr add gco 'git checkout'`, then type `gco `: the editor displays
 `git checkout ` before execution. `abbr list|show NAME|remove NAME|rename OLD NEW`
 and `abbr set NAME EXPANSION` manage definitions. `abbr add --command git co checkout` expands `co` only after `git`. `--anywhere` on `add` or
-`set` also expands outside command positions. Ctrl+Space inserts a literal
+`set` also expands outside command positions. Tab expands an exact match at
+once (a second Tab completes normally). Ctrl+Space inserts a literal
 space without expanding. Undo can restore the typed abbreviation. Literal rules are supported; cursor markers and regex rules are not yet available.
 
 Definitions persist as SPA in `~/.sparsh/src/abbreviations.spar`. They may also
@@ -745,6 +747,25 @@ be supplied through `configuration.abbreviations` with `name`,
 when names match. Quoted strings, comments, and noninteractive scripts do not
 expand. `abbr` refuses to rewrite a custom SPA file, so custom expressions
 remain intact.
+
+In SPA, `abbreviations: [abbr(name: "cbr", expansion: "cargo build --release"), abbrAfter(command: "git", name: "co", expansion: "checkout"), abbrAnywhere(name: "L", expansion: "| less")]` uses the SDK builders; `sparshDefaultAbbreviations()` is a starter set.
+
+### Builtin output is data
+
+A builtin that has something to show produces a typed value (table, record, scalar), not drawn text. At a terminal tables and records are drawn with the theme's colors and the terminal width (`NO_COLOR` turns colors off). In scripts and `-c` they are JSON lines or JSON, and piping to an external program (`abbr | cat`) gives plain text. The same value feeds a pipeline:
+
+```text
+jobs |> where(predicate: |job| job.state == "Running")
+prompt profile list |> where(predicate: |p| p.active.asBool()) |> map(transform: |p| p.name.asStr())
+config generations |> take(count: 2)
+help abbr |> to json
+```
+
+Closure parameters can have any name. Fields of an untyped row (`Record`) need `.asBool()`, `.asStr()`, `.asInt()` before a typed use. Sources: `alias`, `abbr`, `config`, `completions doctor|list`, `dirs`, `export`, `hash`, `help [NAME]`, `history`, `jobs`, `ls`/`ll`, `path`, `prompt ...`, `pwd`, `theme`, `type`, `which`, `z --list`. `output::BUILTIN_OUTPUT` in `sparsh-core` lists every builtin with its shape, error style and script behavior, and a test keeps it complete. Problems from `config` and `prompt` are typed diagnostics (`error[config.rollback]: ...` with the command, context and a `help:` line).
+
+### Recovery: safe mode and configuration rollback
+
+Sparsh keeps the three newest validated compiled configurations. `config generations`, `config rollback [ID]`, `config disable|enable`, `config status` and `config doctor` work in every mode. A failed load falls back to the newest other generation that loads, then to built-in defaults; a start that died while loading configuration is bypassed once. Rollback changes only the compiled generation, never your `.spar` files; `reload` recompiles the source. Details, the trust model (native code is not sandboxed) and the SSH checklist are in [SPARSH_V1_RECOVERY_DESIGN.md](SPARSH_V1_RECOVERY_DESIGN.md). Before making Sparsh a login shell, keep an independent way in and test `ssh -t host sparsh --safe`.
 
 ### Command completion and interactive history
 
