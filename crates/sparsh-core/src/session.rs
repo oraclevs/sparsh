@@ -283,11 +283,7 @@ fn compiled_source_inputs(root: &Path) -> Result<Vec<PathBuf>, String> {
 }
 
 fn compiled_required_inputs(root: &Path) -> Vec<PathBuf> {
-    let mut inputs = Vec::new();
-    if let Ok(binary) = std::env::current_exe() { inputs.push(binary); }
-    let lock = root.join("spar.package.lock.spar");
-    if lock.is_file() { inputs.push(lock); }
-    inputs
+    crate::recovery::required_inputs(root)
 }
 
 struct BaseSession {
@@ -321,6 +317,24 @@ pub struct ShellSession {
     repo_base: Option<spar::Session>,
     last_interactive_value: Option<spar::Value>,
     config_notices: Vec<String>,
+    /// `--safe`: user configuration, packages, hooks and prompt callbacks never load.
+    safe_mode: bool,
+    /// Why user configuration was bypassed for this process (safe mode, the
+    /// persistent disable switch, or an earlier start that never finished).
+    config_bypass: Option<String>,
+    /// Set while a last-known-good generation is being tried; the load must
+    /// come from that retained generation, never from source.
+    forced_generation: Option<u64>,
+    /// Armed while configuration loads; dropping it records a finished start.
+    boot_guard: Option<crate::recovery::BootGuard>,
+}
+
+/// What `load_user_config` found, for the caller to print.
+#[derive(Debug, Default)]
+pub struct StartupReport {
+    pub notices: Vec<String>,
+    /// The error that stopped the preferred configuration from loading.
+    pub error: Option<ShellError>,
 }
 
 /// Builtins that change shell state are not programs on PATH, so a Spar
@@ -368,6 +382,10 @@ impl ShellSession {
             repo_base: None,
             last_interactive_value: None,
             config_notices: Vec::new(),
+            safe_mode: false,
+            config_bypass: None,
+            forced_generation: None,
+            boot_guard: None,
         })
     }
 
@@ -568,6 +586,10 @@ impl ShellSession {
                 return self.finish_submission(Ok(result));
             }
             let result = self.submit_spar(input);
+            return self.finish_submission(result);
+        }
+        if let Some(args) = self.config_args(input) {
+            let result = self.run_config(&args);
             return self.finish_submission(result);
         }
         if self.mode == SessionMode::InteractiveTty {
@@ -997,8 +1019,16 @@ impl ShellSession {
                 self.last_status = 0;
                 Ok(ShellResult::ReloadConfig)
             }
-            Ok(ShellResult::ReloadConfigWith(output)) => {
-                self.reload_config()?;
+            Ok(ShellResult::ReloadConfigWith(mut output)) => {
+                // `pkg` and `abbr` still do their work in safe mode (that is how
+                // a broken package gets repaired); only the reload is skipped.
+                if let Some(reason) = &self.config_bypass {
+                    output.stderr.extend_from_slice(
+                        format!("sparsh: configuration not reloaded ({reason}); restart to apply\n").as_bytes(),
+                    );
+                } else {
+                    self.reload_config()?;
+                }
                 self.last_status = output.status;
                 Ok(ShellResult::Builtin(output))
             }
@@ -1371,6 +1401,11 @@ impl ShellSession {
     }
 
     pub fn reload_config(&mut self) -> Result<(), ShellError> {
+        if let Some(reason) = &self.config_bypass {
+            return Err(ShellError::Config(crate::ConfigLoadError::Invalid(format!(
+                "{reason}: user configuration is not loaded in this shell; restart sparsh to load it (see `config status`)"
+            ))));
+        }
         let interactive = self.interactive_source.clone();
         let explicit = self.config_generation > 0;
         self.rebuild_spar(&interactive, true, explicit)?;
@@ -1380,6 +1415,262 @@ impl ShellSession {
             )));
         }
         Ok(())
+    }
+
+    pub fn set_safe_mode(&mut self, safe: bool) {
+        self.safe_mode = safe;
+    }
+
+    pub fn is_safe_mode(&self) -> bool {
+        self.safe_mode
+    }
+
+    /// Why user configuration is not in effect, when it is not.
+    pub fn config_bypass_reason(&self) -> Option<&str> {
+        self.config_bypass.as_deref()
+    }
+
+    fn config_root(&self) -> Option<PathBuf> {
+        self.services
+            .environment
+            .get("HOME")
+            .map(|home| crate::config_home::root_for_home(Path::new(&home)))
+    }
+
+    /// Marks this start as finished so the boot guard stops covering it.
+    pub fn finish_startup(&mut self) {
+        self.boot_guard = None;
+    }
+
+    /// The one entry point for loading user configuration at startup. Safe
+    /// mode, the persistent disable switch and a crashed earlier start skip
+    /// configuration entirely; otherwise a failed load falls back to the newest
+    /// retained generation that still loads, then to built-in defaults. The
+    /// shell always ends up usable.
+    pub fn load_user_config(&mut self) -> StartupReport {
+        let mut report = StartupReport::default();
+        let root = self.config_root();
+        if self.safe_mode {
+            self.config_bypass = Some("safe mode".into());
+            report.notices.push(
+                "safe mode: configuration, packages, startup hook and prompt callbacks are not loaded; \
+                 try `config doctor` or `config rollback`; `exit` leaves"
+                    .into(),
+            );
+            return report;
+        }
+        if let Some(root) = &root {
+            if crate::recovery::is_disabled(root) {
+                self.config_bypass = Some("configuration disabled".into());
+                report.notices.push(
+                    "configuration is disabled; `config enable` and restart to restore it".into(),
+                );
+                return report;
+            }
+            let (guard, crashed) = crate::recovery::arm_boot_guard(root);
+            if let Some(pid) = crashed {
+                self.config_bypass = Some("earlier start did not finish".into());
+                report.notices.push(format!(
+                    "an earlier start (pid {pid}) never finished loading configuration, so this one skips it; \
+                     run `config doctor` or `config rollback`, then restart to try again"
+                ));
+                return report;
+            }
+            self.boot_guard = guard;
+        }
+        let result = self.reload_config();
+        report.notices.extend(self.take_config_notices());
+        if let Err(error) = result {
+            let reason = error.to_string();
+            report.error = Some(error);
+            report.notices.extend(self.fall_back_from(&reason));
+        }
+        report
+    }
+
+    fn fall_back_from(&mut self, reason: &str) -> Vec<String> {
+        let mut notices = Vec::new();
+        let candidates = self
+            .config_root()
+            .map(|root| {
+                let required = compiled_required_inputs(&root);
+                crate::compiled_config::generations(&root, &required).unwrap_or_default()
+            })
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|generation| generation.valid && !generation.active)
+            .map(|generation| generation.seq)
+            .collect::<Vec<_>>();
+        for seq in candidates {
+            self.forced_generation = Some(seq);
+            let interactive = self.interactive_source.clone();
+            let result = self.rebuild_spar(&interactive, true, false);
+            self.forced_generation = None;
+            notices.extend(self.take_config_notices());
+            match result {
+                Ok(()) => {
+                    self.refresh_theme(true);
+                    notices.push(format!(
+                        "configuration failed to load ({}); running retained generation {seq} instead. \
+                         Fix the source and `reload`, or keep it with `config rollback {seq}`",
+                        reason.lines().next().unwrap_or(reason)
+                    ));
+                    return notices;
+                }
+                Err(error) => notices.push(format!("retained generation {seq} also failed: {error}")),
+            }
+        }
+        notices.push(
+            "starting with built-in defaults; run `config doctor`, fix ~/.sparsh/src/config.spar and `reload`, \
+             or start `sparsh --safe`"
+                .into(),
+        );
+        notices
+    }
+
+    /// `config status|generations|rollback|disable|enable|doctor`. Handled by
+    /// the session so it can reload after a rollback and so it works in safe
+    /// mode, where no user code is loaded.
+    fn config_args<'a>(&self, input: &'a str) -> Option<Vec<&'a str>> {
+        let line = input.trim().trim_end_matches(';').trim();
+        if line.split_whitespace().any(crate::listing::word_has_shell_syntax) {
+            return None;
+        }
+        let mut words = line.split_whitespace();
+        (words.next() == Some("config") && self.services.aliases.get("config").is_none())
+            .then(|| words.collect())
+    }
+
+    fn run_config(&mut self, args: &[&str]) -> Result<ShellResult, ShellError> {
+        use crate::builtin_tables::{number, optional_text, table, text, when};
+        let structured = |value: spar::Value| {
+            ShellResult::Structured(spar::InteractiveRuntimeValue {
+                value,
+                stream_preview: false,
+                truncated: false,
+                presentation: spar::InteractivePresentation::Pipeline,
+            })
+        };
+        let message = |status: i32, out: String| {
+            // Builtin stderr is written by whoever ran the builtin, not by the renderer.
+            if status != 0 {
+                let _ = std::io::Write::write_all(&mut std::io::stderr().lock(), out.as_bytes());
+            }
+            ShellResult::Builtin(crate::BuiltinOutput {
+                stdout: if status == 0 { out.clone().into_bytes() } else { Vec::new() },
+                stderr: if status == 0 { Vec::new() } else { out.into_bytes() },
+                status,
+            })
+        };
+        let usage = "config: usage: config [status | generations | rollback [ID] | disable | enable | doctor [--compile|--no-compile]]\n";
+        let Some(root) = self.config_root() else {
+            return Ok(message(1, "config: HOME is not set\n".into()));
+        };
+        let required = compiled_required_inputs(&root);
+        let table_result = |rows, columns: &[&str]| table(rows, columns).map(&structured).map_err(|m| ShellError::Process { message: m, status: 1 });
+        match args {
+            [] | ["status"] => {
+                let generations = crate::compiled_config::generations(&root, &required).unwrap_or_default();
+                let active = generations.iter().find(|g| g.active);
+                let state = self.config_bypass.clone().unwrap_or_else(|| "loaded".into());
+                let rows = [
+                    ("state", state),
+                    ("config root", root.display().to_string()),
+                    ("source", crate::config::config_path(&self.services.environment).map(|p| p.display().to_string()).unwrap_or_default()),
+                    ("cache", self.config_cache_status.clone()),
+                    ("active generation", active.map_or("none".into(), |g| g.seq.to_string())),
+                    ("retained generations", format!("{} ({} usable)", generations.len(), generations.iter().filter(|g| g.valid).count())),
+                    ("disabled", crate::recovery::is_disabled(&root).to_string()),
+                    ("safe mode", self.safe_mode.to_string()),
+                ]
+                .into_iter()
+                .map(|(property, value)| vec![("property", text(property)), ("value", text(value))])
+                .collect();
+                table_result(rows, &["property", "value"])
+            }
+            ["generations"] => {
+                let generations = crate::compiled_config::generations(&root, &required)
+                    .map_err(|m| ShellError::Process { message: m, status: 1 })?;
+                let rows = generations
+                    .into_iter()
+                    .map(|g| {
+                        vec![
+                            ("generation", number(g.seq as usize)),
+                            ("active", spar::Value::Bool(g.active)),
+                            ("valid", spar::Value::Bool(g.valid)),
+                            ("created", when(g.created)),
+                            ("profile", optional_text(&g.profile)),
+                            ("theme", optional_text(&g.theme)),
+                            ("source", optional_text(&g.source)),
+                            ("problem", g.problem.as_deref().map_or(spar::Value::Void, text)),
+                        ]
+                    })
+                    .collect();
+                table_result(rows, &["generation", "active", "valid", "created", "profile", "theme", "source", "problem"])
+            }
+            ["rollback"] | ["rollback", _] => {
+                let target = match args.get(1).map(|id| id.parse::<u64>()) {
+                    None => None,
+                    Some(Ok(id)) => Some(id),
+                    Some(Err(_)) => return Ok(message(2, "config: rollback takes a generation number from `config generations`\n".into())),
+                };
+                match crate::compiled_config::rollback(&root, target, &required) {
+                    Err(error) => Ok(message(1, format!("config: {error}\n"))),
+                    Ok(seq) if self.config_bypass.is_some() => Ok(message(
+                        0,
+                        format!("generation {seq} is active; it loads on the next start without safe mode or a disabled configuration\n"),
+                    )),
+                    Ok(seq) => {
+                        let interactive = self.interactive_source.clone();
+                        match self.rebuild_spar(&interactive, true, false) {
+                            Ok(()) => {
+                                self.refresh_theme(true);
+                                Ok(message(0, format!("generation {seq} is active and loaded; your source files were not changed, `reload` recompiles them\n")))
+                            }
+                            Err(error) => Ok(message(1, format!("config: generation {seq} is active but failed to load: {error}\nconfig: pick another with `config generations`\n"))),
+                        }
+                    }
+                }
+            }
+            ["disable"] | ["enable"] => {
+                let disable = args[0] == "disable";
+                match crate::recovery::set_disabled(&root, disable) {
+                    Ok(changed) => Ok(message(0, format!(
+                        "configuration {} {}\n",
+                        if disable { "disabled" } else { "enabled" },
+                        if changed { "(takes effect on the next start)" } else { "(no change)" },
+                    ))),
+                    Err(error) => Ok(message(1, format!("config: {error}\n"))),
+                }
+            }
+            ["doctor", flags @ ..] if flags.iter().all(|f| matches!(*f, "--compile" | "--no-compile")) => {
+                let entry = crate::config::config_path(&self.services.environment).unwrap_or_default();
+                let path_dirs = self.services.path.directories().to_vec();
+                let mut checks = crate::recovery::doctor_checks(&root, &entry, &path_dirs);
+                let compile = flags.contains(&"--compile") || (!self.safe_mode && !flags.contains(&"--no-compile"));
+                if compile {
+                    let saved = self.config_bypass.take();
+                    let outcome = self.base_session(true);
+                    self.config_bypass = saved;
+                    checks.push(match outcome {
+                        Ok(base) => crate::recovery::Check { name: "source compiles", ok: true, detail: base.cache_status },
+                        Err(error) => crate::recovery::Check { name: "source compiles", ok: false, detail: error.to_string() },
+                    });
+                } else {
+                    checks.push(crate::recovery::Check {
+                        name: "source compiles",
+                        ok: true,
+                        detail: "skipped: running it would load user code (use --compile)".into(),
+                    });
+                }
+                let rows = checks
+                    .into_iter()
+                    .map(|c| vec![("check", text(c.name)), ("ok", spar::Value::Bool(c.ok)), ("detail", text(c.detail))])
+                    .collect();
+                table_result(rows, &["check", "ok", "detail"])
+            }
+            _ => Ok(message(2, usage.into())),
+        }
     }
 
     /// The declarations typed or sourced in this session (imports, variables,
@@ -1462,6 +1753,19 @@ impl ShellSession {
     /// `repl` are compiled against.
     fn base_session(&mut self, explicit: bool) -> Result<BaseSession, ShellError> {
         self.config_notices.clear();
+        if self.config_bypass.is_some() {
+            // Safe mode and friends: an empty session, no config, no packages.
+            let base_dir = self.services.directories.current().to_path_buf();
+            let engine = spar::Engine::default().with_base_dir(base_dir).with_package_command("pkg");
+            return Ok(BaseSession {
+                session: engine.session(),
+                config: crate::SparshConfig::default(),
+                program: None,
+                value: None,
+                cache_status: "bypassed".into(),
+                publication: None,
+            });
+        }
         let mut cache_status = "miss".to_string();
         let mut publication = None;
         let store = crate::config_home::store_for(&self.services.environment);
@@ -1488,7 +1792,11 @@ impl ShellSession {
         if let Some(root) = &package_root {
             let required = compiled_required_inputs(root);
             if !explicit {
-                match crate::compiled_config::load(root, &required) {
+                let loaded = match self.forced_generation {
+                    Some(seq) => crate::compiled_config::load_generation(root, seq, &required).map(Some),
+                    None => crate::compiled_config::load(root, &required),
+                };
+                match loaded {
                     Ok(Some(artifacts)) => {
                         let restored = (|| -> Result<BaseSession, String> {
                             session.restore_cache_bytes(&artifacts.session)?;
@@ -1509,6 +1817,11 @@ impl ShellSession {
                     Ok(None) => {},
                     Err(error) => self.config_notices.push(format!("compiled config unavailable: {error}")),
                 }
+            }
+            if let Some(seq) = self.forced_generation {
+                return Err(ShellError::Config(crate::ConfigLoadError::Invalid(format!(
+                    "retained generation {seq} cannot be restored"
+                ))));
             }
         }
         let source = match path {
@@ -1864,7 +2177,8 @@ impl ShellSession {
             return Ok(ShellResult::Empty);
         }
         self.startup_attempted = true;
-        if !self.spar.has_function("startup") {
+        // Safe mode, a disabled configuration and a bypassed start never run user hooks.
+        if self.config_bypass.is_some() || !self.spar.has_function("startup") {
             return Ok(ShellResult::Empty);
         }
         let cwd = self.services.directories.current().to_path_buf();
@@ -1950,6 +2264,9 @@ impl ShellSession {
     }
 
     pub fn refresh_theme(&mut self, force: bool) -> crate::ThemeRefresh {
+        if self.config_bypass.is_some() {
+            return crate::ThemeRefresh::default();
+        }
         let Some(home) = self
             .services
             .environment

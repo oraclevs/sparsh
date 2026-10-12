@@ -453,6 +453,23 @@ impl From<crate::native_prompt::Rendered> for SparshPrompt {
 }
 
 impl SparshPrompt {
+    /// The prompt for safe mode and bypassed configuration: no config, no
+    /// callbacks, no git or detector probing, just where you are and the last status.
+    pub(crate) fn minimal(label: &str, cwd: &std::path::Path, home: Option<&std::path::Path>, status: i32) -> Self {
+        let shown = match home.and_then(|home| cwd.strip_prefix(home).ok()) {
+            Some(rest) if rest.as_os_str().is_empty() => "~".to_string(),
+            Some(rest) => format!("~/{}", rest.display()),
+            None => cwd.display().to_string(),
+        };
+        let marker = if status == 0 { String::new() } else { format!(" [{status}]") };
+        Self {
+            left: format!("sparsh[{label}] {shown}{marker}"),
+            right: String::new(),
+            indicator: " $ ".into(),
+            continuation: "> ".into(),
+        }
+    }
+
     pub(crate) fn native(value: crate::native_prompt::Rendered, indicator: String) -> Self {
         Self {
             left: value.left,

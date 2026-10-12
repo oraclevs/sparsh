@@ -485,6 +485,15 @@ impl BuiltinRegistry {
                     theme
                 ),
                 builtin!(
+                    "config",
+                    "Inspect, roll back, disable or diagnose the compiled shell configuration",
+                    "config [status | generations | rollback [ID] | disable | enable | doctor [--compile|--no-compile]]",
+                    "session",
+                    true,
+                    true,
+                    config
+                ),
+                builtin!(
                     "reload",
                     "Reload ~/.sparsh/src/config.spar transactionally",
                     "reload",
@@ -1119,6 +1128,20 @@ fn theme(args: &[String], context: &mut BuiltinContext<'_>, _: &BuiltinRegistry)
     Ok(success(None))
 }
 
+/// Text fallback for `config` where the session cannot answer with a table
+/// (inside a command list or a function body). Direct invocations are handled
+/// by the session itself.
+fn config(args: &[String], context: &mut BuiltinContext<'_>, _: &BuiltinRegistry) -> BuiltinResult {
+    let root = context
+        .services
+        .environment
+        .get("HOME")
+        .map(|home| crate::config_home::root_for_home(Path::new(&home)));
+    let (stdout, stderr, status) =
+        crate::recovery::run_text(args, root.as_deref(), context.services.path.directories());
+    Ok(BuiltinOutput { stdout: stdout.into_bytes(), stderr: stderr.into_bytes(), status })
+}
+
 fn reload(args: &[String], context: &mut BuiltinContext<'_>, _: &BuiltinRegistry) -> BuiltinResult {
     require_empty(args, "reload")?;
     context.requested_reload_config = true;
@@ -1237,6 +1260,7 @@ mod tests {
             "source",
             "deactivate",
             "reload",
+            "config",
             "theme",
             "abbr",
             "completions", "completion",

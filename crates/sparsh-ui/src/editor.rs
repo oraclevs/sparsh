@@ -372,7 +372,10 @@ fn build_editor(
 }
 
 fn run_interactive_startup(session: &mut ShellSession, theme: &Theme) -> io::Result<Option<i32>> {
-    match session.run_startup_hook() {
+    let outcome = session.run_startup_hook();
+    // Configuration and the startup hook are done: the start has finished.
+    session.finish_startup();
+    match outcome {
         Ok(result) => {
             let exit_status = match &result {
                 ShellResult::Exit(status) => Some(*status),
@@ -870,7 +873,10 @@ pub fn run_interactive(session: &mut ShellSession, color: ColorPolicy) -> io::Re
         let before_native = Instant::now();
         let mut active_backend = "builtin";
         let mut native_context = None;
-        if prompt_config.backend == PromptBackend::Native {
+        let bypass = session.config_bypass_reason().map(|reason| {
+            if session.is_safe_mode() { "safe" } else if reason.starts_with("configuration disabled") { "disabled" } else { "no-config" }
+        });
+        if bypass.is_none() && prompt_config.backend == PromptBackend::Native {
             if native_prompt_generation != Some(session.config_generation()) {
                 let loading = Instant::now();
                 match session.load_native_prompt() {
@@ -991,6 +997,9 @@ pub fn run_interactive(session: &mut ShellSession, color: ColorPolicy) -> io::Re
                 }
             }
         }
+        let prompt = prompt.or_else(|| bypass.map(|label| {
+            crate::SparshPrompt::minimal(label, current.cwd(), current.home(), session.last_status())
+        }));
         let prompt = prompt.unwrap_or_else(|| {
             prompt_state.prompt(
                 &PromptData {

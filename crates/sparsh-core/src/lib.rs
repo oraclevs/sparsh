@@ -21,6 +21,7 @@ pub mod native_prompt;
 mod path;
 mod prompt_config;
 pub mod prompt_worker;
+pub mod recovery;
 mod resolver;
 mod services;
 mod session;
@@ -64,7 +65,7 @@ pub use prompt_config::{
 };
 pub use session::{
     CommandDiagnostic, CommandKind, EditorMode, SessionMode, ShellError, ShellResult, ShellSession,
-    ShellUiSnapshot, StartupMode, StatementOutcome,
+    ShellUiSnapshot, StartupMode, StartupReport, StatementOutcome,
 };
 pub use spar::InputCompleteness;
 pub use template::{suggest, Piece, Template, WidgetKind, WidgetRef};

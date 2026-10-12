@@ -14,6 +14,7 @@ usage:
   sparsh
   sparsh -c <input>
   sparsh theme [list | set NAME | import FILE | export FILE]
+  sparsh --safe | --no-config [-c <input>]
   sparsh --login
   sparsh --remote-command <input>
   sparsh --help
@@ -33,6 +34,14 @@ enum CliMode {
     Version,
     PromptWorker,
     CompletionWorker(PathBuf),
+}
+
+/// `--safe` / `--no-config` and `SPARSH_SAFE=1` select safe mode before any
+/// configuration is read; they combine with the other modes.
+fn split_safe_flag(arguments: Vec<String>) -> (bool, Vec<String>) {
+    let safe_env = std::env::var_os("SPARSH_SAFE").is_some_and(|value| !value.is_empty() && value != "0");
+    let safe = safe_env || arguments.iter().any(|arg| arg == "--safe" || arg == "--no-config");
+    (safe, arguments.into_iter().filter(|arg| arg != "--safe" && arg != "--no-config").collect())
 }
 
 fn parse_args(arguments: impl IntoIterator<Item = String>) -> Result<CliMode, String> {
@@ -56,17 +65,19 @@ fn parse_args(arguments: impl IntoIterator<Item = String>) -> Result<CliMode, St
     }
 }
 
+/// Loads configuration (or bypasses it) and reports what happened. The shell
+/// is usable whatever the outcome; see `ShellSession::load_user_config`.
 fn load_config_or_report(session: &mut ShellSession, err: &mut impl Write) {
-    let result = session.reload_config();
-    for notice in session.take_config_notices() {
-        let _ = writeln!(err, "sparsh: {notice}");
+    let report = session.load_user_config();
+    if let Some(error) = &report.error {
+        let _ = render_error(error, None, &Theme::plain(), err);
     }
-    if let Err(error) = result {
-        let _ = render_error(&error, None, &Theme::plain(), err);
+    for notice in &report.notices {
+        let _ = writeln!(err, "sparsh: {notice}");
     }
 }
 
-fn run_one_command(startup: StartupMode, input: String) -> i32 {
+fn run_one_command(startup: StartupMode, input: String, safe: bool) -> i32 {
     let mut session = match ShellSession::try_new_for(&startup, false, false) {
         Ok(session) => session,
         Err(error) => {
@@ -74,11 +85,13 @@ fn run_one_command(startup: StartupMode, input: String) -> i32 {
             return error.status();
         }
     };
+    session.set_safe_mode(safe);
     let stdout = io::stdout();
     let stderr = io::stderr();
     let mut out = stdout.lock();
     let mut err = stderr.lock();
     load_config_or_report(&mut session, &mut err);
+    session.finish_startup();
 
     let mut stream_failed = false;
     let submitted = session.submit_script_streaming(&input, &mut |outcome| {
@@ -122,7 +135,7 @@ fn run_one_command(startup: StartupMode, input: String) -> i32 {
     }
 }
 
-fn run_theme_cli(args: Vec<String>) -> i32 {
+fn run_theme_cli(args: Vec<String>, safe: bool) -> i32 {
     let startup = StartupMode::Command("theme".into());
     let mut session = match ShellSession::try_new_for(&startup, false, false) {
         Ok(session) => session,
@@ -131,7 +144,9 @@ fn run_theme_cli(args: Vec<String>) -> i32 {
             return error.status();
         }
     };
+    session.set_safe_mode(safe);
     load_config_or_report(&mut session, &mut io::stderr().lock());
+    session.finish_startup();
     match session.run_theme_command(&args) {
         Ok(output) => {
             let _ = io::stdout().lock().write_all(&output.stdout);
@@ -145,7 +160,7 @@ fn run_theme_cli(args: Vec<String>) -> i32 {
     }
 }
 
-fn run_stream(startup: StartupMode) -> i32 {
+fn run_stream(startup: StartupMode, safe: bool) -> i32 {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let stderr = io::stderr();
@@ -166,7 +181,11 @@ fn run_stream(startup: StartupMode) -> i32 {
             return error.status();
         }
     };
+    session.set_safe_mode(safe);
     load_config_or_report(&mut session, &mut stderr.lock());
+    if !interactive {
+        session.finish_startup();
+    }
 
     let result = if interactive {
         run_interactive(&mut session, color)
@@ -213,16 +232,23 @@ fn result_status(result: &ShellResult) -> i32 {
 }
 
 fn run() -> i32 {
-    match parse_args(std::env::args().skip(1)) {
+    // sshd starts a login shell as `-sparsh` with no arguments.
+    let login_name = std::env::args().next().is_some_and(|name| {
+        std::path::Path::new(&name)
+            .file_name()
+            .is_some_and(|base| base.to_string_lossy().starts_with('-'))
+    });
+    let (safe, arguments) = split_safe_flag(std::env::args().skip(1).collect());
+    match parse_args(arguments) {
         Ok(CliMode::Default) => {
             let startup = if io::stdin().is_terminal() && io::stderr().is_terminal() {
-                StartupMode::Interactive
+                if login_name { StartupMode::Login } else { StartupMode::Interactive }
             } else {
                 StartupMode::Stdin
             };
-            run_stream(startup)
+            run_stream(startup, safe)
         }
-        Ok(CliMode::Theme(args)) => run_theme_cli(args),
+        Ok(CliMode::Theme(args)) => run_theme_cli(args, safe),
         Ok(CliMode::EditBuffer(path)) => match edit_buffer_file(&path) {
             Ok(()) => 0,
             Err(error) => {
@@ -231,14 +257,14 @@ fn run() -> i32 {
             }
         },
         Ok(CliMode::Startup(StartupMode::Command(input))) => {
-            run_one_command(StartupMode::Command(input.clone()), input)
+            run_one_command(StartupMode::Command(input.clone()), input, safe)
         }
         Ok(CliMode::Startup(StartupMode::RemoteCommand(input))) => {
-            run_one_command(StartupMode::RemoteCommand(input.clone()), input)
+            run_one_command(StartupMode::RemoteCommand(input.clone()), input, safe)
         }
-        Ok(CliMode::Startup(mode @ StartupMode::Login)) => run_stream(mode),
-        Ok(CliMode::Startup(mode @ StartupMode::Interactive)) => run_stream(mode),
-        Ok(CliMode::Startup(mode @ StartupMode::Stdin)) => run_stream(mode),
+        Ok(CliMode::Startup(mode @ StartupMode::Login)) => run_stream(mode, safe),
+        Ok(CliMode::Startup(mode @ StartupMode::Interactive)) => run_stream(mode, safe),
+        Ok(CliMode::Startup(mode @ StartupMode::Stdin)) => run_stream(mode, safe),
         Ok(CliMode::Help) => {
             print!("{HELP}");
             0
