@@ -791,16 +791,43 @@ the cache. A command without an installed manual may need a JSON specification.
 
 A specification can say what a value is, so the right candidates appear and unrelated ones do not.
 `adb -s <Tab>` lists device serials, never local files; `adb push` offers local files first and
-remote roots second; `git checkout <Tab>` lists branches, tags and remotes; `cd` lists directories.
+remote roots second; `git checkout <Tab>` lists branches, tags and remotes; `git remote show <Tab>`
+lists remotes; `ssh <Tab>` lists hosts from `~/.ssh/config` and `known_hosts`;
+`systemctl status <Tab>` lists units; `journalctl -p <Tab>` lists priorities; `cd` lists directories.
+Where nothing is known about a position, Sparsh falls back to files, and says so in
+`completions debug`.
 
-With the SDK package (`import { ... } from "sparsh"`), write specifications with typed constructors:
+Where specifications come from, highest priority first:
+
+1. Your `~/.sparsh/src/completions.spar` (below).
+2. Typed knowledge bundled with Sparsh (adb, git refs and remotes, ssh, systemctl, journalctl, rustup,
+   and every Sparsh builtin, which is read from its own `help` page so the two cannot drift).
+3. The manual-page cache from `completions update`. Subcommands are taken only from command
+   definition lines, never from running text; an option is typed only from an unambiguous placeholder
+   (`FILE`, `DIR`, `COMMAND`, `N`, `{a,b,c}`); anything else stays untyped.
+4. `--help` output, learned by `completions update` for tools without a manual page (rustup, spar,
+   sparsh).
+5. The generic file fallback.
+
+Bundled and cached information are merged, so typed positionals add to, not replace, the manual's flags.
+
+#### Writing completions in SPA
+
+With the SDK package (`import { ... } from "sparsh"`) describe a command with typed constructors:
 
 ```spar
+fn targets(context: SparshCompletionContext) -> List<SparshCandidate> {
+    return [
+        SparshCandidate(text: "${context.command}-alpha", description: "built from ${context.cwd}"),
+        SparshCandidate(text: "${context.command}-beta", category: SparshCandidateKind::Branch),
+    ];
+};
+
 #[emit] var completions: Record = {
     mytool: SparshCommandCompletion(
         options: [
             SparshCompletionOption(name: "--target", takesValue: true,
-                kind: SparshValueKind::Command, command: ["mytool", "targets"], commandSkip: 1),
+                kind: SparshValueKind::Callback, callback: SparshCallback(name: "targets")),
             SparshCompletionOption(name: "--mode", takesValue: true, choices: ["fast", "safe"]),
         ],
         subcommands: [SparshSubcommand(name: "deploy", description: "Ship it")],
@@ -811,18 +838,28 @@ With the SDK package (`import { ... } from "sparsh"`), write specifications with
 
 `SparshValueKind` is `Unknown` (the generic fallback applies), `Nothing` (offer nothing), `Files`
 (optionally only some extensions; directories stay for navigation), `Directory`, `Executable`,
-`RemotePath` (never local files) or `Command`. A `Command` provider runs the program, takes the first
-word of every output line after `commandSkip` header lines as a candidate and the rest as its
-description. It has a one second deadline, at most 500 lines and 256 KiB, runs in the current
-directory, caches for three seconds, and yields nothing when the tool is missing, fails or is slow.
-Providers never run while you type for the inline hint, only on Tab. Callbacks into SPA functions are
-not supported; a provider that needs SPA logic can call `spar run` as its command.
+`RemotePath` (never local files), `Command` or `Callback`.
 
-Order of precedence: your `completions.spar`, then Sparsh's bundled typed knowledge (adb, git refs),
-then the manual-page specification, then the generic file fallback. Bundled and manual-page
-information are merged, so typed positionals add to, not replace, the manual's flags. Manual-page
-extraction types an option only from an unambiguous placeholder (`FILE`, `DIR`, `COMMAND`, `N`,
-`{a,b,c}`); anything else stays untyped.
+* **Callback** runs the named function from `completions.spar` and receives a
+  `SparshCompletionContext`: `input`, `cursor`, `command`, `subcommand`, `option` (the option whose value
+  is being completed), `position` (index of the positional argument), `token`, `prefix`, `cwd`, `home`
+  and `words`. It returns `List<SparshCandidate>` (`text`, `label`, `description`, `category`,
+  optional `replaceStart` and `replaceEnd`). The shell still filters and ranks what comes back. Environment
+  variables are not passed in.
+* The function runs in a separate `sparsh --completion-worker` process that is started on the first
+  callback and reused afterwards (about 100 ms the first time, about 1 ms after). Each callback has
+  `timeoutMs` (default 800), `cacheSeconds` (default 2) and `limit` (default 200). A callback that
+  does not return is killed at its deadline and the next request starts a fresh worker. After a
+  failure the function is paused for 2 s, then 4, 8… up to 32 s, and the reason is kept for
+  `completions debug`. Editing `completions.spar` restarts the worker on the next Tab. The worker is an
+  ordinary child process with your privileges: it is isolated so it cannot hang the shell, it is not a
+  sandbox.
+* **Command** providers run a program (one second deadline, at most 500 lines and 256 KiB, current
+  directory, three second cache) and use the first word of each output line after `commandSkip`
+  lines. Neither kind runs while you only type: the inline hint reads caches and never starts a
+  process.
+
+Changes to `completions.spar` are picked up automatically. `completions update` validates the file.
 
 #### Matching
 
@@ -833,14 +870,23 @@ extraction types an option only from an unambiguous placeholder (`FILE`, `DIR`, 
 | `Exact` | the whole candidate equals the text |
 | `Prefix` | the candidate starts with the text |
 | `Fuzzy` | the text's characters appear in order, anywhere |
-| `Smart` (default) | ranked: exact, prefix, case-insensitive prefix, word start (`switchWorker` for `wo`), substring, fuzzy; single characters match prefixes only |
+| `Smart` (default) | ranked: exact, prefix, case-insensitive prefix, word start (`switchWorker` for `wo`), substring, fuzzy; a single character matches prefixes only |
 
 ```spar
 completion: SparshCompletion = SparshCompletion(matchMode: SparshMatchMode::Smart);
 ```
 
-Candidates are filtered by argument validity first (a directory-only position never sees files),
-then matched and ranked. Ranking 10,000 candidates takes about 5 ms.
+Candidates are filtered by argument validity first (a directory-only position never sees files), then
+matched and ranked. Ranking 10,000 candidates takes a few milliseconds.
+
+**History in Smart ranking.** For commands and subcommands, words you have used after the same
+typed words rank first inside their match tier: `git ch` offers the one you use more often and more
+recently first. The score is capped at 600 against a gap of 100,000 between tiers, so history never
+outranks a better match. It is computed from the shell's own history store at the time of the Tab, from
+the last 2,000 entries, and only for plain words that directly follow the typed words (never for the
+value of an option, a quoted string or a path). Nothing is persisted: there is no separate index, so
+anything in stealth mode, deleted from history or cleared is not used. `history --delete-matching`
+takes effect at the next prompt.
 
 #### Inline suggestions
 
@@ -848,13 +894,30 @@ The dim text after the cursor is the most recent history entry that starts with 
 history has none, it is the rest of the single best completion. Right arrow or End accepts it. Stealth
 mode suppresses history suggestions as before. Inside a Spar call the hint is the function signature.
 
+#### Why did Tab do that?
+
+```text
+completions doctor
+completions debug "adb -s "
+```
+
+`doctor` reports the running binary and whether it is the one installed on `PATH` (a shell opened
+before an upgrade keeps running the old program until you start a new one), the match mode, the
+specification cache and the state of your `completions.spar` and its callbacks. `debug INPUT [CURSOR]`
+shows the command, subcommand, argument index, expected value type, the specification and its source,
+the provider and its status, whether files were allowed, candidate counts before and after matching,
+and the time. It runs the same read-only providers a Tab would, nothing else. `completion` is an alias
+of `completions`.
+
 #### Prompt module timeouts and backoff
 
 A prompt module that fails or exceeds its `deadlineMs` is skipped for 2 s, then 4, 8, … up to 64 s,
 per module and per project (repository, project or directory). One success resets it; it is a pause,
 never a permanent disable. Re-enabling a module with `prompt module enable` clears it. Another project
 is unaffected. Set `SPARSH_PROMPT_PROFILE=1` to print the per-phase timings (`pre_read`, `engine`,
-`submit`) to stderr. `tests/tty/bench_latency.py` turns them into median and p95 tables.
+`submit`) to stderr. `tests/tty/bench_latency.py` turns them into median and p95 tables. Prompt
+refreshes stay synchronous: the pinned Reedline 0.49 has no way to repaint the prompt from another
+thread (`repaint_signal` arrived in 0.50), and the measured prompt build is a few milliseconds.
 
 Ctrl+R opens Sparsh’s bordered, searchable history menu. Type to filter, use Up/Down to select,
 and press Enter to insert a command for editing without executing it. Escape

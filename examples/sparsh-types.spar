@@ -91,7 +91,51 @@ export struct SparshCompletion {
     matchMode: SparshMatchMode = SparshMatchMode::Smart;
 };
 
-export enum SparshValueKind { Unknown, Nothing, Files, Directory, Executable, RemotePath, Command };
+export enum SparshValueKind { Unknown, Nothing, Files, Directory, Executable, RemotePath, Command, Callback };
+
+/// A completion function from your completions.spar. It runs in a separate worker process with
+/// a deadline, so a slow or broken callback never blocks typing.
+export struct SparshCallback {
+    /// Name of a function `fn name(context: SparshCompletionContext) -> List<SparshCandidate>`.
+    name: str;
+    timeoutMs: int = 800;
+    /// How long identical requests reuse the last answer.
+    cacheSeconds: int = 2;
+    /// Candidates beyond this are dropped.
+    limit: int = 200;
+};
+
+export enum SparshCandidateKind { Value, File, Directory, Command, Option, Branch, Device, Package, Host };
+
+/// What a callback is told. No environment variables are passed; read what you need yourself.
+export struct SparshCompletionContext {
+    input: str;
+    cursor: int;
+    command: str;
+    subcommand: str;
+    /// The option whose value is being completed, or "".
+    option: str;
+    /// Index of the positional argument (after the subcommand).
+    position: int;
+    token: str;
+    /// Text of the token before the cursor.
+    prefix: str;
+    cwd: str;
+    home: str;
+    /// Words already typed after the command.
+    words: List<str>;
+};
+
+/// One completion candidate. The shell filters and ranks by `text`.
+export struct SparshCandidate {
+    text: str;
+    label: str = "";
+    description: str = "";
+    category: SparshCandidateKind = SparshCandidateKind::Value;
+    /// Byte range of the input to replace; -1 means the token being completed.
+    replaceStart: int = -1;
+    replaceEnd: int = -1;
+};
 
 /// One flag of a command. `kind` says what its value is; leave it Unknown when you do not know.
 export struct SparshCompletionOption {
@@ -106,6 +150,8 @@ export struct SparshCompletionOption {
     command: List<str> = [];
     /// Header lines of that output to skip.
     commandSkip: int = 0;
+    /// For Callback: the function that produces candidates.
+    callback: SparshCallback = SparshCallback(name: "");
 };
 
 /// One positional argument, by position.
@@ -115,6 +161,7 @@ export struct SparshCompletionArgument {
     extensions: List<str> = [];
     command: List<str> = [];
     commandSkip: int = 0;
+    callback: SparshCallback = SparshCallback(name: "");
 };
 
 export struct SparshSubcommand {

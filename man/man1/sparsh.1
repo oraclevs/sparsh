@@ -29,10 +29,16 @@ Manage the active shell theme without starting an interactive session.
 .SH BUILTINS
 .TP
 .B completions update [COMMAND]
-Scan installed manual pages and regenerate command, subcommand and option completions.
+Scan installed manual pages (and the --help of rustup, spar and sparsh) and regenerate command, subcommand and option completions.
 .TP
 .B completions list | inspect COMMAND | clear-cache
 Inspect or clear generated completion specifications.
+.TP
+.B completions doctor
+Report which sparsh binary this session runs, whether it is the installed one, the match mode, the specification cache and the state of your completions.spar and its callbacks.
+.TP
+.B completions debug INPUT [CURSOR]
+Explain what Tab would do for INPUT: the command, subcommand and argument, the specification used, the expected value type, the provider, whether files are allowed, candidate counts and timing. Alias: completion.
 .TP
 .B theme list | set NAME | set default
 List or change the active shell theme.
