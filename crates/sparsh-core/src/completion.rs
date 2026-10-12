@@ -39,6 +39,8 @@ pub struct CompletionItem {
 pub enum ItemKind {
     Command,
     Alias,
+    /// An editor abbreviation under the cursor; `replacement` is its expansion.
+    Abbreviation,
     Builtin,
     Function,
     Variable,
@@ -83,6 +85,8 @@ pub struct CompletionSnapshot {
     pub(crate) home: Option<PathBuf>,
     pub(crate) builtins: BTreeMap<String, String>,
     pub(crate) aliases: BTreeSet<String>,
+    /// Editor abbreviations (config and `abbr`), for Tab expansion.
+    pub(crate) abbreviations: Vec<crate::Abbreviation>,
     pub(crate) environment_names: BTreeSet<String>,
     pub(crate) executables: BTreeSet<String>,
     pub(crate) spar_identifiers: BTreeSet<String>,
@@ -140,6 +144,7 @@ impl CompletionSnapshot {
                 ("pwd".into(), "Print directory".into()),
             ]),
             aliases: BTreeSet::from(["gs".into()]),
+            abbreviations: Vec::new(),
             environment_names: BTreeSet::from(["HOME".into(), "SPARSH_TEST".into()]),
             executables: BTreeSet::from(["git".into(), "grep".into()]),
             spar_identifiers: BTreeSet::from(["build".into(), "project".into()]),
@@ -186,6 +191,9 @@ pub fn complete(
         return items;
     }
     if let Some(items) = complete_prompt_arguments(snapshot, request.line, cursor) {
+        return items;
+    }
+    if let Some(items) = complete_abbreviation(snapshot, request.line, cursor) {
         return items;
     }
     if let Some(items) = complete_pipeline_position(snapshot, request.line, cursor) {
@@ -803,6 +811,62 @@ fn statement_kind(statement: &str) -> Option<ArgumentKind> {
 
 /// Text of the current statement that precedes byte offset `end`: starts after the
 /// last unquoted `;`, `|`, `&`, `{` or `}` and drops a leading `~ ` shell marker.
+/// An exact abbreviation at the cursor expands on Tab exactly where Space and
+/// Enter would expand it, so the three agree. The expansion is the only
+/// candidate (a single candidate is applied at once); a second Tab completes
+/// the expanded text normally. `\name`-style escaping is unnecessary: any other
+/// text before Tab, or Ctrl+Space for a literal space, leaves the word alone.
+fn complete_abbreviation(
+    snapshot: &CompletionSnapshot,
+    line: &str,
+    cursor: usize,
+) -> Option<Vec<CompletionItem>> {
+    if snapshot.abbreviations.is_empty() {
+        return None;
+    }
+    let (context, span) = classify(line, cursor);
+    let abbreviation = snapshot
+        .abbreviations
+        .iter()
+        .find(|item| item.name == line[span.clone()])?;
+    if matches!(
+        context,
+        CompletionContext::SparIdentifier | CompletionContext::Import | CompletionContext::Member
+    ) || inside_quotes(&line[..span.start])
+    {
+        return None;
+    }
+    let statement = statement_before(line, span.start);
+    let allowed = match (&abbreviation.command, abbreviation.anywhere) {
+        (Some(command), _) => statement.split_whitespace().next() == Some(command.as_str()),
+        (None, true) => true,
+        (None, false) => statement.trim().is_empty(),
+    };
+    allowed.then(|| {
+        vec![CompletionItem {
+            replacement: abbreviation.expansion.clone(),
+            span,
+            description: Some(format!("abbreviation {}", abbreviation.name)),
+            kind: Some(ItemKind::Abbreviation),
+        }]
+    })
+}
+
+/// Whether `prefix` ends inside an open single or double quote.
+fn inside_quotes(prefix: &str) -> bool {
+    let (mut quote, mut escaped) = (None, false);
+    for ch in prefix.chars() {
+        match (quote, escaped, ch) {
+            (_, true, _) => escaped = false,
+            (None, false, '\\') | (Some('"'), false, '\\') => escaped = true,
+            (None, false, '"' | '\'') => quote = Some(ch),
+            (Some(open), false, ch) if ch == open => quote = None,
+            _ => {}
+        }
+    }
+    quote.is_some()
+}
+
 fn statement_before(line: &str, end: usize) -> &str {
     let prefix = &line[..end];
     let chars: Vec<(usize, char)> = prefix.char_indices().collect();
@@ -3200,6 +3264,39 @@ mod tests {
             },
         );
         assert_eq!(items[0].description.as_deref(), Some("parameter of create"));
+    }
+
+    fn abbreviation(name: &str, expansion: &str, anywhere: bool, command: Option<&str>) -> crate::Abbreviation {
+        crate::Abbreviation { name: name.into(), expansion: expansion.into(), anywhere, command: command.map(Into::into) }
+    }
+
+    #[test]
+    fn tab_expands_an_exact_abbreviation_where_space_would() {
+        let mut snapshot = CompletionSnapshot::fixture();
+        snapshot.abbreviations = vec![
+            abbreviation("gx", "git status", false, None),
+            abbreviation("L", "| less", true, None),
+            abbreviation("co", "checkout", true, Some("git")),
+        ];
+        let at = |line: &str| complete(&snapshot, CompletionRequest { line, cursor: line.len() });
+        let expand = |line: &str| {
+            let items = at(line);
+            assert_eq!(items.len(), 1, "{line}: exactly one candidate so Tab applies it: {items:?}");
+            assert_eq!(items[0].kind, Some(ItemKind::Abbreviation));
+            (items[0].replacement.clone(), items[0].span.clone())
+        };
+        assert_eq!(expand("gx"), ("git status".into(), 0..2));
+        assert_eq!(expand("echo hi | gx"), ("git status".into(), 10..12));
+        assert_eq!(expand("echo hi L"), ("| less".into(), 8..9));
+        assert_eq!(expand("git co"), ("checkout".into(), 4..6));
+        // Not where Space would not expand: argument position, other command, quotes, Spar code.
+        assert!(at("echo gx").iter().all(|i| i.kind != Some(ItemKind::Abbreviation)));
+        assert!(at("ls co").iter().all(|i| i.kind != Some(ItemKind::Abbreviation)));
+        assert!(at("echo \"L").iter().all(|i| i.kind != Some(ItemKind::Abbreviation)));
+        assert!(at("echo 'L").iter().all(|i| i.kind != Some(ItemKind::Abbreviation)));
+        assert!(at("var gx").iter().all(|i| i.kind != Some(ItemKind::Abbreviation)));
+        // A longer word is ordinary completion, so the abbreviation never hides real commands.
+        assert!(at("gxx").iter().all(|i| i.kind != Some(ItemKind::Abbreviation)));
     }
 
     fn kind_of(items: &[CompletionItem], name: &str) -> Option<ItemKind> {

@@ -12,6 +12,7 @@ pub(crate) fn kind_tag(kind: ItemKind) -> &'static str {
     match kind {
         ItemKind::Command => "cmd",
         ItemKind::Alias => "alias",
+        ItemKind::Abbreviation => "abbr",
         ItemKind::Builtin => "builtin",
         ItemKind::Function => "fn",
         ItemKind::Variable => "var",
@@ -32,7 +33,7 @@ pub(crate) fn kind_tag(kind: ItemKind) -> &'static str {
 pub(crate) fn kind_role(kind: ItemKind) -> SemanticRole {
     match kind {
         ItemKind::Command => SemanticRole::CompletionCommand,
-        ItemKind::Alias => SemanticRole::Alias,
+        ItemKind::Alias | ItemKind::Abbreviation => SemanticRole::Alias,
         ItemKind::Builtin => SemanticRole::Builtin,
         ItemKind::Function | ItemKind::Method => SemanticRole::CompletionFunction,
         ItemKind::Variable | ItemKind::Field | ItemKind::Parameter => {

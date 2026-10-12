@@ -2384,6 +2384,7 @@ impl ShellSession {
             home: self.services.environment.get("HOME").map(PathBuf::from),
             builtins,
             aliases,
+            abbreviations: self.config.abbreviations.clone(),
             environment_names: self
                 .services
                 .environment
