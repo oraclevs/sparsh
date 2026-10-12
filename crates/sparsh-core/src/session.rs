@@ -1542,6 +1542,7 @@ impl ShellSession {
 
     fn run_config(&mut self, args: &[&str]) -> Result<ShellResult, ShellError> {
         use crate::output::{number, optional_text, table, text, when};
+        use crate::Diagnostic;
         let structured = |value: spar::Value| {
             ShellResult::Structured(spar::InteractiveRuntimeValue {
                 value,
@@ -1563,7 +1564,7 @@ impl ShellSession {
         };
         let usage = "config: usage: config [status | generations | rollback [ID] | disable | enable | doctor [--compile|--no-compile]]\n";
         let Some(root) = self.config_root() else {
-            return Ok(message(1, "config: HOME is not set\n".into()));
+            return Err(Diagnostic::new("config.home", "HOME is not set").command("config").into());
         };
         let required = compiled_required_inputs(&root);
         let table_result = |rows, columns: &[&str]| table(rows, columns).map(&structured).map_err(|m| ShellError::Process { message: m, status: 1 });
@@ -1611,10 +1612,19 @@ impl ShellSession {
                 let target = match args.get(1).map(|id| id.parse::<u64>()) {
                     None => None,
                     Some(Ok(id)) => Some(id),
-                    Some(Err(_)) => return Ok(message(2, "config: rollback takes a generation number from `config generations`\n".into())),
+                    Some(Err(_)) => {
+                        return Err(Diagnostic::new("config.usage", "rollback takes a generation number")
+                            .command(format!("config {}", args.join(" ")))
+                            .suggest("numbers are listed by `config generations`")
+                            .status(2)
+                            .into())
+                    }
                 };
                 match crate::compiled_config::rollback(&root, target, &required) {
-                    Err(error) => Ok(message(1, format!("config: {error}\n"))),
+                    Err(error) => Err(Diagnostic::new("config.rollback", error)
+                        .command(format!("config {}", args.join(" ")))
+                        .suggest("see the retained generations with `config generations`")
+                        .into()),
                     Ok(seq) if self.config_bypass.is_some() => Ok(message(
                         0,
                         format!("generation {seq} is active; it loads on the next start without safe mode or a disabled configuration\n"),
@@ -1626,7 +1636,11 @@ impl ShellSession {
                                 self.refresh_theme(true);
                                 Ok(message(0, format!("generation {seq} is active and loaded; your source files were not changed, `reload` recompiles them\n")))
                             }
-                            Err(error) => Ok(message(1, format!("config: generation {seq} is active but failed to load: {error}\nconfig: pick another with `config generations`\n"))),
+                            Err(error) => Err(Diagnostic::new("config.load", format!("generation {seq} is active but failed to load"))
+                                .command(format!("config {}", args.join(" ")))
+                                .cause(error)
+                                .suggest("pick another with `config rollback ID` (see `config generations`)")
+                                .into()),
                         }
                     }
                 }
@@ -1639,7 +1653,7 @@ impl ShellSession {
                         if disable { "disabled" } else { "enabled" },
                         if changed { "(takes effect on the next start)" } else { "(no change)" },
                     ))),
-                    Err(error) => Ok(message(1, format!("config: {error}\n"))),
+                    Err(error) => Err(Diagnostic::new("config.switch", error).command(args.join(" ")).into()),
                 }
             }
             ["doctor", flags @ ..] if flags.iter().all(|f| matches!(*f, "--compile" | "--no-compile")) => {
@@ -1668,7 +1682,10 @@ impl ShellSession {
                     .collect();
                 table_result(rows, &["check", "ok", "detail"])
             }
-            _ => Ok(message(2, usage.into())),
+            _ => Err(Diagnostic::new("config.usage", usage.trim_start_matches("config: usage: ").trim_end())
+                .command(format!("config {}", args.join(" ")))
+                .status(2)
+                .into()),
         }
     }
 

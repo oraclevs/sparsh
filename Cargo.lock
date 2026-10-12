@@ -1446,6 +1446,7 @@ dependencies = [
 name = "sparsh-shell"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
  "sparsh-core",
  "sparsh-ui",
  "tempfile",

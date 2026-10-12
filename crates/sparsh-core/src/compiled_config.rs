@@ -469,7 +469,13 @@ pub fn load_generation(root: &Path, seq: u64, required_inputs: &[PathBuf]) -> Re
 /// one. Newer generations stay on disk, so a rollback can be undone with
 /// `rollback <id>`. Source files are never touched.
 pub fn rollback(root: &Path, target: Option<u64>, required_inputs: &[PathBuf]) -> Result<u64, String> {
-    let dir = cache_dir(root, false)?;
+    let dir = match cache_dir(root, false) {
+        Ok(dir) => dir,
+        Err(_) if !root.join(".compiled").exists() => {
+            return Err("no compiled configuration exists yet (nothing has been compiled)".into())
+        }
+        Err(error) => return Err(error),
+    };
     let _lock = lock(&dir)?;
     let infos = generations(root, required_inputs)?;
     let chosen = match target {

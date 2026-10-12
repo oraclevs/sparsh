@@ -102,11 +102,20 @@ fn table(
 pub(crate) fn render_help(page: &HelpPage, theme: &Theme, width: usize) -> String {
     let width = width.clamp(40, 110);
     let heading = |text: &str| format!("{}\n", theme.paint(SemanticRole::HelpHeading, text));
-    let mut out = format!(
-        "\n{}  {}\n",
-        theme.paint(SemanticRole::HelpTitle, &page.name),
-        theme.paint(SemanticRole::HelpBody, &page.summary)
-    );
+    let mut out = String::from("\n");
+    if page.name.width() + 2 + page.summary.width() <= width {
+        out.push_str(&format!(
+            "{}  {}\n",
+            theme.paint(SemanticRole::HelpTitle, &page.name),
+            theme.paint(SemanticRole::HelpBody, &page.summary)
+        ));
+    } else {
+        // A long summary goes under the title instead of running off the terminal.
+        out.push_str(&format!("{}\n", theme.paint(SemanticRole::HelpTitle, &page.name)));
+        for line in wrap(&page.summary, width.saturating_sub(2)) {
+            out.push_str(&format!("  {}\n", theme.paint(SemanticRole::HelpBody, &line)));
+        }
+    }
     if !page.details.is_empty() {
         out.push('\n');
         for line in wrap(&page.details, width.saturating_sub(2)) {
@@ -119,10 +128,13 @@ pub(crate) fn render_help(page: &HelpPage, theme: &Theme, width: usize) -> Strin
     out.push('\n');
     out.push_str(&heading("USAGE"));
     for line in &page.usage {
-        out.push_str(&format!(
-            "  {}\n",
-            theme.paint(SemanticRole::HelpBody, line)
-        ));
+        for (index, part) in wrap(line, width.saturating_sub(6)).iter().enumerate() {
+            out.push_str(&format!(
+                "{}{}\n",
+                if index == 0 { "  " } else { "      " },
+                theme.paint(SemanticRole::HelpBody, part)
+            ));
+        }
     }
     if !page.options.is_empty() {
         out.push('\n');
@@ -183,6 +195,28 @@ mod tests {
             assert!(text.contains(part), "{part}\n{text}");
         }
         assert!(text.lines().all(|line| line.width() <= 80), "{text}");
+    }
+
+    #[test]
+    fn every_builtin_page_fits_narrow_and_wide_terminals_and_colors_only_with_a_theme() {
+        let registry = sparsh_core::builtin::BuiltinRegistry::new();
+        for metadata in registry.metadata() {
+            let page = sparsh_core::help_page(metadata.name, &registry).unwrap();
+            for width in [40, 60, 100] {
+                let plain = render_help(&page, &Theme::plain(), width);
+                assert!(!plain.contains('\x1b'), "{} has escape codes without a theme", metadata.name);
+                assert!(
+                    plain.lines().all(|line| line.width() <= width),
+                    "{} overflows {width} columns:\n{plain}",
+                    metadata.name
+                );
+            }
+            assert!(
+                render_help(&page, &Theme::colored(), 80).contains('\x1b'),
+                "{} should be colored with a theme",
+                metadata.name
+            );
+        }
     }
 
     #[test]

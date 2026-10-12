@@ -30,3 +30,4 @@ sparsh-ui = { path = "crates/sparsh-ui", version = "0.1.0" }
 
 [dev-dependencies]
 tempfile = "3"
+serde_json = "1"
