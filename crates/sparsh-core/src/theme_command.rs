@@ -186,7 +186,16 @@ fn load_registered_theme(locator: &str, config_dir: &Path) -> Result<ThemeLayer,
         return Err(format!("invalid theme source `{locator}`"));
     }
     let source = format!("import pkg {{ {symbol} as selectedTheme }} from \"{module}\";");
-    let mut session = spar::Engine::default().with_base_dir(config_dir).session();
+    // Registered themes live in packages (`sparshThemes/...`): resolve them with the same lockfile
+    // and store the configuration itself uses.
+    let mut engine = spar::Engine::default().with_base_dir(config_dir).with_package_command("pkg");
+    if let Some(root) = config_dir.ancestors().find(|dir| dir.join(spar::package::PACKAGE_MANIFEST_FILE).is_file()) {
+        let store = crate::config_home::store_for(&crate::environment::EnvironmentService::from_current());
+        if let Some(locator) = crate::config_home::locator_for(root, &store)? {
+            engine = engine.with_locator(locator);
+        }
+    }
+    let mut session = engine.session();
     session.eval(&source).map_err(|errors| errors.into_iter().map(|error| error.to_string()).collect::<Vec<_>>().join("; "))?;
     let value = session.value("selectedTheme").ok_or("selected theme export is unavailable")?;
     ThemeLayer::parse(value, "selectedTheme")

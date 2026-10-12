@@ -1618,3 +1618,41 @@ fn theme_accent_and_pywal_errors_preserve_active_file() {
     assert_ne!(std::fs::read(&active).unwrap(), first);
     assert!(String::from_utf8_lossy(&imported.stdout).contains("colors.json"));
 }
+
+/// Registered themes live in packages; `theme set` must resolve them with the config's lockfile.
+#[test]
+fn theme_set_resolves_a_theme_from_an_installed_package() {
+    let root = tempfile::tempdir().unwrap();
+    let (home, sdk, themes) = (root.path().join("home"), root.path().join("sdk"), root.path().join("themes"));
+    for dir in [home.join(".sparsh/src"), sdk.join("src"), themes.join("src/themes")] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let package = |name: &str, kind: &str, entry: &str, dependencies: &str| {
+        format!("struct Package {{\n    name: str = \"{name}\";\n    version: str = \"0.1.0\";\n    kind: str = \"{kind}\";\n    entry: str = \"{entry}\";\n}};\n{dependencies}")
+    };
+    let path = |dir: &Path| format!("\"path:{}\"", dir.display());
+    std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/sparsh-types.spar"), sdk.join("src/lib.spar")).unwrap();
+    std::fs::write(sdk.join("spar.package.spar"), package("sparsh", "library", "src/lib.spar", "")).unwrap();
+    std::fs::write(themes.join("spar.package.spar"), package("mythemes", "library", "src/lib.spar", &format!("struct Dependencies {{\n    sparsh: str = {};\n}};\n", path(&sdk)))).unwrap();
+    std::fs::write(themes.join("src/lib.spar"), "export var placeholder: int = 1;\n").unwrap();
+    std::fs::write(
+        themes.join("src/themes/mine.spar"),
+        "import pkg { SparshTheme, SparshThemePalette } from \"sparsh\";\nexport var mine: SparshTheme = SparshTheme(palette: some(value: SparshThemePalette(accent: some(value: \"#12dbff\"))));\n",
+    )
+    .unwrap();
+    std::fs::write(
+        home.join(".sparsh/spar.package.spar"),
+        package("cfg", "config", "src/config.spar", &format!("struct Dependencies {{\n    sparsh: str = {};\n    mythemes: str = {};\n}};\n", path(&sdk), path(&themes))),
+    )
+    .unwrap();
+    std::fs::write(
+        home.join(".sparsh/src/config.spar"),
+        "import pkg { SparshConfig, SparshThemeKind } from \"sparsh\";\nvar configuration: SparshConfig = SparshConfig(themes: [SparshThemeKind(name: \"mine\", source: some(value: \"mythemes/themes/mine#mine\"))]);\n",
+    )
+    .unwrap();
+    let run = |args: &[&str]| sparsh().env("HOME", &home).args(args).output().unwrap();
+    assert!(run(&["-c", "pkg install"]).status.success());
+    let output = run(&["-c", "theme set mine"]);
+    let text = String::from_utf8_lossy(&[output.stdout.clone(), output.stderr.clone()].concat()).into_owned();
+    assert!(output.status.success() && text.contains("theme: mine"), "{text}");
+}
