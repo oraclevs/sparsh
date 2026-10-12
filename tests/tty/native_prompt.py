@@ -5,6 +5,7 @@ Set SPARSH_SDK_PATH, SPARSH_THEMES_PATH, and SPARSH_DETECTORS_PATH
 to the three installed SPA package directories.
 """
 import os
+import re
 import shutil
 from pathlib import Path
 import subprocess
@@ -19,6 +20,16 @@ PACKAGES = {
     "sparshThemes": os.environ["SPARSH_THEMES_PATH"],
     "sparshDetectors": os.environ["SPARSH_DETECTORS_PATH"],
 }
+
+
+def cached(screen):
+    """`prompt timings` is a table: a row whose `cached` and `matched` cells are both true."""
+    return re.search(r"\d\.\d+\s*│\s*true\s*│\s*true", screen) is not None
+
+
+def cell(screen, key, value):
+    """A `key │ value` row of a record or table, however wide the columns are."""
+    return re.search(re.escape(key) + r"\s*│\s*" + re.escape(value), screen) is not None
 
 
 def fixture(extra_packages=None):
@@ -62,18 +73,18 @@ def main():
         str(project), home=home, env_overrides=env, wait=1.2,
     )
     assert "🦀 1.98.1>" in screens[0], screens[0]
-    assert "(cached)" in screens[2], screens[2]
+    assert cached(screens[2]), screens[2]
     assert "🦀 1.98.1❯" in screens[-1], screens[-1]
-    assert "(cached)" in screens[-1], screens[-1]
+    assert cached(screens[-1]), screens[-1]
 
     diagnostics = run(
         ["prompt modules\r", "prompt inspect sparsh-detectors/rust\r",
          "prompt doctor\r", "prompt cache clear\r", "prompt help\r"],
         str(project), home=home, env_overrides=env,
     )
-    assert "sparsh-detectors/rust: enabled" in diagnostics[1], diagnostics[1]
-    assert "cache: 5000 ms" in diagnostics[2], diagnostics[2]
-    assert "backend: native" in diagnostics[3], diagnostics[3]
+    assert cell(diagnostics[1], "sparsh-detectors/rust", "true"), diagnostics[1]
+    assert cell(diagnostics[2], "cache", "5000 ms"), diagnostics[2]
+    assert cell(diagnostics[3], "backend", "native"), diagnostics[3]
     assert "prompt: cache cleared" in diagnostics[4], diagnostics[4]
     assert "prompt profile list|current" in diagnostics[5], diagnostics[5]
 
@@ -206,7 +217,7 @@ def main():
     assert "catppuccin" in community_screens[4], community_screens[4]
     assert "theme gruvbox selected" in community_screens[5], community_screens[5]
     assert "gruvbox" in community_screens[6], community_screens[6]
-    assert "active backend: native" in community_screens[7], community_screens[7]
+    assert cell(community_screens[7], "active backend", "native"), community_screens[7]
     assert "configuration reloaded" in community_screens[8], community_screens[8]
     assert "catppuccin" in community_screens[9], community_screens[9]
 

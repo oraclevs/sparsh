@@ -63,6 +63,12 @@ def main():
                          ["never finished loading", "sparsh[no-config]", "after-crash"], home=home))
     results.append(check("the next start loads configuration again", ["sparsh"], ["config status\r"],
                          ["loaded"], forbid=["never finished"], home=home))
+    # A startup() that fails (returns an error) or throws must not end the only shell.
+    failing = 'struct SparshConfig { aliases: List<Record> = []; };\nfunction configuration() -> SparshConfig { return SparshConfig(); };\nfunction startup() -> ShellResult<int, str> { return err(error: "startup boom"); };\n'
+    results.append(check("a failing startup() reports the error and still gives a prompt", ["sparsh"],
+                         ["echo prompt-ok\r"], ["startup boom", "prompt-ok"], home=make_home(failing)))
+    results.append(check("safe mode never runs startup()", ["sparsh", "--safe"],
+                         ["echo prompt-ok\r"], ["prompt-ok"], forbid=["startup boom"], home=make_home(failing)))
     sys.exit(0 if all(results) else 1)
 
 

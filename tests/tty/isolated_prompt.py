@@ -2,6 +2,7 @@
 """Exercise managed prompt workers through a real terminal and process tree."""
 import fcntl
 import os
+import re
 from pathlib import Path
 import pty
 import select
@@ -107,10 +108,11 @@ def main():
         assert len(first) == 1, first
         assert not probe.exists(), "isolated worker wrote to the host filesystem"
         terminal.send("prompt inspect test")
-        inspection = terminal.drain(1.0)
-        assert "execution: isolated worker" in inspection, inspection[-500:]
-        assert "deadline: 5000 ms" in inspection, inspection[-500:]
-        assert "host writes: blocked; network: blocked" in inspection, inspection[-500:]
+        inspection = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", terminal.drain(1.0))
+        # `prompt inspect` is a record: `key │ value` rows.
+        assert re.search(r"execution\s*│\s*isolated worker", inspection), inspection[-500:]
+        assert re.search(r"deadline\s*│\s*5000 ms", inspection), inspection[-500:]
+        assert "host writes: blocked" in inspection and "network: blocked" in inspection, inspection[-500:]
         terminal.send("echo reuse")
         assert "reuse" in terminal.drain(1.0)
         assert terminal.children() == first, "worker was not reused"
