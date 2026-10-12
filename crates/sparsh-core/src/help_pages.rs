@@ -65,7 +65,7 @@ pub fn help_page(name: &str, registry: &BuiltinRegistry) -> Option<HelpPage> {
     }))
 }
 
-fn written(name: &str) -> Option<HelpPage> {
+pub(crate) fn written(name: &str) -> Option<HelpPage> {
     Some(match name {
         "prompt" => page("prompt", "Manage the native prompt", "Profiles control layout and modules. Themes control colors and styling.", &["prompt profile list|current|preview NAME|use NAME|save NAME", "prompt theme list|current|preview NAME|use NAME|save NAME", "prompt module list|inspect ID|enable ID|disable ID", "prompt status|doctor|timings|reload|cache clear"], &[], &[("prompt profile list", "show installed profiles"), ("prompt profile save powerline", "use a profile in new sessions"), ("prompt module list", "show active modules")], &["reload"]),
         "prompt profile" => page("prompt profile", "Select a prompt layout", "A profile chooses layout and modules. `use` changes this session; `save` also restores the choice in new sessions.", &["prompt profile list", "prompt profile current", "prompt profile preview NAME [THEME]", "prompt profile use NAME", "prompt profile save NAME"], &[], &[("prompt profile list", "show available profiles"), ("prompt profile preview minimal", "render without changing the current profile"), ("prompt profile save powerline", "save a profile for new sessions")], &["prompt theme", "prompt module"]),

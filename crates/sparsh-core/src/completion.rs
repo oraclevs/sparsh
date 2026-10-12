@@ -6,6 +6,12 @@ use crate::command_args::{argument_kind, is_known_command, positional_index, Arg
 
 #[path = "completion/command_specs.rs"]
 mod command_specs;
+#[path = "completion/callback.rs"]
+mod callback;
+pub use callback::serve_completion_worker;
+#[path = "completion/diagnostics.rs"]
+mod diagnostics;
+pub use diagnostics::{completion_debug, completion_doctor};
 #[path = "completion/matching.rs"]
 mod matching;
 pub use matching::{match_mode, score as match_score, set_match_mode, MatchMode};
@@ -94,6 +100,9 @@ pub struct CompletionSnapshot {
     pub(crate) prompt_profile_names: Vec<String>,
     pub(crate) prompt_theme_names: Vec<String>,
     pub(crate) prompt_module_names: Vec<String>,
+    /// Recent commands from the shell's own history store (never from a separate index), oldest first.
+    /// Stealth-mode commands are not in the store, so they cannot appear here.
+    pub(crate) history: Vec<String>,
 }
 
 impl CompletionSnapshot {
@@ -143,6 +152,7 @@ impl CompletionSnapshot {
             prompt_profile_names: Vec::new(),
             prompt_theme_names: Vec::new(),
             prompt_module_names: Vec::new(),
+            history: Vec::new(),
         }
     }
 }
@@ -188,6 +198,8 @@ pub fn complete(
         .or_else(|| interpolation_context(request.line, cursor))
         .unwrap_or_else(|| classify(request.line, cursor));
     let token = &request.line[span.clone()];
+    let token_start = span.start;
+    command_specs::note(|t| t.decision = format!("{context:?} context"));
     let keep_order = context == CompletionContext::Frecent;
     let mut items = match context {
         CompletionContext::Command => {
@@ -209,6 +221,7 @@ pub fn complete(
                 .then(|| command_specs::complete_typed_arguments(snapshot, request.line, span.clone()))
                 .flatten();
             typed.unwrap_or_else(|| {
+                command_specs::note(|t| t.files_fallback = Some("yes: the word looks like a path".into()));
                 complete_paths(snapshot, token, span, PathCompletionMode::FilesAndDirectories)
             })
         }
@@ -233,8 +246,13 @@ pub fn complete(
             {
                 items
             } else if statement_argument_kind(request.line, cursor) == Some(ArgumentKind::Nothing) {
+                command_specs::note(|t| t.files_fallback = Some("no: this command takes no paths".into()));
                 Vec::new()
             } else {
+                command_specs::note(|t| {
+                    t.decision = "generic fallback".into();
+                    t.files_fallback = Some("yes: no specification constrains this position".into());
+                });
                 complete_paths(
                     snapshot,
                     token,
@@ -247,11 +265,50 @@ pub fn complete(
     if !keep_order {
         let mode = match_mode();
         let query = tail_name(token);
-        let rank = |item: &CompletionItem| match_score(&query, &tail_name(&item.replacement), mode).unwrap_or(0);
+        let boosts = if mode == MatchMode::Smart && matches!(context, CompletionContext::Command | CompletionContext::Argument) {
+            history_boosts(snapshot, request.line, token_start)
+        } else {
+            BTreeMap::new()
+        };
+        let rank = |item: &CompletionItem| {
+            let name = tail_name(&item.replacement);
+            let base = match_score(&query, &name, mode).unwrap_or(0);
+            base + boosts.get(name.trim_end_matches('(')).copied().unwrap_or(0)
+        };
         items.sort_by_cached_key(|item| (std::cmp::Reverse(rank(item)), item.replacement.clone()));
     }
     items.dedup_by(|left, right| left.replacement == right.replacement);
     items
+}
+
+/// Score added by how the user has used each word in this position, from the shell's own
+/// history: `git ch` favors `checkout` if it is what follows `git` most often and most recently.
+/// Capped at 600, far below the 100,000 gap between match tiers, so history only orders
+/// candidates inside a tier and never beats a stronger match.
+fn history_boosts(snapshot: &CompletionSnapshot, line: &str, token_start: usize) -> BTreeMap<String, u32> {
+    const MAX_BOOST: u32 = 600;
+    let plain = |word: &str| (1..=40).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'));
+    let typed: Vec<String> = parse_statement(statement_before(line, token_start))
+        .map(|(command, args)| std::iter::once(command).chain(args).filter(|w| !w.starts_with('-')).take(3).collect())
+        .unwrap_or_default();
+    let total = snapshot.history.len().max(1);
+    let mut seen: BTreeMap<String, (u32, usize)> = BTreeMap::new();
+    for (position, entry) in snapshot.history.iter().enumerate() {
+        // The word must follow the typed words directly: a value after an option stays out.
+        let words: Vec<&str> = entry.split_whitespace().collect();
+        if words.len() <= typed.len() || !typed.iter().zip(&words).all(|(a, b)| a == b) {
+            continue;
+        }
+        let next = words[typed.len()];
+        if plain(next) && !next.starts_with('-') {
+            let slot = seen.entry(next.to_owned()).or_insert((0, 0));
+            slot.0 += 1;
+            slot.1 = position;
+        }
+    }
+    seen.into_iter()
+        .map(|(word, (count, last))| (word, (count.min(15) * 30 + (last * 150 / total) as u32).min(MAX_BOOST)))
+        .collect()
 }
 
 /// The last path component without quoting, which is what the user is matching against.
@@ -3428,6 +3485,89 @@ mod tests {
             let names: Vec<String> = (0..count).map(|i| format!("package-{i}-component")).collect();
             time(&format!("rank {count} candidates (smart)"), 20, Box::new(move || { let _ = names.iter().filter_map(|n| match_score("pkc", n, MatchMode::Smart)).max(); }));
         }
+    }
+
+    #[test]
+    fn ssh_offers_configured_and_known_hosts_not_files() {
+        let (dir, mut snapshot) = workdir_snapshot();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        std::fs::write(home.join(".ssh/config"), "Host prod staging\n  HostName x\nHost *\n  User me\n").unwrap();
+        std::fs::write(home.join(".ssh/known_hosts"), "[git.example.com]:2222,10.0.0.5 ssh-ed25519 AAAA\n|1|hashed ssh-rsa BBBB\n").unwrap();
+        snapshot.home = Some(home);
+        let names = names_at(&snapshot, "ssh ");
+        assert_eq!(names, ["10.0.0.5", "git.example.com", "prod", "staging"]);
+        assert_eq!(names_at(&snapshot, "ssh st"), ["staging"]);
+    }
+
+    #[test]
+    fn git_remote_subcommands_and_remote_names_are_context_aware() {
+        let Ok(_) = std::process::Command::new("git").arg("--version").output() else { return };
+        let (dir, snapshot) = workdir_snapshot();
+        let git = |args: &[&str]| std::process::Command::new("git").args(args).current_dir(dir.path()).output().unwrap();
+        git(&["init", "-q"]);
+        git(&["remote", "add", "upstream", "https://example.invalid/r.git"]);
+        let subs = names_at(&snapshot, "git remote ");
+        assert!(subs.contains(&"add".to_string()) && subs.contains(&"show".to_string()), "{subs:?}");
+        assert_eq!(names_at(&snapshot, "git remote show "), ["upstream"]);
+        assert_eq!(names_at(&snapshot, "git remote rename up"), ["upstream"]);
+        assert!(!names_at(&snapshot, "git remote show ").contains(&"zzlocal.txt".to_string()));
+    }
+
+    #[test]
+    fn systemctl_offers_units_not_files_after_a_unit_command() {
+        let Ok(out) = std::process::Command::new("systemctl").args(["list-units", "--no-legend", "--plain", "--no-pager"]).output() else { return };
+        if out.stdout.is_empty() {
+            return;
+        }
+        let (_dir, snapshot) = workdir_snapshot();
+        let names = names_at(&snapshot, "systemctl status ");
+        assert!(!names.is_empty() && names.iter().all(|n| n.contains('.')), "{names:?}");
+        assert!(!names.contains(&"zzlocal.txt".to_string()));
+        assert!(names_at(&snapshot, "systemctl ").contains(&"status".to_string()));
+    }
+
+    #[test]
+    fn journalctl_values_are_typed() {
+        let (_dir, snapshot) = workdir_snapshot();
+        assert_eq!(names_at(&snapshot, "journalctl -p war"), ["warning"]);
+        assert!(names_at(&snapshot, "journalctl -n ").is_empty(), "a line count is not a file");
+        assert!(names_at(&snapshot, "journalctl _SYSTEMD_UNIT=").is_empty());
+    }
+
+    #[test]
+    fn sparsh_builtins_complete_from_their_help_pages() {
+        let (_dir, snapshot) = workdir_snapshot();
+        assert_eq!(names_at(&snapshot, "stealth o"), ["off", "on"]);
+        assert_eq!(names_at(&snapshot, "path prepend "), ["downloads/"]);
+        assert!(names_at(&snapshot, "path ").contains(&"append".to_string()));
+        assert!(names_at(&snapshot, "history --").contains(&"--search".to_string()));
+        assert!(names_at(&snapshot, "history --search ").is_empty(), "search text is free text");
+    }
+
+    #[test]
+    fn history_orders_candidates_inside_a_tier_but_never_beats_a_stronger_match() {
+        let mut snapshot = CompletionSnapshot::default();
+        snapshot.history = ["git checkout main", "git cherry-pick abc", "git cherry-pick def", "git cherry-pick 123", "git checkout dev", "git status"]
+            .map(String::from)
+            .to_vec();
+        snapshot.history.push("mysql --password hunter2".into());
+        snapshot.history.push("htpasswd file user 'p@ss word'".into());
+        let boosts = history_boosts(&snapshot, "git ch", 4);
+        assert!(boosts["checkout"] > 0 && boosts["cherry-pick"] > 0);
+        assert!(boosts["cherry-pick"] > boosts["checkout"], "three uses beat two: {boosts:?}");
+        let after_checkout = history_boosts(&snapshot, "git checkout ", 13);
+        assert_eq!(after_checkout.keys().map(String::as_str).collect::<Vec<_>>(), ["dev", "main"]);
+        assert!(boosts.values().all(|b| *b <= 600), "bounded: {boosts:?}");
+        // Arguments after the command word are only indexed when they are plain words.
+        let secrets = history_boosts(&snapshot, "mysql ", 6);
+        assert!(secrets.is_empty(), "option values are not words of the position: {secrets:?}");
+        let quoted = history_boosts(&snapshot, "htpasswd file user ", 19);
+        assert!(!quoted.keys().any(|k| k.contains('\'') || k.contains(' ')), "{quoted:?}");
+        // A strong match is worth far more than the biggest possible history boost.
+        let weak = match_score("check", "recheck", MatchMode::Smart).unwrap();
+        let strong = match_score("check", "checkout", MatchMode::Smart).unwrap();
+        assert!(strong > weak + 600);
     }
 
     #[test]

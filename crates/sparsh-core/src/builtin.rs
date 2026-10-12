@@ -451,7 +451,16 @@ impl BuiltinRegistry {
                 builtin!(
                     "completions",
                     "Manage command completion specifications",
-                    "completions update [COMMAND] | rebuild [COMMAND] | list | inspect COMMAND | clear-cache",
+                    "completions update [COMMAND] | rebuild [COMMAND] | list | inspect COMMAND | clear-cache | doctor | debug INPUT [CURSOR]",
+                    "session",
+                    false,
+                    true,
+                    completions
+                ),
+                builtin!(
+                    "completion",
+                    "Same as completions: manage and explain command completion",
+                    "completions update [COMMAND] | rebuild [COMMAND] | list | inspect COMMAND | clear-cache | doctor | debug INPUT [CURSOR]",
                     "session",
                     false,
                     true,
@@ -1062,7 +1071,8 @@ fn srepl(args: &[String], context: &mut BuiltinContext<'_>, _: &BuiltinRegistry)
     Ok(success(None))
 }
 
-fn completions(args: &[String], _: &mut BuiltinContext<'_>, _: &BuiltinRegistry) -> BuiltinResult {
+fn completions(args: &[String], context: &mut BuiltinContext<'_>, _: &BuiltinRegistry) -> BuiltinResult {
+    const USAGE: &str = "completions update [COMMAND] | rebuild [COMMAND] | list | inspect COMMAND | clear-cache | doctor | debug INPUT [CURSOR]";
     let text = match args {
         [action] if action == "list" => crate::completion_cache_entries().map_err(io_error)?.join("\n") + "\n",
         [action, command] if action == "inspect" => crate::inspect_completion_spec(command)
@@ -1072,7 +1082,23 @@ fn completions(args: &[String], _: &mut BuiltinContext<'_>, _: &BuiltinRegistry)
             format!("updated {} specifications\n", crate::update_man_completions(None).map_err(io_error)?),
         [action, command] if action == "update" || action == "rebuild" =>
             format!("updated {} specifications\n", crate::update_man_completions(Some(command)).map_err(io_error)?),
-        _ => return Err(usage_error("completions update [COMMAND] | rebuild [COMMAND] | list | inspect COMMAND | clear-cache")),
+        [action] if action == "doctor" => {
+            let home = context.services.environment.get("HOME").map(std::path::PathBuf::from);
+            crate::completion_doctor(home.as_deref(), context.services.environment.get("PATH"))
+        }
+        [action, input, rest @ ..] if action == "debug" && rest.len() <= 1 => {
+            let cursor = match rest.first() {
+                Some(value) => Some(value.parse::<usize>().map_err(|_| usage_error(USAGE))?),
+                None => None,
+            };
+            let snapshot = crate::CompletionSnapshot::for_session(context.services.directories.current().to_path_buf(), "", &[]);
+            let snapshot = crate::CompletionSnapshot {
+                home: context.services.environment.get("HOME").map(std::path::PathBuf::from),
+                ..snapshot
+            };
+            crate::completion_debug(&snapshot, input, cursor)
+        }
+        _ => return Err(usage_error(USAGE)),
     };
     Ok(success(Some(text)))
 }
@@ -1213,7 +1239,7 @@ mod tests {
             "reload",
             "theme",
             "abbr",
-            "completions",
+            "completions", "completion",
             "srepl",
             "pkg",
             "exit",

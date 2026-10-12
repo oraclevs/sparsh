@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
+use super::callback::{self, CallbackSpec, RequestContext};
 use super::{
     active_token_start, parse_statement, statement_before, CompletionItem, CompletionSnapshot,
     ItemKind, PathCompletionMode,
@@ -20,6 +21,92 @@ const MAX_PAGE_BYTES: u64 = 1_048_576;
 const MAX_COMPRESSED_BYTES: u64 = 524_288;
 const MAX_OPTIONS: usize = 256;
 const MAX_COMMANDS: usize = 4_096;
+
+/// What the engine decided for one completion request; filled only while `with_trace` runs.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Trace {
+    pub command: Option<String>,
+    pub subcommand: Option<String>,
+    pub depth: usize,
+    pub position: Option<usize>,
+    pub option: Option<String>,
+    pub sources: String,
+    pub decision: String,
+    pub kind: String,
+    pub before: Option<usize>,
+    pub after: Option<usize>,
+    pub provider: Option<String>,
+    pub provider_status: Option<String>,
+    pub cache: Option<&'static str>,
+    pub files_fallback: Option<String>,
+}
+
+thread_local! {
+    static TRACE: std::cell::RefCell<Option<Trace>> = const { std::cell::RefCell::new(None) };
+}
+
+thread_local! {
+    static REQUEST: std::cell::RefCell<RequestContext> = std::cell::RefCell::new(RequestContext::default());
+}
+
+fn request(f: impl FnOnce(&mut RequestContext)) {
+    REQUEST.with(|r| f(&mut r.borrow_mut()));
+}
+
+pub(super) fn note(f: impl FnOnce(&mut Trace)) {
+    TRACE.with(|trace| {
+        if let Some(trace) = trace.borrow_mut().as_mut() {
+            f(trace);
+        }
+    });
+}
+
+pub(super) fn with_trace<R>(f: impl FnOnce() -> R) -> (R, Trace) {
+    TRACE.with(|trace| *trace.borrow_mut() = Some(Trace::default()));
+    let result = f();
+    let trace = TRACE.with(|trace| trace.borrow_mut().take()).unwrap_or_default();
+    (result, trace)
+}
+
+/// Where the specification for `command` (optionally `sub`) comes from, in priority order.
+pub(super) fn describe_sources(command: &str, sub: Option<&str>) -> String {
+    let key = match sub {
+        None => command.to_owned(),
+        Some(name) => format!("{command}.{name}"),
+    };
+    let manual_key = match sub {
+        None => command.to_owned(),
+        Some(name) => format!("{command}-{}", name.replace(' ', "-")),
+    };
+    let mut sources = Vec::new();
+    if user_spec(&key).is_some() {
+        sources.push("your completions.spar / completions JSON");
+    }
+    if bundled_spec(command, sub).is_some() {
+        sources.push("bundled typed knowledge");
+    }
+    if cached_spec(&manual_key).is_some() {
+        sources.push("manual-page/help cache");
+    }
+    if sources.is_empty() { "none".into() } else { sources.join(" + ") }
+}
+
+impl ValueKind {
+    fn label(&self) -> String {
+        match self {
+            Self::Unknown => "unknown (generic fallback)".into(),
+            Self::Nothing => "free text (no completion)".into(),
+            Self::Files(ext) if ext.is_empty() => "local file or directory".into(),
+            Self::Files(ext) => format!("local file ({}) or directory", ext.join("/")),
+            Self::Directory => "local directory".into(),
+            Self::Executable => "executable".into(),
+            Self::RemotePath => "remote path (never local files)".into(),
+            Self::Command { argv, .. } => format!("provider: {}", argv.join(" ")),
+            Self::Hosts => "ssh host".into(),
+            Self::Callback(spec) => format!("SPA callback {}()", spec.function),
+        }
+    }
+}
 
 type SpecCache = HashMap<String, Option<Spec>>;
 static CACHE: OnceLock<Mutex<SpecCache>> = OnceLock::new();
@@ -38,6 +125,8 @@ struct Spec {
     options: Vec<OptionDef>,
     subcommands: Vec<(String, String)>,
     positionals: Vec<PositionalDef>,
+    /// The last positional repeats (`systemctl start UNIT...`).
+    variadic: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -72,10 +161,31 @@ enum ValueKind {
     RemotePath,
     /// Candidates from a bounded subprocess: first field of each line after `skip` lines.
     Command { argv: Vec<String>, skip: usize },
+    /// Host names from `~/.ssh/config` and `~/.ssh/known_hosts`.
+    Hosts,
+    /// A function in `completions.spar`, run in the completion worker process.
+    Callback(CallbackSpec),
 }
 
 const GIT_REFS: &str = "command:0:git for-each-ref --format=%(refname:short) refs/heads refs/tags refs/remotes";
 const ADB_SERIALS: &str = "command:1:adb devices";
+
+/// Named read-only listings that back typed positions and option values.
+fn provider(name: &str) -> Option<ValueKind> {
+    let spec = match name {
+        "adb-serial" => ADB_SERIALS,
+        "git-ref" => GIT_REFS,
+        "git-branch" => "command:0:git for-each-ref --format=%(refname:short) refs/heads",
+        "git-remote" => "command:0:git remote",
+        "systemd-unit" => "command:0:systemctl list-units --all --plain --no-legend --no-pager --full",
+        "systemd-unit-file" => "command:0:systemctl list-unit-files --plain --no-legend --no-pager",
+        "rustup-toolchain" => "command:0:rustup toolchain list",
+        "rustup-target" => "command:0:rustup target list",
+        "ssh-host" => return Some(ValueKind::Hosts),
+        _ => return None,
+    };
+    ValueKind::parse(spec)
+}
 
 impl ValueKind {
     /// Reads the SDK shape (`kind: SparshValueKind`, `extensions`, `command`) or the older
@@ -97,6 +207,16 @@ impl ValueKind {
             Some("Directory") => Self::Directory,
             Some("Executable") => Self::Executable,
             Some("RemotePath") => Self::RemotePath,
+            Some("Callback") => {
+                let callback = entry.get("callback")?;
+                Self::Callback(CallbackSpec::parse(&format!(
+                    "{}:{}:{}:{}",
+                    callback.get("name").and_then(Value::as_str).filter(|name| !name.is_empty())?,
+                    callback.get("timeoutMs").and_then(Value::as_u64).unwrap_or(800),
+                    callback.get("cacheSeconds").and_then(Value::as_u64).unwrap_or(2),
+                    callback.get("limit").and_then(Value::as_u64).unwrap_or(200),
+                ))?)
+            }
             None | Some("Unknown" | "Command") if !command.is_empty() => Self::Command { argv: command, skip: skip as usize },
             Some("Command") => return None,
             Some(text) => Self::parse(text)?,
@@ -117,11 +237,8 @@ impl ValueKind {
             "directory" => Self::Directory,
             "executable" => Self::Executable,
             "remote-path" => Self::RemotePath,
-            "provider" => match rest {
-                "adb-serial" => Self::parse(ADB_SERIALS)?,
-                "git-ref" => Self::parse(GIT_REFS)?,
-                _ => return None,
-            },
+            "provider" => provider(rest)?,
+            "callback" => Self::Callback(CallbackSpec::parse(rest)?),
             "command" => {
                 let (skip, argv) = rest.split_once(':')?;
                 let argv: Vec<String> = argv.split_whitespace().take(16).map(str::to_owned).collect();
@@ -144,6 +261,8 @@ impl ValueKind {
             Self::Executable => "executable".into(),
             Self::RemotePath => "remote-path".into(),
             Self::Command { argv, skip } => format!("command:{skip}:{}", argv.join(" ")),
+            Self::Hosts => "provider:ssh-host".into(),
+            Self::Callback(spec) => format!("callback:{}", spec.render()),
         })
     }
 }
@@ -152,7 +271,16 @@ impl Spec {
     /// `self` (more specific) wins; `base` fills in everything it leaves out.
     fn overlay(self, base: Option<Spec>) -> Spec {
         let Some(mut merged) = base else { return self };
-        for option in self.options {
+        for mut option in self.options {
+            if let Some(existing) = merged.options.iter().find(|existing| existing.name == option.name) {
+                if option.description.is_empty() {
+                    option.description = existing.description.clone();
+                }
+                option.takes_value |= existing.takes_value;
+                if option.values.is_empty() {
+                    option.values = existing.values.clone();
+                }
+            }
             merged.options.retain(|existing| existing.name != option.name);
             merged.options.push(option);
         }
@@ -162,6 +290,7 @@ impl Spec {
         }
         if !self.positionals.is_empty() {
             merged.positionals = self.positionals;
+            merged.variadic = self.variadic;
         }
         merged
     }
@@ -174,6 +303,7 @@ impl Spec {
             return None;
         }
         let mut spec = Self::default();
+        spec.variadic = value.get("variadic").and_then(Value::as_bool).unwrap_or(false);
         for option in options.into_iter().flatten() {
             let name = option.get("name")?.as_str()?;
             if !valid_option(name) {
@@ -260,6 +390,7 @@ impl Spec {
                 entry
             }).collect::<Vec<_>>(),
             "subcommands": self.subcommands.iter().map(|(name, description)| json!({"name": name, "description": description})).collect::<Vec<_>>(),
+            "variadic": self.variadic,
             "positionals": self.positionals.iter().map(|p| match p.kind.render() {
                 None => json!(p.choices),
                 Some(kind) => json!({"values": p.choices, "kind": kind}),
@@ -283,6 +414,20 @@ fn valid_option(name: &str) -> bool {
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
 }
+
+/// Tests and benchmarks must never delete or rewrite the developer's real completion cache.
+/// Destructive operations refuse to run in test builds unless HOME is a throwaway directory.
+fn is_disposable(home: &Path) -> bool {
+    home.starts_with(std::env::temp_dir()) || home.starts_with("/tmp")
+}
+
+#[cfg(test)]
+fn assert_disposable_home() {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    assert!(is_disposable(&home), "test attempted a destructive completion-cache operation on the real HOME ({}); set HOME to a temp dir", home.display());
+}
+#[cfg(not(test))]
+fn assert_disposable_home() {}
 
 fn cache_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
@@ -411,6 +556,44 @@ fn spa_user_spec(command: &str) -> Option<Spec> {
         guard.signature = Some(signature);
     }
     guard.specs.get(command).cloned()
+}
+
+/// One line per problem or registration in the user's `completions.spar` (for `completions doctor`).
+pub(super) fn user_registration_report() -> String {
+    let Some(path) = spa_user_path().filter(|p| p.is_file()) else { return String::new() };
+    match load_spa_user_specs(&path) {
+        Ok(specs) => {
+            let mut names: Vec<_> = specs.keys().cloned().collect();
+            names.sort();
+            let mut report = format!("  registered        {} command(s): {}\n", names.len(), names.join(", "));
+            let mut wanted: Vec<String> = specs
+                .values()
+                .flat_map(|spec| {
+                    let options = spec.options.iter().map(|o| &o.kind);
+                    let positionals = spec.positionals.iter().map(|p| &p.kind);
+                    options.chain(positionals).filter_map(|kind| match kind {
+                        ValueKind::Callback(callback) => Some(callback.function.clone()),
+                        _ => None,
+                    })
+                })
+                .collect();
+            wanted.sort();
+            wanted.dedup();
+            if !wanted.is_empty() {
+                match callback::defined_functions(&path) {
+                    Ok(defined) => {
+                        for name in &wanted {
+                            let state = if defined.contains(name) { "ok" } else { "MISSING: completions.spar defines no such function" };
+                            report += &format!("  callback          {name}(): {state}\n");
+                        }
+                    }
+                    Err(error) => report += &format!("  ERROR             callback worker: {error}\n"),
+                }
+            }
+            report
+        }
+        Err(error) => format!("  ERROR             completions.spar does not load: {}\n", error.lines().next().unwrap_or("")),
+    }
 }
 
 fn user_spec(command: &str) -> Option<Spec> {
@@ -587,6 +770,11 @@ fn bundled_spec(command: &str, subcommand: Option<&str>) -> Option<Spec> {
                 });
             }
         }
+        // The rest of the line runs on the device: never a local path.
+        ("adb", Some("shell")) => {
+            spec.positionals = vec![PositionalDef { choices: Vec::new(), kind: ValueKind::Nothing }];
+            spec.variadic = true;
+        }
         ("adb", Some(sub @ ("install" | "install-multiple" | "uninstall" | "push" | "pull"))) => {
             let file = |kind: &str| PositionalDef { choices: Vec::new(), kind: ValueKind::parse(kind).unwrap_or_default() };
             spec.positionals = match sub {
@@ -604,8 +792,83 @@ fn bundled_spec(command: &str, subcommand: Option<&str>) -> Option<Spec> {
         ("git", Some("merge" | "rebase")) => {
             spec.positionals = vec![PositionalDef { choices: Vec::new(), kind: ValueKind::parse(GIT_REFS).unwrap_or_default() }];
         }
-        ("completions", None) => {
-            spec.subcommands = ["update", "rebuild", "list", "inspect", "clear-cache"]
+        ("ssh", None) => {
+            for (name, description, takes_value, kind) in [
+                ("-i", "Identity file", true, "file"),
+                ("-F", "Configuration file", true, "file"),
+                ("-J", "Jump host", true, "provider:ssh-host"),
+                ("-p", "Port", true, "none"),
+                ("-l", "Login name", true, "none"),
+                ("-o", "Option", true, "none"),
+                ("-L", "Local forward", true, "none"),
+                ("-R", "Remote forward", true, "none"),
+                ("-D", "Dynamic forward port", true, "none"),
+            ] {
+                spec.options.push(OptionDef { kind: ValueKind::parse(kind).unwrap_or_default(), ..option(name, description, &[], takes_value) });
+            }
+            spec.positionals = vec![PositionalDef { choices: Vec::new(), kind: ValueKind::Hosts }];
+        }
+        ("systemctl", Some(sub)) => {
+            let kind = match sub {
+                "start" | "stop" | "restart" | "reload" | "status" | "try-restart" | "reload-or-restart" | "is-active"
+                | "is-failed" | "show" | "cat" | "mask" | "unmask" | "kill" | "isolate" | "edit" | "reset-failed" => "provider:systemd-unit",
+                "enable" | "disable" | "reenable" | "is-enabled" | "preset" | "link" => "provider:systemd-unit-file",
+                _ => return None,
+            };
+            spec.positionals = vec![PositionalDef { choices: Vec::new(), kind: ValueKind::parse(kind).unwrap_or_default() }];
+            spec.variadic = true;
+        }
+        ("journalctl", None) => {
+            let unit = ValueKind::parse("provider:systemd-unit").unwrap_or_default();
+            for name in ["-u", "--unit", "--user-unit"] {
+                spec.options.push(OptionDef { kind: unit.clone(), ..option(name, "Show entries for this unit", &[], true) });
+            }
+            for name in ["-p", "--priority"] {
+                spec.options.push(option(name, "Minimum priority", &["emerg", "alert", "crit", "err", "warning", "notice", "info", "debug"], true));
+            }
+            for name in ["-o", "--output"] {
+                spec.options.push(option(name, "Output format", &["short", "short-full", "short-iso", "short-iso-precise", "short-precise", "short-monotonic", "short-unix", "verbose", "export", "json", "json-pretty", "json-sse", "json-seq", "cat", "with-unit"], true));
+            }
+            for name in ["-D", "--directory"] {
+                spec.options.push(OptionDef { kind: ValueKind::Directory, ..option(name, "Journal directory", &[], true) });
+            }
+            for name in ["--file"] {
+                spec.options.push(OptionDef { kind: ValueKind::Files(Vec::new()), ..option(name, "Journal file", &[], true) });
+            }
+            for name in ["-n", "--lines", "-S", "--since", "-U", "--until", "-t", "--identifier", "-g", "--grep", "-b", "--boot", "-m", "--merge"] {
+                if !name.starts_with("-m") && !name.starts_with("--merge") {
+                    spec.options.push(OptionDef { kind: ValueKind::Nothing, ..option(name, "", &[], !matches!(name, "-b" | "--boot")) });
+                }
+            }
+            // MATCHES are FIELD=value pairs, never file names.
+            spec.positionals = vec![PositionalDef { choices: Vec::new(), kind: ValueKind::Nothing }];
+            spec.variadic = true;
+        }
+        ("rustup", Some("default" | "run" | "update" | "check" | "which" | "toolchain uninstall" | "toolchain link")) => {
+            spec.positionals = vec![PositionalDef { choices: Vec::new(), kind: ValueKind::parse("provider:rustup-toolchain").unwrap_or_default() }];
+            spec.variadic = matches!(subcommand, Some("update" | "toolchain uninstall"));
+        }
+        ("rustup", Some("target add" | "target remove")) => {
+            spec.positionals = vec![PositionalDef { choices: Vec::new(), kind: ValueKind::parse("provider:rustup-target").unwrap_or_default() }];
+            spec.variadic = true;
+        }
+        ("git", Some("branch")) => {
+            spec.positionals = vec![PositionalDef { choices: Vec::new(), kind: ValueKind::parse("provider:git-branch").unwrap_or_default() }];
+            spec.variadic = true;
+        }
+        ("git", Some("remote")) => {
+            spec.subcommands = [("add", "Add a remote"), ("remove", "Remove a remote"), ("rm", "Remove a remote"), ("rename", "Rename a remote"), ("show", "Show a remote"), ("prune", "Prune stale branches"), ("get-url", "Show a remote URL"), ("set-url", "Change a remote URL"), ("set-head", "Set the remote HEAD"), ("update", "Fetch remotes")]
+                .into_iter().map(|(n, d)| (n.into(), d.into())).collect();
+        }
+        ("git", Some("remote show" | "remote remove" | "remote rm" | "remote rename" | "remote prune" | "remote get-url" | "remote set-url" | "remote set-head" | "remote update")) => {
+            spec.positionals = vec![PositionalDef { choices: Vec::new(), kind: ValueKind::parse("provider:git-remote").unwrap_or_default() }];
+        }
+        ("git", Some("add")) => {
+            spec.positionals = vec![PositionalDef { choices: Vec::new(), kind: ValueKind::Files(Vec::new()) }];
+            spec.variadic = true;
+        }
+        ("completions" | "completion", None) => {
+            spec.subcommands = ["update", "rebuild", "list", "inspect", "clear-cache", "doctor", "debug"]
                 .into_iter()
                 .map(|s| (s.into(), String::new()))
                 .collect()
@@ -616,9 +879,72 @@ fn bundled_spec(command: &str, subcommand: Option<&str>) -> Option<Spec> {
                 .map(|s| (s.into(), String::new()))
                 .collect()
         }
-        _ => return None,
+        _ => return builtin_spec(command, subcommand),
     }
     Some(spec)
+}
+
+/// First-class completion for Sparsh builtins, read from their help page usage lines so the
+/// two cannot drift apart: `path prepend DIR` makes `prepend` a subcommand whose argument is a directory.
+fn builtin_spec(command: &str, subcommand: Option<&str>) -> Option<Spec> {
+    let page = crate::help_pages::written(command)?;
+    let lines: Vec<Vec<&str>> = page.usage.iter().map(|u| u.split_whitespace().skip(1).collect()).collect();
+    let described = |word: &str| {
+        page.options.iter().find(|(key, _)| key.split_whitespace().next() == Some(word)).map(|(_, d)| d.clone()).unwrap_or_default()
+    };
+    let is_sub = |word: &str| {
+        subcommand_word(word) && page.options.iter().any(|(k, _)| k.split_whitespace().next() == Some(word))
+    };
+    let mut spec = Spec::default();
+    for tokens in &lines {
+        let mut tokens: &[&str] = tokens;
+        if let Some(sub) = subcommand {
+            match tokens.first() {
+                Some(first) if *first == sub => tokens = &tokens[1..],
+                _ => continue,
+            }
+        }
+        let mut position = 0;
+        let mut index = 0;
+        while index < tokens.len() {
+            let raw = tokens[index];
+            index += 1;
+            let bare = raw.trim_matches(['[', ']']);
+            if bare.starts_with('-') && valid_option(bare.split('=').next().unwrap_or(bare)) && !bare.chars().skip(1).all(|c| c.is_ascii_uppercase()) {
+                let name = bare.split('=').next().unwrap_or(bare).to_owned();
+                let value = tokens.get(index).map(|t| t.trim_matches(['[', ']'])).filter(|t| t.chars().next().is_some_and(|c| c.is_ascii_uppercase()) && !t.starts_with("..."));
+                let takes_value = value.is_some();
+                if takes_value {
+                    index += 1;
+                }
+                if !spec.options.iter().any(|o| o.name == name) {
+                    spec.options.push(OptionDef {
+                        description: described(&name).chars().take(160).collect(),
+                        kind: value.map_or(ValueKind::Unknown, |v| metavar_kind(v).0),
+                        ..option(&name, "", &[], takes_value)
+                    });
+                }
+            } else if bare.contains('|') {
+                let (_, choices) = metavar_kind(bare);
+                spec.positionals.resize(position + 1, PositionalDef::default());
+                spec.positionals[position].choices = choices;
+                position += 1;
+            } else if subcommand.is_none() && position == 0 && !raw.starts_with('[') && is_sub(bare) {
+                if !spec.subcommands.iter().any(|(n, _)| n == bare) {
+                    spec.subcommands.push((bare.to_owned(), described(bare)));
+                }
+                position += 1;
+                break; // the rest of the line belongs to the subcommand
+            } else if bare.chars().next().is_some_and(|c| c.is_ascii_uppercase() || c == '%') && !bare.starts_with("...") {
+                if spec.positionals.len() <= position {
+                    spec.positionals.resize(position + 1, PositionalDef::default());
+                }
+                spec.positionals[position].kind = metavar_kind(bare).0;
+                position += 1;
+            }
+        }
+    }
+    (!spec.options.is_empty() || !spec.subcommands.is_empty() || !spec.positionals.is_empty()).then_some(spec)
 }
 
 fn positional_words<'a>(args: &'a [String], root: Option<&Spec>) -> Vec<&'a str> {
@@ -682,11 +1008,40 @@ fn complete_arguments_with(
     let subcommand = first_subcommand(&args, root.as_ref());
     let nested_user = subcommand.and_then(|name| user_spec(&format!("{command}.{name}")));
     let nested_other = subcommand.and_then(|name| merged_spec(&command, Some(name)));
-    let nested_active = nested_user.is_some() || (user_root.is_none() && nested_other.is_some());
+    // `git remote show <remote>`: a second level exists only where something is known about it.
+    let second = positional_words(&args, root.as_ref()).get(1).copied();
+    let nested_deep = subcommand
+        .zip(second)
+        .filter(|_| user_root.is_none())
+        .and_then(|(first, second)| merged_spec(&command, Some(&format!("{first} {second}"))));
+    let depth = if nested_deep.is_some() { 2 } else { 1 };
+    let nested_active = nested_user.is_some() || (user_root.is_none() && (nested_other.is_some() || depth == 2));
     let spec = nested_user
         .or_else(|| user_root.clone())
+        .or(nested_deep)
         .or(nested_other)
         .or_else(|| root.clone())?;
+    request(|r| {
+        *r = RequestContext {
+            input: line.to_owned(),
+            cursor: span.end,
+            command: command.clone(),
+            subcommand: subcommand.map(str::to_owned).unwrap_or_default(),
+            option: String::new(),
+            position: 0,
+            token: token.to_owned(),
+            prefix: token.to_owned(),
+            cwd: snapshot.cwd.display().to_string(),
+            home: snapshot.home.as_ref().map(|h| h.display().to_string()).unwrap_or_default(),
+            words: args.clone(),
+        };
+    });
+    note(|t| {
+        t.command = Some(command.clone());
+        t.subcommand = subcommand.map(str::to_owned);
+        t.depth = if nested_active { depth } else { 0 };
+        t.sources = describe_sources(&command, subcommand.filter(|_| nested_active));
+    });
     let make = |replacement: String, description: String, span: Range<usize>| CompletionItem {
         replacement,
         span,
@@ -700,6 +1055,12 @@ fn complete_arguments_with(
                 .iter()
                 .chain(root.as_ref().into_iter().flat_map(|r| r.options.iter()))
                 .find(|o| o.name == name && o.takes_value)?;
+            request(|r| r.option = name.to_owned());
+            note(|t| {
+                t.option = Some(name.to_owned());
+                t.decision = "value of an option".into();
+                t.kind = if opt.values.is_empty() { opt.kind.label() } else { format!("choices ({})", opt.values.len()) };
+            });
             if !opt.values.is_empty() {
                 return Some(
                     opt.values
@@ -754,6 +1115,7 @@ fn complete_arguments_with(
                 ));
             }
         }
+        note(|t| t.decision = "option names".into());
         let mut options: BTreeMap<String, String> = BTreeMap::new();
         for opt in root
             .as_ref()
@@ -773,13 +1135,44 @@ fn complete_arguments_with(
         );
     }
     let index = if nested_active {
-        positional_words(&args, root.as_ref()).len().saturating_sub(1)
+        positional_words(&args, root.as_ref()).len().saturating_sub(depth)
     } else {
         super::positional_index(&args.iter().map(String::as_str).collect::<Vec<_>>())
     };
     // An explicitly typed argument outranks man-derived subcommand guesses at the same slot.
-    if let Some(positional) = spec.positionals.get(index).filter(|p| !after_options && p.choices.is_empty() && p.kind != ValueKind::Unknown) {
-        return kind_items(snapshot, &positional.kind, token, span);
+    let mut typed_empty = false;
+    let positional_at = |index: usize| {
+        spec.positionals.get(index).or_else(|| spec.variadic.then(|| spec.positionals.last()).flatten())
+    };
+    note(|t| t.position = Some(index));
+    request(|r| r.position = index);
+    if let Some(positional) = positional_at(index).filter(|p| !after_options && p.choices.is_empty() && p.kind != ValueKind::Unknown) {
+        note(|t| {
+            t.decision = format!("typed positional argument #{index}");
+            t.kind = positional.kind.label();
+        });
+        let typed = kind_items(snapshot, &positional.kind, token, span.clone());
+        let at_subcommand_slot = !after_options
+            && !typed_only
+            && !spec.subcommands.is_empty()
+            && positional_words(&args, root.as_ref()).len() == if nested_active { 1 } else { 0 };
+        if !at_subcommand_slot {
+            return typed;
+        }
+        // A subcommand and a typed argument share this slot (`mytool deploy` / `mytool file.zip`): offer both.
+        let mut items: Vec<_> = spec
+            .subcommands
+            .iter()
+            .filter(|(name, _)| super::text_matches(token, name))
+            .map(|(name, description)| make(name.clone(), description.clone(), span.clone()))
+            .collect();
+        if items.is_empty() && typed.as_ref().is_none_or(|t| t.is_empty()) {
+            typed_empty = true;
+        } else {
+            items.extend(typed.unwrap_or_default());
+            note(|t| t.decision = format!("subcommand or typed argument #{index}"));
+            return Some(items);
+        }
     }
     // Subcommands belong only at their command depth. After `theme use`,
     // `theme` actions must not be offered again as preset names.
@@ -796,10 +1189,14 @@ fn complete_arguments_with(
             .map(|(name, description)| make(name.clone(), description.clone(), span.clone()))
             .collect();
         if !items.is_empty() {
+            note(|t| t.decision = "subcommand".into());
             return Some(items);
         }
     }
-    if let Some(positional) = spec.positionals.get(index).filter(|_| !after_options) {
+    if typed_empty {
+        return Some(Vec::new());
+    }
+    if let Some(positional) = positional_at(index).filter(|_| !after_options) {
         let items: Vec<_> = positional
             .choices
             .iter()
@@ -807,12 +1204,14 @@ fn complete_arguments_with(
             .map(|value| make(value.clone(), String::new(), span.clone()))
             .collect();
         if !items.is_empty() {
+            note(|t| t.decision = format!("enumerated choice for argument #{index}"));
             return Some(items);
         }
         if positional.choices.is_empty() {
             return kind_items(snapshot, &positional.kind, token, span);
         }
     }
+    note(|t| t.decision = format!("specification has nothing for argument #{index}"));
     None
 }
 
@@ -830,6 +1229,7 @@ fn kind_items(
         description: (!description.is_empty()).then(|| description.to_owned()),
         kind: Some(kind),
     };
+    note(|t| t.kind = kind.label());
     Some(match kind {
         ValueKind::Unknown => return None,
         ValueKind::Nothing => Vec::new(),
@@ -867,12 +1267,77 @@ fn kind_items(
             .filter(|root| super::text_matches(token, root) || root.starts_with(token))
             .map(|root| item(root.into(), "remote directory", ItemKind::Directory))
             .collect(),
-        ValueKind::Command { argv, skip } => provider_lines(argv, *skip, &snapshot.cwd, PROVIDER_DEADLINE)
-            .into_iter()
-            .filter(|(name, _)| super::text_matches(token, name))
-            .map(|(name, description)| item(name, &description, ItemKind::Parameter))
-            .collect(),
+        ValueKind::Hosts => {
+            let hosts = ssh_hosts(snapshot.home.as_deref());
+            note(|t| t.before = Some(hosts.len()));
+            let items: Vec<_> = hosts
+                .into_iter()
+                .filter(|host| super::text_matches(token, host))
+                .map(|host| item(host, "ssh host", ItemKind::Parameter))
+                .collect();
+            note(|t| t.after = Some(items.len()));
+            items
+        }
+        ValueKind::Callback(spec) => callback_items(spec, token, &span),
+        ValueKind::Command { argv, skip } => {
+            let lines = provider_lines(argv, *skip, &snapshot.cwd, PROVIDER_DEADLINE);
+            note(|t| {
+                t.provider = Some(argv.join(" "));
+                t.before = Some(lines.len());
+            });
+            let items: Vec<_> = lines
+                .into_iter()
+                .filter(|(name, _)| super::text_matches(token, name))
+                .map(|(name, description)| item(name, &description, ItemKind::Parameter))
+                .collect();
+            note(|t| t.after = Some(items.len()));
+            items
+        }
     })
+}
+
+fn callback_items(spec: &CallbackSpec, token: &str, span: &Range<usize>) -> Vec<CompletionItem> {
+    let Some(path) = spa_user_path() else { return Vec::new() };
+    let context = REQUEST.with(|r| r.borrow().clone());
+    let cached_only = CACHED_ONLY.with(|flag| flag.get());
+    let started = Instant::now();
+    note(|t| t.provider = Some(format!("{}()", spec.function)));
+    let found = match callback::run_callback(spec, &context, &path, cached_only) {
+        Ok(found) => {
+            note(|t| t.provider_status = Some(format!("ok in {:?}", started.elapsed())));
+            found
+        }
+        Err(error) => {
+            note(|t| t.provider_status = Some(error));
+            return Vec::new();
+        }
+    };
+    note(|t| t.before = Some(found.len()));
+    let items: Vec<_> = found
+        .into_iter()
+        .filter(|c| c.replace_start.is_some() || super::text_matches(token, &c.text))
+        .map(|c| {
+            let custom = c.replace_start.zip(c.replace_end).filter(|(a, b)| a <= b);
+            let mut description = c.description.clone();
+            if !c.label.is_empty() && c.label != c.text {
+                description = if description.is_empty() { c.label.clone() } else { format!("{} - {description}", c.label) };
+            }
+            CompletionItem {
+                replacement: c.text,
+                span: custom.map_or_else(|| span.clone(), |(a, b)| a..b),
+                description: (!description.is_empty()).then_some(description),
+                kind: Some(match c.category.as_str() {
+                    "File" => ItemKind::File,
+                    "Directory" => ItemKind::Directory,
+                    "Command" => ItemKind::Command,
+                    "Option" => ItemKind::Keyword,
+                    _ => ItemKind::Parameter,
+                }),
+            }
+        })
+        .collect();
+    note(|t| t.after = Some(items.len()));
+    items
 }
 
 const PROVIDER_DEADLINE: Duration = Duration::from_millis(1_000);
@@ -896,6 +1361,41 @@ pub(super) fn without_subprocesses<R>(f: impl FnOnce() -> R) -> R {
     result
 }
 
+/// Concrete host names from ssh_config `Host` lines and plain known_hosts entries.
+/// Patterns (`*`, `?`, `!`) and hashed entries are skipped.
+fn ssh_hosts(home: Option<&Path>) -> Vec<String> {
+    let Some(ssh) = home.map(|h| h.join(".ssh")) else { return Vec::new() };
+    let read = |name: &str| -> String {
+        fs::File::open(ssh.join(name))
+            .and_then(|f| {
+                let mut text = String::new();
+                f.take(1_048_576).read_to_string(&mut text)?;
+                Ok(text)
+            })
+            .unwrap_or_default()
+    };
+    let mut hosts = std::collections::BTreeSet::new();
+    for line in read("config").lines() {
+        let mut words = line.split_whitespace();
+        if words.next().is_some_and(|k| k.eq_ignore_ascii_case("host")) {
+            hosts.extend(words.filter(|w| !w.contains(['*', '?', '!'])).map(str::to_owned));
+        }
+    }
+    for line in read("known_hosts").lines() {
+        let Some(field) = line.split_whitespace().next() else { continue };
+        if field.starts_with(['|', '@', '#']) {
+            continue;
+        }
+        for name in field.split(',') {
+            let name = name.trim_start_matches('[').split(']').next().unwrap_or(name);
+            if !name.is_empty() && !name.contains(['*', '?', '!']) {
+                hosts.insert(name.to_owned());
+            }
+        }
+    }
+    hosts.into_iter().take(PROVIDER_MAX_LINES).collect()
+}
+
 /// Runs a provider command with a hard deadline and bounded output. A missing tool,
 /// failure or timeout yields no candidates; the shell never waits longer than the deadline.
 fn provider_lines(argv: &[String], skip: usize, cwd: &Path, deadline: Duration) -> Vec<(String, String)> {
@@ -903,13 +1403,26 @@ fn provider_lines(argv: &[String], skip: usize, cwd: &Path, deadline: Duration) 
     let cache = PROVIDER_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some((at, lines)) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         if at.elapsed() < PROVIDER_TTL {
+            note(|t| t.cache = Some("hit"));
             return lines.clone();
         }
     }
     if CACHED_ONLY.with(|flag| flag.get()) {
+        note(|t| t.provider_status = Some("not run: keystroke-time lookups use the cache only".into()));
         return Vec::new();
     }
+    note(|t| t.cache = Some("miss"));
+    let started = Instant::now();
     let lines = run_provider(argv, skip, cwd, deadline);
+    note(|t| {
+        t.provider_status = Some(if lines.is_empty() && started.elapsed() >= deadline {
+            format!("timed out after {deadline:?}")
+        } else if lines.is_empty() {
+            "no output (tool missing, failed, or nothing to list)".into()
+        } else {
+            format!("ok in {:?}", started.elapsed())
+        });
+    });
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     if guard.len() >= 64 {
         guard.clear();
@@ -957,7 +1470,7 @@ fn run_provider(argv: &[String], skip: usize, cwd: &Path, deadline: Duration) ->
 fn merged_spec(command: &str, subcommand: Option<&str>) -> Option<Spec> {
     let manual = match subcommand {
         None => cached_spec(command),
-        Some(name) => cached_spec(&format!("{command}-{name}")),
+        Some(name) => cached_spec(&format!("{command}-{}", name.replace(' ', "-"))),
     };
     match bundled_spec(command, subcommand) {
         Some(bundled) => Some(bundled.overlay(manual)),
@@ -1069,22 +1582,91 @@ fn plain_roff(line: &str) -> String {
     let line = line.split_once(' ').map_or(line, |(macro_name, rest)| {
         if matches!(
             macro_name,
-            "B" | "I" | "BR" | "BI" | "IR" | "RI" | "IP" | "TP" | "SH" | "SS"
+            "B" | "I" | "BR" | "BI" | "IR" | "RI" | "IP" | "TP" | "SH" | "SS" | "NOP"
         ) {
             rest
         } else {
             line
         }
     });
-    line.replace("\\-", "-")
-        .replace("\\fB", "")
-        .replace("\\fI", "")
-        .replace("\\fR", "")
-        .replace("\\&", "")
-        .replace("\\ ", " ")
-        .replace('"', "")
-        .trim()
-        .to_string()
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            if ch != '"' {
+                out.push(ch);
+            }
+            continue;
+        }
+        match chars.next() {
+            Some('f') => {
+                // \fB \fI \fR \f(CW ...: font changes carry no text.
+                match chars.next() {
+                    Some('\\') => {
+                        // \f\*[B-Font] and \f\*(xx: a font named by a string register.
+                        if chars.next() == Some('*') {
+                            match chars.next() {
+                                Some('[') => {
+                                    for c in chars.by_ref() {
+                                        if c == ']' {
+                                            break;
+                                        }
+                                    }
+                                }
+                                Some('(') => {
+                                    chars.next();
+                                    chars.next();
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Some('(') => {
+                        chars.next();
+                        chars.next();
+                    }
+                    Some('[') => {
+                        for c in chars.by_ref() {
+                            if c == ']' {
+                                break;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some('h' | 'v' | 'l' | 's' | 'k' | 'z' | 'o' | 'w' | 'b' | 'x' | 'X' | 'Z') if chars.peek() == Some(&'\'') => {
+                chars.next();
+                for c in chars.by_ref() {
+                    if c == '\'' {
+                        break;
+                    }
+                }
+            }
+            Some('(') => {
+                let name: String = [chars.next(), chars.next()].into_iter().flatten().collect();
+                out.push_str(match name.as_str() {
+                    "em" | "en" | "hy" => "-",
+                    "aq" => "'",
+                    "lq" | "rq" | "dq" => "",
+                    _ => "",
+                });
+            }
+            Some('*') => {
+                // \*(xx and \*x string registers.
+                if chars.next() == Some('(') {
+                    chars.next();
+                    chars.next();
+                }
+            }
+            Some('-') => out.push('-'),
+            Some(' ') => out.push(' '),
+            Some('e') => out.push('\\'),
+            Some('c' | '&' | '|' | '^' | '/' | ',' | '%' | ':') | None => {}
+            Some(other) => out.push(other),
+        }
+    }
+    out.trim().to_string()
 }
 
 struct FoundOption {
@@ -1152,12 +1734,70 @@ fn options_in(line: &str) -> Vec<FoundOption> {
     found
 }
 
+/// A plausible subcommand word: lowercase, short, no punctuation beyond `-` `_`.
+fn subcommand_word(word: &str) -> bool {
+    (2..=32).contains(&word.len())
+        && word.starts_with(|c: char| c.is_ascii_lowercase())
+        && word.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+        && !word.ends_with('-')
+}
+
+/// What may follow a subcommand name on its definition line: nothing or argument placeholders.
+fn placeholders_only(rest: &str) -> bool {
+    rest.split_whitespace().all(|token| {
+        if token.starts_with(['<', '[']) {
+            return true; // <device>, [options]: explicitly marked as a placeholder
+        }
+        let token = token.trim_matches(['[', ']', '<', '>', '(', ')', '{', '}', '|', ',']);
+        token.is_empty()
+            || token.contains("...")
+            || token.chars().next().is_some_and(|c| c.is_ascii_uppercase() || c == '-')
+            || token.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || matches!(c, '_' | '.' | '|'))
+    })
+}
+
+/// `-p spec, --package spec...` yes; `--all is ignored when` no. Only option names, each with at most one placeholder.
+fn option_tag_line(line: &str) -> bool {
+    let mut tokens = line.split(|c: char| c == ',' || c.is_whitespace()).filter(|t| !t.is_empty()).peekable();
+    if !tokens.peek().is_some_and(|t| t.starts_with('-')) {
+        return false;
+    }
+    let mut metavars = 0;
+    for token in tokens {
+        if token.starts_with('-') {
+            metavars = 0;
+        } else {
+            metavars += 1;
+            if metavars > 1 || token.len() > 24 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn parse_man_page(text: &str) -> Spec {
+    parse_man_page_named(text, "")
+}
+
+/// `name` is the command the page documents: `direnv allow PATH` then defines the subcommand `allow`.
+fn parse_man_page_named(text: &str, name: &str) -> Spec {
     let mut spec = Spec::default();
     let mut section = String::new();
     let mut pending: Option<(Vec<FoundOption>, String)> = None;
+    // Definition lines (an option, a subcommand) start a paragraph: they follow a
+    // paragraph macro, never a line of running text.
+    let mut starts_paragraph = true;
+    let mut tag_next = false;
     for raw in text.lines().take(20_000) {
-        let trimmed = raw.trim();
+        let mut trimmed = raw.trim();
+        // POD pages say everything twice: `.ie n .IP ...` for terminals and `.el .IP ...` for typesetters.
+        if trimmed.starts_with(".el ") {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix(".ie ") {
+            trimmed = rest.find('.').map_or("", |at| &rest[at..]);
+        }
         if trimmed.starts_with(".SH ")
             || trimmed.starts_with(".SS ")
             || matches!(trimmed, "OPTIONS" | "FLAGS" | "COMMANDS" | "SUBCOMMANDS")
@@ -1167,41 +1807,67 @@ fn parse_man_page(text: &str) -> Spec {
             }
             section = plain_roff(trimmed).to_ascii_uppercase();
             pending = None;
+            starts_paragraph = true;
+            tag_next = false;
             continue;
         }
-        if trimmed == ".TP" || trimmed.starts_with(".\"") {
+        if trimmed == ".TP" || trimmed.starts_with(".TP ") || trimmed.starts_with(".\\\"") {
+            tag_next = trimmed.starts_with(".TP");
+            starts_paragraph = true;
+            continue;
+        }
+        let is_macro = trimmed.starts_with('.');
+        let macro_name = trimmed.trim_start_matches('.').split_whitespace().next().unwrap_or("");
+        // `.IP \[bu] 2` (bullets) and `.IP "tag" 4` start a paragraph; a tag that is itself an option is a definition.
+        let ip_tag = macro_name == "IP" && plain_roff(trimmed).starts_with('-');
+        let text_macro = matches!(macro_name, "B" | "BR" | "I" | "IR" | "BI" | "RI" | "NOP") || ip_tag;
+        if is_macro && !text_macro {
+            starts_paragraph = matches!(macro_name, "PP" | "P" | "LP" | "IP" | "sp" | "br" | "RE" | "RS" | "SS" | "SH" | "ne");
             continue;
         }
         let line = plain_roff(trimmed);
         if line.is_empty() {
             continue;
         }
+        let definition = tag_next || starts_paragraph || text_macro;
+        let was_tag = tag_next;
+        tag_next = false;
+        starts_paragraph = false;
         let in_options = section.contains("OPTION") || section.contains("FLAG");
-        let in_commands = section.contains("COMMAND");
-        if in_options {
-            let found = options_in(&line);
+        let in_commands = section.contains("COMMAND") || section.contains("ACTION");
+        // GNU help2man pages put options under DESCRIPTION: a `.TP` tag that starts with `-` is one anywhere.
+        let prose_section = ["DESCRIPTION", "SYNOPSIS", "NAME", "EXAMPLE", "SEE ALSO", "ENVIRONMENT", "FILES", "NOTES", "BUGS"]
+            .iter()
+            .any(|name| section.contains(name));
+        let option_tag = line.starts_with('-') && (was_tag || (definition && !prose_section && option_tag_line(&line)));
+        if !(in_options || option_tag) {
+            if let Some((_, description)) = &mut pending {
+                if description.is_empty() && !is_macro && line.len() > 3 {
+                    *description = line.chars().take(160).collect();
+                }
+            }
+        }
+        if in_options || option_tag {
+            let found = if line.starts_with('-') && (definition || was_tag) { options_in(&line) } else { Vec::new() };
             if !found.is_empty() {
                 if let Some((names, description)) = pending.take() {
                     push_options(&mut spec, names, &description);
                 }
                 pending = Some((found, String::new()));
             } else if let Some((_, description)) = &mut pending {
-                if description.is_empty() && !trimmed.starts_with('.') {
+                if description.is_empty() && !is_macro && line.len() > 3 {
                     *description = line.chars().take(160).collect();
                 }
             }
-        } else if in_commands {
-            let word = line.split_whitespace().next().unwrap_or("");
-            if (!trimmed.starts_with('.') && line.split_whitespace().count() != 1)
-                || word
-                    .chars()
-                    .next()
-                    .is_some_and(|first| first.is_ascii_uppercase())
-            {
-                continue;
+        } else if in_commands && definition {
+            let mut words = line.split_whitespace();
+            let mut word = words.next().unwrap_or("");
+            if !name.is_empty() && word == name {
+                word = words.next().unwrap_or("");
             }
-            if valid_command(word)
-                && word.len() > 1
+            let rest = words.collect::<Vec<_>>().join(" ");
+            if subcommand_word(word)
+                && placeholders_only(&rest)
                 && !spec.subcommands.iter().any(|(name, _)| name == word)
             {
                 spec.subcommands.push((word.into(), String::new()));
@@ -1243,13 +1909,18 @@ fn write_generated(
     let Ok(page) = read_page(path) else {
         return Ok(false);
     };
-    let mut spec = parse_man_page(&page);
+    let mut spec = parse_man_page_named(&page, name);
     if !subcommands.is_empty() {
         spec.subcommands = subcommands.to_vec();
     }
     if spec.options.is_empty() && spec.subcommands.is_empty() {
         return Ok(false);
     }
+    publish_spec(dir, name, &spec)?;
+    Ok(true)
+}
+
+fn publish_spec(dir: &Path, name: &str, spec: &Spec) -> io::Result<()> {
     let data = serde_json::to_vec(&spec.as_json())?;
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1273,11 +1944,124 @@ fn write_generated(
             .unwrap_or_else(|error| error.into_inner())
             .remove(name);
     }
+    Ok(())
+}
+
+/// Commands with no manual page whose `--help` is learned during `completions update`.
+const HELP_LEARNED: &[&str] = &["rustup", "spar", "sparsh", "spar-ls"];
+
+/// Reads a clap-style or custom `--help` screen: `Commands:` and `Options:` sections.
+fn parse_help_text(text: &str) -> Spec {
+    let mut spec = Spec::default();
+    let mut section = String::new();
+    let gap = |line: &str| -> (String, String) {
+        match line.find("  ") {
+            Some(at) => (line[..at].to_owned(), line[at..].trim().to_owned()),
+            None => (line.to_owned(), String::new()),
+        }
+    };
+    for raw in text.lines().take(2_000) {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        if !raw.starts_with(char::is_whitespace) {
+            section = raw.trim().trim_end_matches(':').to_ascii_uppercase();
+            continue;
+        }
+        let line = raw.trim();
+        if section.contains("COMMAND") {
+            let (left, right) = gap(line);
+            let word = left.split_whitespace().next().unwrap_or("");
+            let rest = left[word.len()..].to_owned();
+            let description = if right.starts_with(['<', '[']) {
+                right.split("  ").map(str::trim).filter(|part| !part.is_empty()).nth(1).unwrap_or("").chars().take(160).collect()
+            } else {
+                right.chars().take(160).collect()
+            };
+            if subcommand_word(word) && placeholders_only(&rest) {
+                match spec.subcommands.iter_mut().find(|(name, _)| name == word) {
+                    Some(existing) => {
+                        if existing.1.is_empty() {
+                            existing.1 = description;
+                        }
+                    }
+                    None => spec.subcommands.push((word.into(), description)),
+                }
+            }
+        } else if (section.contains("OPTION") || section.contains("FLAG")) && line.starts_with('-') {
+            let (left, right) = gap(line);
+            let found = options_in(&left);
+            if !found.is_empty() {
+                push_options(&mut spec, found, &right);
+            }
+        }
+        if spec.options.len() >= MAX_OPTIONS || spec.subcommands.len() >= MAX_COMMANDS {
+            break;
+        }
+    }
+    spec
+}
+
+/// Runs `command --help` once, on request, with a deadline and a size cap.
+fn learn_help(dir: &Path, command: &str) -> io::Result<bool> {
+    let mut child = Command::new(command)
+        .arg("--help")
+        .env("NO_COLOR", "1")
+        .env("TERM", "dumb")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let read = |pipe: Option<Box<dyn Read + Send>>| {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(pipe) = pipe {
+                let _ = pipe.take(PROVIDER_MAX_BYTES).read_to_end(&mut bytes);
+            }
+            let _ = sender.send(bytes);
+        });
+        receiver
+    };
+    let out = read(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let err = read(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let stdout = out.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap_or_default();
+    let stderr = err.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap_or_default();
+    let _ = child.kill();
+    let _ = child.wait();
+    let text = String::from_utf8_lossy(if stdout.is_empty() { &stderr } else { &stdout }).into_owned();
+    let spec = parse_help_text(&text);
+    if spec.options.is_empty() && spec.subcommands.is_empty() {
+        return Ok(false);
+    }
+    publish_spec(dir, command, &spec)?;
     Ok(true)
+}
+
+/// Tools whose `tool-word(1)` pages document the subcommand `tool word`. Other families
+/// (`ssh-add`, `pacman-key`, `systemd-analyze`) are separate programs, not subcommands.
+const COMPANION_ROOTS: &[&str] = &["git", "cargo", "npm", "gh", "nmcli", "kubectl", "perf", "apt", "docker", "podman"];
+/// Roots whose subcommands nest (`docker container ls`).
+const NESTED_ROOTS: &[&str] = &["docker", "podman", "gh"];
+
+/// The command a manual page `name` is a subcommand of, and its subcommand word.
+fn companion_of(name: &str, pages: &std::collections::HashSet<String>) -> Option<(String, String)> {
+    let (root, tail) = name.split_once('-')?;
+    if !COMPANION_ROOTS.contains(&root) || !pages.contains(root) {
+        return None;
+    }
+    if NESTED_ROOTS.contains(&root) {
+        let (parent, child) = name.rsplit_once('-')?;
+        return pages.contains(parent).then(|| (parent.to_owned(), child.to_owned()));
+    }
+    // `git-checkout-index` is `git checkout-index`, not a subcommand of `git checkout`.
+    Some((root.to_owned(), tail.to_owned()))
 }
 
 /// Parse installed manual pages and publish JSON cache. This never runs on Tab.
 pub fn update_man_completions(command: Option<&str>) -> io::Result<usize> {
+    assert_disposable_home();
     if command.is_some_and(|name| !valid_command(name)) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -1297,13 +2081,8 @@ pub fn update_man_completions(command: Option<&str>) -> io::Result<usize> {
         .collect::<std::collections::HashSet<_>>();
     let mut children: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
     for (name, _) in &pages {
-        if let Some((parent, child)) = name.rsplit_once('-') {
-            if names.contains(parent) {
-                children
-                    .entry(parent.into())
-                    .or_default()
-                    .push((child.into(), String::new()));
-            }
+        if let Some((parent, child)) = companion_of(name, &names) {
+            children.entry(parent).or_default().push((child, String::new()));
         }
     }
     let mut count = 0;
@@ -1319,6 +2098,12 @@ pub fn update_man_completions(command: Option<&str>) -> io::Result<usize> {
                 .unwrap_or(&[]),
         )? {
             published.insert(name);
+            count += 1;
+        }
+    }
+    for name in HELP_LEARNED {
+        if (command.is_none() || command == Some(name)) && !published.contains(*name) && learn_help(&dir, name).unwrap_or(false) {
+            published.insert((*name).to_owned());
             count += 1;
         }
     }
@@ -1369,6 +2154,7 @@ pub fn inspect_completion_spec(command: &str) -> Option<String> {
 }
 
 pub fn clear_completion_cache() -> io::Result<usize> {
+    assert_disposable_home();
     let Some(dir) = cache_dir() else {
         return Ok(0);
     };
@@ -1515,6 +2301,95 @@ mod tests {
         assert!(run_provider(&["definitely-not-a-program-sparsh".into()], 0, &cwd, Duration::from_secs(1)).is_empty());
         let big = run_provider(&["seq".into(), "1".into(), "100000".into()], 0, &cwd, Duration::from_secs(2));
         assert_eq!(big.len(), PROVIDER_MAX_LINES);
+    }
+
+    #[test]
+    fn companion_pages_only_nest_for_tools_that_nest() {
+        let pages: std::collections::HashSet<String> =
+            ["git", "git-checkout", "git-checkout-index", "docker", "docker-container", "ssh", "ssh-add"].map(String::from).into();
+        assert_eq!(companion_of("git-checkout", &pages), Some(("git".into(), "checkout".into())));
+        assert_eq!(companion_of("git-checkout-index", &pages), Some(("git".into(), "checkout-index".into())));
+        assert_eq!(companion_of("docker-container", &pages), Some(("docker".into(), "container".into())));
+        assert_eq!(companion_of("ssh-add", &pages), None);
+    }
+
+    #[test]
+    fn systemd_style_command_lines_are_read_and_prose_is_not() {
+        let page = ".SH \"COMMANDS\"\n.PP\nThe following commands are understood:\n.SS \"Unit Commands\"\n.PP\n\\fBlist\\-units\\fR [\\fIPATTERN\\fR\\&...]\n.RS 4\nList units that\n\\fBsystemd\\fR\ncurrently has in memory\\&.\n.sp\n.fi\n.RE\n.PP\n\\fBstart\\fR \\fIUNIT\\fR\\&...\n.RS 4\nStart\n.RE\n";
+        let names: Vec<_> = parse_man_page(page).subcommands.into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, ["list-units", "start"]);
+    }
+
+    #[test]
+    fn other_roff_dialects_yield_options_and_commands() {
+        // help2man (GNU): options are `.TP` tags under DESCRIPTION.
+        let gnu = ".SH DESCRIPTION\nText.\n.TP\n\\fB\\-\\-backup[=CONTROL]\\fP\nMake a backup.\n.TP\n\\fB\\-b\\fR\nlike --backup\n";
+        let spec = parse_man_page(gnu);
+        assert!(spec.options.iter().any(|o| o.name == "--backup" && o.takes_value && o.description == "Make a backup."), "{spec:?}");
+        // POD: `.ie n .IP "tag"` and its `.el` twin.
+        let pod = ".SH OPTIONS\n.ie n .IP \"\"\"\\-A[\\fIsymspec\\fR]\"\"\" 4\n.el .IP \\f(CW\\-A[\\fR\\f(CIsymspec\\fR\\f(CW]\\fR 4\nThe -A option.\n";
+        assert!(parse_man_page(pod).options.iter().any(|o| o.name == "-A"));
+        // Pandoc bullets and a command line that repeats the program name.
+        let pandoc = ".SH OPTIONS\n.IP \\[bu] 2\n\\f[B]-c\\f[R], \\f[B]--stdout\\f[R]: write on standard output\n";
+        assert!(parse_man_page(pandoc).options.iter().any(|o| o.name == "--stdout"));
+        let direnv = ".SH COMMANDS\n.TP\n\\fBdirenv allow [PATH_TO_RC]\\fR\nGrants permission.\n";
+        assert_eq!(parse_man_page_named(direnv, "direnv").subcommands[0].0, "allow");
+        // gnulib-style font registers must not leak.
+        assert_eq!(plain_roff("\\f\\*[B-Font]\\-d\\f[] \\f\\*[I-Font]num\\f[]"), "-d num");
+    }
+
+    #[test]
+    fn roff_escapes_do_not_leak_into_descriptions() {
+        assert_eq!(plain_roff("\\h'-04' 2.\\h'+01'\\c"), "2.");
+        assert_eq!(plain_roff("\\fB\\-\\-all\\fR \\(em show"), "--all - show");
+    }
+
+    #[test]
+    fn builtin_specs_are_derived_from_help_usage() {
+        let path = builtin_spec("path", None).unwrap();
+        assert_eq!(path.subcommands.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["prepend", "append", "remove"]);
+        assert_eq!(builtin_spec("path", Some("prepend")).unwrap().positionals[0].kind, ValueKind::Directory);
+        assert_eq!(builtin_spec("stealth", None).unwrap().positionals[0].choices, ["on", "off", "status"]);
+        let history = builtin_spec("history", None).unwrap();
+        assert!(history.options.iter().any(|o| o.name == "--search" && o.takes_value && o.kind == ValueKind::Nothing));
+        assert!(builtin_spec("echo", None).is_some_and(|s| s.subcommands.is_empty()), "`argument` is a placeholder, not a subcommand");
+    }
+
+    #[test]
+    fn help_screens_yield_subcommands_and_typed_options() {
+        let help = "The Rust toolchain installer\n\nUsage: rustup [OPTIONS] [COMMAND]\n\nCommands:\n  install      Install or update toolchains\n  toolchain    Install, uninstall, or list toolchains\n  help         Print this message\n\nOptions:\n  -v, --verbose  Enable verbose output\n      --config <FILE>  Read config\n  -h, --help     Print help\n";
+        let spec = parse_help_text(help);
+        assert_eq!(spec.subcommands.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["install", "toolchain", "help"]);
+        assert_eq!(spec.subcommands[0].1, "Install or update toolchains");
+        assert!(spec.options.iter().any(|o| o.name == "--verbose"));
+        assert!(spec.options.iter().any(|o| o.name == "--config" && o.kind == ValueKind::Files(Vec::new())));
+        let custom = parse_help_text("COMMANDS:\n    check         <file.spar>           Validate a file\n    fmt --check   <file.spar>           Exit non-zero\n    <task>        [args...]             Shorthand\nOPTIONS:\n    -h, --help        Show this help\n");
+        assert_eq!(custom.subcommands.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["check", "fmt"]);
+        assert_eq!(custom.subcommands[0].1, "Validate a file");
+    }
+
+    #[test]
+    fn debug_explains_why_adb_serial_never_gets_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "").unwrap();
+        let snapshot = CompletionSnapshot { cwd: dir.path().to_path_buf(), ..CompletionSnapshot::default() };
+        let report = super::super::completion_debug(&snapshot, "adb -s ", None);
+        assert!(report.contains("active option   -s") || report.contains("-s"), "{report}");
+        assert!(report.contains("provider: adb devices"), "{report}");
+        assert!(report.contains("not used for this position"), "files must not be allowed: {report}");
+        assert!(!report.contains("notes.txt"));
+        let generic = super::super::completion_debug(&snapshot, "nosuchtool ", None);
+        assert!(generic.contains("yes: no specification constrains this position"), "{generic}");
+        assert!(generic.contains("notes.txt"));
+        let typed = super::super::completion_debug(&snapshot, "git checkout ", None);
+        assert!(typed.contains("typed positional argument #0"), "{typed}");
+    }
+
+    #[test]
+    fn only_throwaway_homes_may_be_modified_by_tests() {
+        assert!(!is_disposable(Path::new("/home/someone")));
+        assert!(!is_disposable(Path::new("")));
+        assert!(is_disposable(&std::env::temp_dir().join("h")));
     }
 
     #[test]

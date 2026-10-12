@@ -37,7 +37,7 @@ pub use abbreviation::Abbreviation;
 pub use builtin::{BuiltinError, BuiltinMetadata, BuiltinOutput, BuiltinRegistry};
 pub use completion::{
     clear_completion_cache, complete, completion_cache_entries, inspect_completion_spec,
-    inline_completion_tail, signature_hint, signature_hint_info, update_man_completions, CompletionContext, CompletionItem,
+    completion_debug, serve_completion_worker, completion_doctor, inline_completion_tail, signature_hint, signature_hint_info, update_man_completions, CompletionContext, CompletionItem,
     CompletionRequest, CompletionSnapshot, ItemKind, MatchMode, SignatureHint, match_mode, set_match_mode,
 };
 pub use config::{

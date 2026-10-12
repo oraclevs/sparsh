@@ -2051,7 +2051,15 @@ impl ShellSession {
             .as_ref()
             .and_then(|history| history.directories().ok())
             .unwrap_or_default();
+        let history = self
+            .services
+            .history
+            .as_ref()
+            .and_then(|history| history.records(Some(2000)).ok())
+            .map(|records| records.into_iter().map(|record| record.command).collect())
+            .unwrap_or_default();
         crate::CompletionSnapshot {
+            history,
             visited_dirs,
             dir_aliases,
             async_functions,

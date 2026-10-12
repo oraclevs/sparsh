@@ -32,6 +32,7 @@ enum CliMode {
     Help,
     Version,
     PromptWorker,
+    CompletionWorker(PathBuf),
 }
 
 fn parse_args(arguments: impl IntoIterator<Item = String>) -> Result<CliMode, String> {
@@ -42,6 +43,7 @@ fn parse_args(arguments: impl IntoIterator<Item = String>) -> Result<CliMode, St
         [flag] if flag == "--help" => Ok(CliMode::Help),
         [flag] if flag == "--version" => Ok(CliMode::Version),
         [flag] if flag == "--prompt-worker" => Ok(CliMode::PromptWorker),
+        [flag, path] if flag == "--completion-worker" => Ok(CliMode::CompletionWorker(PathBuf::from(path))),
         [flag] if flag == "--login" => Ok(CliMode::Startup(StartupMode::Login)),
         [flag, path] if flag == "--edit-buffer" => {
             Ok(CliMode::EditBuffer(PathBuf::from(path.as_str())))
@@ -242,6 +244,7 @@ fn run() -> i32 {
             0
         }
         Ok(CliMode::PromptWorker) => sparsh_core::prompt_worker::serve(),
+        Ok(CliMode::CompletionWorker(path)) => sparsh_core::serve_completion_worker(&path),
         Ok(CliMode::Version) => {
             println!("{}", version_string());
             0
