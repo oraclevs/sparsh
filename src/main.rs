@@ -116,6 +116,9 @@ fn run_one_command(startup: StartupMode, input: String, safe: bool) -> i32 {
     let mut err = stderr.lock();
     load_config_or_report(&mut session, &mut err);
     session.finish_startup();
+    if let Some(status) = sparsh_ui::run_prompt_command(&mut session, &input, &mut out, &mut err) {
+        return status;
+    }
 
     let mut stream_failed = false;
     let submitted = session.submit_script_streaming(&input, &mut |outcome| {

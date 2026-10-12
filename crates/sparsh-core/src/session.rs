@@ -1435,7 +1435,7 @@ impl ShellSession {
 
     /// Terminals get `where`, `take`, ... and table results from the start; a
     /// script or `-c` run gets them the first time a builtin feeds a pipeline.
-    fn ensure_data_prelude(&mut self) {
+    pub fn ensure_data_prelude(&mut self) {
         if self.mode != SessionMode::InteractiveTty {
             configure_terminal_session(&mut self.spar);
         }

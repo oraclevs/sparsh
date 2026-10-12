@@ -95,6 +95,127 @@ fn help(name: &str) -> PromptReply {
     )
 }
 
+/// `prompt` outside an interactive shell (`sparsh -c`, ssh remote commands). Queries and
+/// diagnostics answer with the same tables and records as at the prompt, drawn without colour (or
+/// JSON lines for scripts), and may be followed by `|> stages`. Things that only make sense in a
+/// running terminal say so instead of doing nothing. `None` means the line is not a prompt command.
+pub fn run_noninteractive(
+    session: &mut sparsh_core::ShellSession,
+    input: &str,
+    out: &mut impl std::io::Write,
+    err: &mut impl std::io::Write,
+) -> Option<i32> {
+    use crate::theme::Theme;
+    let trimmed = input.trim();
+    if trimmed != "prompt" && !trimmed.starts_with("prompt ") {
+        return None;
+    }
+    let theme = Theme::plain();
+    fn fail<W: std::io::Write>(err: &mut W, diagnostic: Diagnostic, command: &str, theme: &crate::theme::Theme) -> i32 {
+        let status = diagnostic.status;
+        let _ = crate::render_error(&sparsh_core::ShellError::from(diagnostic), Some(command), theme, err);
+        status
+    }
+    let (left, stages) = match trimmed.split_once("|>") {
+        Some((left, stages)) => (left.trim(), Some(stages.trim())),
+        None => (trimmed, None),
+    };
+    if left.contains([';', '\n', '&', '|', '<', '>']) || stages.is_some_and(str::is_empty) {
+        return Some(fail(
+            err,
+            Diagnostic::new(
+                "prompt.whole-line",
+                "`prompt` must be the whole command line, optionally followed by `|> stages`; lists, redirection and shell pipes are not supported",
+            )
+            .command(trimmed)
+            .suggest("shape the data with `|> stages`, or run `prompt` on its own and process its JSON lines")
+                .status(2),
+            trimmed,
+            &theme,
+        ));
+    }
+    let words: Vec<&str> = left.split_whitespace().collect();
+    let needs_terminal = |what: &str| {
+        Diagnostic::new("prompt.terminal-required", format!("`{what}` needs a running interactive shell"))
+            .command(trimmed)
+            .suggest("use `save` to keep a choice for future shells, or run this at the prompt")
+            .status(2)
+    };
+    if words.contains(&"preview") {
+        return Some(fail(err, needs_terminal("preview"), trimmed, &theme));
+    }
+    if matches!(words.as_slice(), ["prompt", "use", ..] | ["prompt", "profile", "use", ..] | ["prompt", "theme", "use", ..])
+        || matches!(words.as_slice(), ["prompt", "module", "enable" | "disable", ..])
+    {
+        return Some(fail(err, needs_terminal("use/enable/disable"), trimmed, &theme));
+    }
+    let home = session.environment_snapshot().into_iter().find(|(k, _)| k == "HOME").map(|(_, v)| PathBuf::from(v));
+    let mut engine = if session.config_bypass_reason().is_some() || session.prompt_config().backend != PromptBackend::Native {
+        None
+    } else {
+        match session.load_native_prompt() {
+            Ok(engine) => engine,
+            Err(message) => {
+                let _ = writeln!(err, "prompt: {message}");
+                None
+            }
+        }
+    };
+    if let (Some(engine), Some(home)) = (engine.as_mut(), home.as_deref()) {
+        if let Ok(saved) = std::fs::read_to_string(preference_path(home, "prompt-profile")) {
+            let _ = engine.select_profile(saved.trim());
+        }
+        if let Ok(saved) = std::fs::read_to_string(preference_path(home, "prompt-theme")) {
+            let _ = engine.select_theme(saved.trim());
+        }
+    }
+    let backend = session.prompt_config().backend;
+    let cache_status = session.compiled_config_status();
+    let context = PromptContext {
+        backend,
+        active_backend: if engine.is_some() { "native" } else { "builtin" },
+        cache_status: &cache_status,
+        timings: &[],
+        last_error: None,
+        home: home.as_deref(),
+    };
+    let reply = run(left, &mut engine, &context)?;
+    Some(match reply {
+        PromptReply::Message(text) => {
+            let _ = write!(out, "{text}");
+            0
+        }
+        PromptReply::Error(diagnostic) => fail(err, diagnostic, trimmed, &theme),
+        PromptReply::Value(value) => match stages {
+            None => {
+                let result = sparsh_core::ShellResult::Structured(spar::InteractiveRuntimeValue {
+                    value,
+                    stream_preview: false,
+                    truncated: false,
+                    presentation: spar::InteractivePresentation::Pipeline,
+                });
+                let _ = crate::render_result(&result, &theme, false, out);
+                0
+            }
+            Some(stages) => {
+                session.ensure_data_prelude();
+                session.set_last_value(value);
+                match session.submit_script(&format!("_ |> {stages}")) {
+                    Ok(result) => {
+                        let _ = crate::render_result(&result, &theme, false, out);
+                        0
+                    }
+                    Err(error) => {
+                        let status = error.status();
+                        let _ = crate::render_error(&error, Some(trimmed), &theme, err);
+                        status
+                    }
+                }
+            }
+        },
+    })
+}
+
 /// Runs one `prompt ...` line. `None` means the line is not a prompt command.
 pub(crate) fn run(
     source: &str,

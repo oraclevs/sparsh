@@ -39,6 +39,7 @@ pub use git::GitProbe;
 pub use highlight::SparshHighlighter;
 pub use hint::SparshHinter;
 pub use pager::run as page_lines;
+pub use prompt_cmd::run_noninteractive as run_prompt_command;
 pub use paste::{
     is_multiline_paste_candidate, multiline_submissions, review_multiline_paste, PasteDecision,
 };
