@@ -330,8 +330,20 @@ pub struct ShellSession {
     /// Set while a last-known-good generation is being tried; the load must
     /// come from that retained generation, never from source.
     forced_generation: Option<u64>,
+    supervision: Option<Supervision>,
+    in_config_worker: bool,
+    worker_restored: bool,
     /// Armed while configuration loads; dropping it records a finished start.
     boot_guard: Option<crate::recovery::BootGuard>,
+}
+
+/// How to restart this binary, and where the compiling worker lives. Set only by the `sparsh`
+/// binary; library users and unit tests load configuration in-process with no deadline.
+#[derive(Debug, Clone)]
+pub struct Supervision {
+    pub exe: PathBuf,
+    pub args: Vec<OsString>,
+    pub argv0: OsString,
 }
 
 /// What `load_user_config` found, for the caller to print.
@@ -390,6 +402,9 @@ impl ShellSession {
             safe_mode: false,
             config_bypass: None,
             forced_generation: None,
+            supervision: None,
+            in_config_worker: false,
+            worker_restored: false,
             boot_guard: None,
         })
     }
@@ -1459,6 +1474,11 @@ impl ShellSession {
         let interactive = self.interactive_source.clone();
         let explicit = self.config_generation > 0;
         self.rebuild_spar(&interactive, true, explicit)?;
+        if explicit && !self.in_config_worker {
+            if let Some(root) = self.config_root() {
+                crate::recovery::clear_failed(&root);
+            }
+        }
         if let Some(notice) = self.refresh_theme(true).notice {
             return Err(ShellError::Config(crate::ConfigLoadError::Invalid(
                 format!("theme: {notice}"),
@@ -1528,7 +1548,35 @@ impl ShellSession {
             }
             self.boot_guard = guard;
         }
-        let result = self.reload_config();
+        let restarts = std::env::var("SPARSH_WATCHDOG_RESTARTS").ok().and_then(|n| n.parse::<u32>().ok()).unwrap_or(0);
+        if let Ok(note) = std::env::var("SPARSH_RECOVERY_NOTE") {
+            report.notices.push(note);
+            std::env::remove_var("SPARSH_RECOVERY_NOTE");
+        }
+        if restarts >= 2 {
+            self.config_bypass = Some("configuration load timed out twice".into());
+            report.notices.push(
+                "configuration loading timed out again after a restart, so it is skipped; run `config doctor`, \
+                 fix the source, then `reload`"
+                    .into(),
+            );
+            return report;
+        }
+        let fingerprint = root.as_ref().map(|root| self.load_fingerprint(root));
+        let _watchdog = self.start_watchdog(root.clone(), fingerprint.clone(), restarts);
+        let known_bad = match (&root, &fingerprint) {
+            (Some(root), Some(fingerprint)) => crate::recovery::failed_load(root, fingerprint),
+            _ => None,
+        };
+        let result = match known_bad {
+            Some(failed) => Err(ShellError::Config(crate::ConfigLoadError::Invalid(format!(
+                "this configuration did not finish loading on {} ({} while {}), so it is not tried again until it changes or you run `reload`",
+                crate::recovery::created_text(failed.when),
+                failed.reason,
+                failed.phase
+            )))),
+            None => self.reload_config(),
+        };
         report.notices.extend(self.take_config_notices());
         if let Err(error) = result {
             let reason = error.to_string();
@@ -1536,6 +1584,80 @@ impl ShellSession {
             report.notices.extend(self.fall_back_from(&reason));
         }
         report
+    }
+
+    pub fn set_supervision(&mut self, supervision: Supervision) {
+        self.supervision = Some(supervision);
+    }
+
+    /// Marks this process as the compiling worker: it never starts another one.
+    pub fn mark_config_worker(&mut self) {
+        self.in_config_worker = true;
+    }
+
+    fn load_fingerprint(&self, root: &Path) -> String {
+        let mut inputs = compiled_source_inputs(root).unwrap_or_default();
+        inputs.extend(crate::config::config_path(&self.services.environment));
+        for name in ["spar.package.spar", "spar.package.lock.spar"] {
+            inputs.push(root.join(name));
+        }
+        crate::recovery::fingerprint(root, &inputs)
+    }
+
+    /// Arms the start-up deadline; see [`crate::watchdog`]. Expiry records the failure so the next
+    /// start does not repeat it, then restarts `sparsh` with the same arguments.
+    fn start_watchdog(
+        &self,
+        root: Option<PathBuf>,
+        fingerprint: Option<String>,
+        restarts: u32,
+    ) -> Option<crate::watchdog::Watchdog> {
+        let supervision = self.supervision.clone()?;
+        if self.in_config_worker {
+            return None;
+        }
+        let deadline = crate::watchdog::load_deadline();
+        Some(crate::watchdog::Watchdog::arm(deadline, move |(_, phase)| {
+            let reason = format!("timed out after {}s", deadline.as_secs());
+            if let (Some(root), Some(fingerprint)) = (&root, &fingerprint) {
+                crate::recovery::mark_failed(root, fingerprint, phase, &reason);
+            }
+            use std::os::unix::process::CommandExt;
+            let error = Command::new(&supervision.exe)
+                .arg0(&supervision.argv0)
+                .args(&supervision.args)
+                .env("SPARSH_WATCHDOG_RESTARTS", (restarts + 1).to_string())
+                .env("SPARSH_RECOVERY_NOTE", format!("configuration loading {reason} while {phase}; restarted"))
+                .exec();
+            eprintln!("sparsh: configuration loading {reason} while {phase}, and restarting failed: {error}");
+            std::process::exit(70);
+        }))
+    }
+
+    /// The worker side of `--config-worker`: compile and publish, report in the exit status.
+    pub fn run_config_worker(&mut self, explicit: bool) -> i32 {
+        self.in_config_worker = true;
+        self.config_generation = u64::from(explicit);
+        self.interactive_source.clear();
+        match self.reload_config() {
+            Ok(()) => {
+                let notices = self.take_config_notices();
+                let stored = !notices.iter().any(|n| n.contains("not saved") || n.contains("ineligible"));
+                for notice in &notices {
+                    eprintln!("{notice}");
+                }
+                if stored {
+                    println!("{} published", crate::config_worker::PROTOCOL);
+                    0
+                } else {
+                    crate::config_worker::EXIT_NOT_PUBLISHED
+                }
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                crate::config_worker::EXIT_USER_ERROR
+            }
+        }
     }
 
     fn fall_back_from(&mut self, reason: &str) -> Vec<String> {
@@ -1848,6 +1970,7 @@ impl ShellSession {
         let store = crate::config_home::store_for(&self.services.environment);
         let mut package_root: Option<PathBuf> = None;
         if let Some(home) = self.services.environment.get("HOME").map(PathBuf::from) {
+            crate::watchdog::phase("prepare");
             match crate::config_home::prepare(&home, &store) {
                 Ok(crate::config_home::Prepared::LegacyKept { notice }) => self.config_notices.push(notice),
                 Ok(_) => package_root = Some(crate::config_home::root_for_home(&home)),
@@ -1869,6 +1992,7 @@ impl ShellSession {
         if let Some(root) = &package_root {
             let required = compiled_required_inputs(root);
             if !explicit {
+                crate::watchdog::phase("restore");
                 let loaded = match self.forced_generation {
                     Some(seq) => crate::compiled_config::load_generation(root, seq, &required).map(Some),
                     None => crate::compiled_config::load(root, &required),
@@ -1900,14 +2024,41 @@ impl ShellSession {
                     "retained generation {seq} cannot be restored"
                 ))));
             }
+            if let Some(supervision) = self.supervision.clone().filter(|_| !self.in_config_worker && !self.worker_restored) {
+                crate::watchdog::phase("worker");
+                match crate::config_worker::run(&supervision.exe, explicit, crate::watchdog::config_timeout()) {
+                    crate::config_worker::WorkerOutcome::Published => {
+                        // Restore what the worker published, exactly like any later start would.
+                        self.worker_restored = true;
+                        let restored = self.base_session(false);
+                        self.worker_restored = false;
+                        return restored;
+                    }
+                    // The worker finished normally: compiling here reproduces the error (or the
+                    // full-disk case) with its normal rendering, without a hang risk.
+                    crate::config_worker::WorkerOutcome::UserError | crate::config_worker::WorkerOutcome::NotPublished => {}
+                    crate::config_worker::WorkerOutcome::Failed(reason) => {
+                        if !explicit {
+                            let fingerprint = self.load_fingerprint(root);
+                            crate::recovery::mark_failed(root, &fingerprint, crate::watchdog::current_phase().1, &reason);
+                        }
+                        return Err(ShellError::Config(crate::ConfigLoadError::Invalid(format!(
+                            "compiling the configuration in a worker process failed: {reason}; the configuration was not run here, \
+                             and the worker was stopped"
+                        ))));
+                    }
+                }
+            }
         }
         let source = match path {
             Some(path) => crate::config::read_source(&path).map_err(ShellError::Config)?,
             None => String::new(),
         };
+        crate::watchdog::phase("evaluate");
         let config = crate::config::evaluate_source_in_session(&mut session, &source)
             .map_err(ShellError::Config)?;
         let (program, value) = if session.function_names().any(|name| name == "configuration") {
+            crate::watchdog::phase("compile");
             let program = session.compile_committed().map_err(ShellError::Spar)?;
             let value = crate::config::configuration_runtime_value(&program).map_err(ShellError::Config)?;
             if let Some(root) = &package_root {
@@ -1966,6 +2117,7 @@ impl ShellSession {
                 .eval(interactive_source)
                 .map_err(ShellError::Spar)?;
         }
+        crate::watchdog::phase("apply");
         if apply_config {
             self.services
                 .apply_config(&config)
@@ -1977,6 +2129,7 @@ impl ShellSession {
             configure_terminal_session(candidate);
         }
         if let Some((root, dependencies, artifacts)) = publication {
+            crate::watchdog::phase("publish");
             if let Err(error) = crate::compiled_config::publish(&root, &dependencies, &artifacts) {
                 self.config_notices.push(format!("compiled config not saved: {error}"));
             }

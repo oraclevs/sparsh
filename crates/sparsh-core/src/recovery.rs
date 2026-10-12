@@ -9,6 +9,8 @@ use crate::compiled_config::{self, GenerationInfo};
 
 const DISABLED: &str = ".disabled";
 const BOOT_DIR: &str = ".boot";
+const FAILED_DIR: &str = ".failed";
+const KEEP_FAILED: usize = 8;
 
 /// Inputs every compiled generation must still match to be activated: the
 /// running binary (native layouts) and the package lock.
@@ -93,6 +95,88 @@ pub fn arm_boot_guard(root: &Path) -> (Option<BootGuard>, Option<u32>) {
     (armed.then(|| BootGuard(path)), crashed)
 }
 
+/// Names one load attempt: the config sources, lock and package manifests, the active compiled
+/// generation and the running binary, by path, length and modification time. Equal fingerprints mean
+/// "the same inputs as last time", cheap enough to compute on every start.
+pub fn fingerprint(root: &Path, inputs: &[PathBuf]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut files = inputs.to_vec();
+    files.push(root.join(".compiled/manifest.bin"));
+    if let Ok(binary) = std::env::current_exe() {
+        files.push(binary);
+    }
+    files.sort();
+    files.dedup();
+    let mut hasher = Sha256::new();
+    for file in files {
+        hasher.update(file.to_string_lossy().as_bytes());
+        match fs::metadata(&file) {
+            Ok(meta) => {
+                let nanos = meta
+                    .modified()
+                    .ok()
+                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |elapsed| elapsed.as_nanos());
+                hasher.update(meta.len().to_le_bytes());
+                hasher.update(nanos.to_le_bytes());
+            }
+            Err(_) => hasher.update(b"missing"),
+        }
+    }
+    hasher.finalize().iter().take(12).map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// A start of these exact inputs did not finish loading (timeout or crash). The next start uses a
+/// retained generation or the defaults instead of trying again; an explicit `reload` retries.
+pub struct FailedLoad {
+    pub when: u64,
+    pub phase: String,
+    pub reason: String,
+}
+
+pub fn mark_failed(root: &Path, fingerprint: &str, phase: &str, reason: &str) {
+    if !root.is_dir() {
+        return;
+    }
+    let dir = root.join(FAILED_DIR);
+    let when = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let body = format!("{when}\n{phase}\n{}\n", reason.replace('\n', " "));
+    let _ = fs::create_dir_all(&dir).and_then(|()| fs::write(dir.join(fingerprint), body));
+    // Bounded: keep the newest few so repeated edits cannot grow the directory.
+    let mut entries = failed_loads(root);
+    entries.sort_by_key(|(_, failed)| std::cmp::Reverse(failed.when));
+    for (name, _) in entries.into_iter().skip(KEEP_FAILED) {
+        let _ = fs::remove_file(dir.join(name));
+    }
+}
+
+pub fn failed_loads(root: &Path) -> Vec<(String, FailedLoad)> {
+    let Ok(entries) = fs::read_dir(root.join(FAILED_DIR)) else { return Vec::new() };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let text = fs::read_to_string(entry.path()).ok()?;
+            let mut lines = text.lines();
+            let failed = FailedLoad {
+                when: lines.next()?.parse().ok()?,
+                phase: lines.next()?.to_string(),
+                reason: lines.next().unwrap_or("").to_string(),
+            };
+            Some((entry.file_name().to_string_lossy().into_owned(), failed))
+        })
+        .collect()
+}
+
+pub fn failed_load(root: &Path, fingerprint: &str) -> Option<FailedLoad> {
+    failed_loads(root).into_iter().find(|(name, _)| name == fingerprint).map(|(_, failed)| failed)
+}
+
+pub fn clear_failed(root: &Path) {
+    let _ = fs::remove_dir_all(root.join(FAILED_DIR));
+}
+
 pub struct Check {
     pub name: &'static str,
     pub ok: bool,
@@ -143,6 +227,20 @@ pub fn doctor_checks(root: &Path, entry: &Path, path_dirs: &[PathBuf]) -> Vec<Ch
             "yes".to_string()
         } else {
             format!("{} earlier start(s) never finished loading configuration", crashed.len())
+        },
+    ));
+    let failed = failed_loads(root);
+    checks.push(check(
+        "no recorded load failures",
+        failed.is_empty(),
+        match failed.iter().max_by_key(|(_, f)| f.when) {
+            None => "none".to_string(),
+            Some((_, f)) => format!(
+                "last at {}: {} ({}); `reload` retries the current source",
+                created_text(f.when),
+                f.reason,
+                f.phase
+            ),
         },
     ));
     let has = |dir: &str| path_dirs.iter().any(|entry| entry == Path::new(dir));
@@ -273,6 +371,29 @@ mod tests {
         assert_eq!(crashed, None, "the stale file is cleared, so only one start is bypassed");
         drop(guard);
         assert_eq!(fs::read_dir(root.path().join(BOOT_DIR)).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn failed_load_markers_are_keyed_bounded_and_clearable() {
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("config.spar");
+        fs::write(&src, "a").unwrap();
+        let first = fingerprint(root.path(), &[src.clone()]);
+        assert_eq!(first, fingerprint(root.path(), &[src.clone()]));
+        mark_failed(root.path(), &first, "evaluate", "timed out after 20s");
+        let found = failed_load(root.path(), &first).unwrap();
+        assert_eq!((found.phase.as_str(), found.reason.as_str()), ("evaluate", "timed out after 20s"));
+        // Editing the source changes the fingerprint, so the new source is tried.
+        fs::write(&src, "different length").unwrap();
+        let second = fingerprint(root.path(), &[src]);
+        assert_ne!(first, second);
+        assert!(failed_load(root.path(), &second).is_none());
+        for n in 0..20 {
+            mark_failed(root.path(), &format!("fp{n:02}"), "p", "r");
+        }
+        assert!(failed_loads(root.path()).len() <= KEEP_FAILED);
+        clear_failed(root.path());
+        assert!(failed_loads(root.path()).is_empty());
     }
 
     #[test]

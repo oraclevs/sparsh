@@ -6,6 +6,7 @@ mod command_args;
 mod completion;
 pub mod compiled_config;
 mod config;
+pub mod config_worker;
 mod config_home;
 mod diagnostic;
 mod directory;
@@ -33,6 +34,7 @@ mod theme_command;
 mod theme_config;
 mod theme_file;
 pub mod value;
+pub mod watchdog;
 mod zdir;
 
 pub use abbreviation::Abbreviation;
@@ -66,6 +68,7 @@ pub use prompt_config::{
     RightPromptConfig, SlotConfig, SlotSpec, TextStyle, Threshold, Thresholds,
 };
 pub use session::{
+    Supervision,
     CommandDiagnostic, CommandKind, EditorMode, SessionMode, ShellError, ShellResult, ShellSession,
     ShellUiSnapshot, StartupMode, StartupReport, StatementOutcome,
 };

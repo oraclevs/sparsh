@@ -34,6 +34,7 @@ enum CliMode {
     Version,
     PromptWorker,
     CompletionWorker(PathBuf),
+    ConfigWorker { explicit: bool },
 }
 
 /// `--safe` / `--no-config` and `SPARSH_SAFE=1` select safe mode before any
@@ -52,6 +53,10 @@ fn parse_args(arguments: impl IntoIterator<Item = String>) -> Result<CliMode, St
         [flag] if flag == "--help" => Ok(CliMode::Help),
         [flag] if flag == "--version" => Ok(CliMode::Version),
         [flag] if flag == "--prompt-worker" => Ok(CliMode::PromptWorker),
+        [flag] if flag == "--config-worker" => Ok(CliMode::ConfigWorker { explicit: false }),
+        [flag, option] if flag == "--config-worker" && option == "--explicit" => {
+            Ok(CliMode::ConfigWorker { explicit: true })
+        }
         [flag, path] if flag == "--completion-worker" => Ok(CliMode::CompletionWorker(PathBuf::from(path))),
         [flag] if flag == "--login" => Ok(CliMode::Startup(StartupMode::Login)),
         [flag, path] if flag == "--edit-buffer" => {
@@ -62,6 +67,24 @@ fn parse_args(arguments: impl IntoIterator<Item = String>) -> Result<CliMode, St
             Ok(CliMode::Startup(StartupMode::RemoteCommand(input.clone())))
         }
         _ => Err("invalid arguments".into()),
+    }
+}
+
+/// Lets the session restart this binary (load deadline) and start the compiling worker.
+fn supervise(session: &mut ShellSession) {
+    let mut args = std::env::args_os();
+    let (Some(argv0), Ok(exe)) = (args.next(), std::env::current_exe()) else { return };
+    session.set_supervision(sparsh_core::Supervision { exe, args: args.collect(), argv0 });
+}
+
+/// `--config-worker`: compile the configuration and publish it; see `sparsh_core::config_worker`.
+fn run_config_worker(explicit: bool) -> i32 {
+    match ShellSession::try_new_for(&StartupMode::Command(String::new()), false, false) {
+        Ok(mut session) => session.run_config_worker(explicit),
+        Err(error) => {
+            eprintln!("{error}");
+            sparsh_core::config_worker::EXIT_USER_ERROR
+        }
     }
 }
 
@@ -86,6 +109,7 @@ fn run_one_command(startup: StartupMode, input: String, safe: bool) -> i32 {
         }
     };
     session.set_safe_mode(safe);
+    supervise(&mut session);
     let stdout = io::stdout();
     let stderr = io::stderr();
     let mut out = stdout.lock();
@@ -145,6 +169,7 @@ fn run_theme_cli(args: Vec<String>, safe: bool) -> i32 {
         }
     };
     session.set_safe_mode(safe);
+    supervise(&mut session);
     load_config_or_report(&mut session, &mut io::stderr().lock());
     session.finish_startup();
     match session.run_theme_command(&args) {
@@ -182,6 +207,7 @@ fn run_stream(startup: StartupMode, safe: bool) -> i32 {
         }
     };
     session.set_safe_mode(safe);
+    supervise(&mut session);
     load_config_or_report(&mut session, &mut stderr.lock());
     if !interactive {
         session.finish_startup();
@@ -269,6 +295,7 @@ fn run() -> i32 {
             print!("{HELP}");
             0
         }
+        Ok(CliMode::ConfigWorker { explicit }) => run_config_worker(explicit),
         Ok(CliMode::PromptWorker) => sparsh_core::prompt_worker::serve(),
         Ok(CliMode::CompletionWorker(path)) => sparsh_core::serve_completion_worker(&path),
         Ok(CliMode::Version) => {
