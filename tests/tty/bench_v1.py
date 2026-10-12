@@ -38,7 +38,7 @@ def measure(binary, home, args):
     return statistics.median(times), times[max(0, int(len(times) * 0.95) - 1)]
 
 
-def def cold_after_upgrade():
+def cold_after_upgrade():
     """First start with no usable generation (what an upgrade or a first run does): compile in a
     worker process, publish, restore. One fresh HOME per run."""
     binaries = [arg.split("=", 1) for arg in sys.argv[1:]]
@@ -55,8 +55,9 @@ def def cold_after_upgrade():
     print(f"{'first start, real config, no generation (cold)':46}" + "".join(f"{c:>24}" for c in cells))
 
 
-main()
-cold_after_upgrade():
+
+
+def main():
     binaries = [arg.split("=", 1) for arg in sys.argv[1:]]
     scenarios = [
         ("start, minimal config (cache hit)", False, ["-c", "true"], False),
@@ -98,3 +99,4 @@ cold_after_upgrade():
 
 
 main()
+cold_after_upgrade()

@@ -2139,7 +2139,9 @@ impl ShellSession {
                     "retained generation {seq} cannot be restored"
                 ))));
             }
-            if let Some(supervision) = self.supervision.clone().filter(|_| !self.in_config_worker && !self.worker_restored) {
+            // Nothing to compile means nothing that can hang: skip the extra process.
+            let has_source = path.as_deref().is_some_and(Path::is_file);
+            if let Some(supervision) = self.supervision.clone().filter(|_| has_source && !self.in_config_worker && !self.worker_restored) {
                 crate::watchdog::phase("worker");
                 match crate::config_worker::run(&supervision.exe, explicit, crate::watchdog::config_timeout()) {
                     crate::config_worker::WorkerOutcome::Published => {
