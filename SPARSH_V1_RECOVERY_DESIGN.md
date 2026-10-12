@@ -48,7 +48,7 @@ Publishing (`reload`, first start, `abbr`/`pkg` changes) happens in this order, 
 2. Write missing artifacts atomically (temp file, fsync, rename, directory fsync).
 3. If an identical generation is already retained, reuse its slot (an unchanged `reload` never evicts a rollback point).
 4. Write `gen-<id>.bin`, then swap `manifest.bin` — that rename is the commit point.
-5. Prune: keep the newest three *valid* generations plus the active one. Invalid or incomplete generations never count toward the three and are removed once older than 60 seconds. Artifacts not referenced by any kept generation are removed under the same age floor.
+5. Prune: keep the newest three *valid* generations plus the active one.  Artifacts not referenced by any kept generation are removed under the same age floor.
 
 A failed or interrupted publish at any step leaves the previous `manifest.bin` active. Unit tests inject a write failure after 0–5 writes and check this. Low disk space is the same case: the publish returns an error, the shell prints `compiled config not saved`, and the in-memory configuration still works.
 

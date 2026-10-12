@@ -398,8 +398,11 @@ fn prune(dir: &Path) {
     let live = keep.iter().flat_map(|(_, m)| [m.program.clone(), m.session.clone(), m.config.clone()]).collect::<Vec<_>>();
     let old = |path: &Path| fs::metadata(path).and_then(|m| m.modified()).ok()
         .and_then(|t| t.elapsed().ok()).is_some_and(|age| age.as_secs() > AGE_FLOOR_SECS);
+    // Generation manifests are only touched under the publish lock and a reader
+    // that already holds one has read it whole, so excess or damaged ones go at
+    // once; only artifacts (which a slow reader may still open) wait out the age floor.
     for path in removable {
-        if old(&path) { let _ = fs::remove_file(path); }
+        let _ = fs::remove_file(path);
     }
     let Ok(entries) = fs::read_dir(dir) else { return };
     for entry in entries.flatten() {

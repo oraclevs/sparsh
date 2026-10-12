@@ -1001,6 +1001,7 @@ impl ShellSession {
             }
             Ok(ShellResult::ReloadConfig) => {
                 self.reload_config()?;
+                self.print_config_notices();
                 self.last_status = 0;
                 Ok(ShellResult::ReloadConfig)
             }
@@ -1013,6 +1014,7 @@ impl ShellSession {
                     );
                 } else {
                     self.reload_config()?;
+                    self.print_config_notices();
                 }
                 self.last_status = output.status;
                 Ok(ShellResult::Builtin(output))
@@ -1392,6 +1394,14 @@ impl ShellSession {
                 root.display(), root.join(".compiled").display(), self.config_cache_status,
             ),
             None => format!("cache: {}\n", self.config_cache_status),
+        }
+    }
+
+    /// Notices a reload produced (for example that the compiled cache could not
+    /// be saved) go to stderr where the user can see them; they never fail the reload.
+    fn print_config_notices(&mut self) {
+        for notice in self.take_config_notices() {
+            let _ = std::io::Write::write_all(&mut std::io::stderr().lock(), format!("sparsh: {notice}\n").as_bytes());
         }
     }
 

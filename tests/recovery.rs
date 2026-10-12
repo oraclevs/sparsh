@@ -249,3 +249,86 @@ fn config_works_inside_a_command_list_through_the_text_fallback() {
     assert_eq!(status, 0);
     assert!(out.contains("configuration:"), "{out}");
 }
+
+#[test]
+fn an_incompatible_runtime_version_is_rebuilt_or_skipped_never_loaded() {
+    let Some(home) = Home::with_config(VALID) else { return };
+    home.sh("true");
+    // Flip the compatibility digest (bytes 44..76 of every envelope): what a different build writes.
+    for entry in fs::read_dir(home.compiled()).unwrap().flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|e| e == "bin") {
+            let mut bytes = fs::read(&path).unwrap();
+            bytes[44..76].fill(0xAB);
+            fs::write(&path, bytes).unwrap();
+        }
+    }
+    let (out, err, status) = home.sh("config generations");
+    assert_eq!(status, 0, "{err}");
+    // The next start recompiled from source (valid again) instead of trusting the old bytes.
+    assert!(out.contains("\"valid\":true"), "{out}");
+    // With broken source too there is nothing to fall back to, and the shell still works.
+    for entry in fs::read_dir(home.compiled()).unwrap().flatten() {
+        if entry.path().extension().is_some_and(|e| e == "bin") {
+            let mut bytes = fs::read(entry.path()).unwrap();
+            bytes[44..76].fill(0xAB);
+            fs::write(entry.path(), bytes).unwrap();
+        }
+    }
+    fs::write(home.source(), "broken {{{\n").unwrap();
+    let (out, err, status) = home.sh("echo alive");
+    assert_eq!((out.as_str(), status), ("alive\n", 0), "{err}");
+    assert!(err.contains("built-in defaults"), "{err}");
+}
+
+#[test]
+fn concurrent_reloads_leave_a_valid_active_generation() {
+    let Some(home) = Home::with_config(VALID) else { return };
+    home.sh("true");
+    let children: Vec<_> = (0..6)
+        .map(|round| {
+            fs::write(home.source(), format!("{VALID}// racer {round}\n")).unwrap();
+            home.command().args(["-c", "reload"]).stderr(std::process::Stdio::piped()).spawn().unwrap()
+        })
+        .collect();
+    for child in children {
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+    let (out, err, status) = home.sh("config generations");
+    assert_eq!(status, 0, "{err}");
+    let rows: Vec<&str> = out.lines().collect();
+    assert!(rows.len() <= 4, "at most the active plus the retained ones: {out}");
+    assert!(rows.iter().filter(|r| r.contains("\"active\":true")).count() == 1, "{out}");
+    assert!(rows.iter().all(|r| r.contains("\"valid\":true")), "{out}");
+}
+
+#[test]
+fn leftover_temp_and_truncated_generation_files_do_not_break_a_start() {
+    let Some(home) = Home::with_config(VALID) else { return };
+    home.sh("true");
+    fs::write(home.compiled().join(".manifest.bin.99999.0.tmp"), b"half").unwrap();
+    fs::write(home.compiled().join("gen-00000042.bin"), b"trunc").unwrap();
+    let (_, err, status) = home.sh("echo fine");
+    assert_eq!(status, 0, "{err}");
+    let (out, _, _) = home.sh("config generations");
+    assert!(out.contains("\"generation\":42") && out.contains("\"valid\":false"), "the damaged file is reported, not trusted: {out}");
+    let (_, _, status) = home.sh("config rollback 42");
+    assert_eq!(status, 1, "a damaged generation is never activated");
+}
+
+#[test]
+fn a_store_that_cannot_be_written_costs_the_cache_not_the_shell() {
+    let Some(home) = Home::with_config(VALID) else { return };
+    home.sh("true");
+    // A directory squatting on the lock file makes every publish fail, like a full or read-only disk.
+    fs::remove_file(home.compiled().join(".lock")).unwrap();
+    fs::create_dir(home.compiled().join(".lock")).unwrap();
+    fs::write(home.source(), format!("{VALID}// changed\n")).unwrap();
+    let (_, err, status) = home.sh("reload");
+    assert_eq!(status, 0, "{err}");
+    assert!(err.contains("compiled config not saved"), "{err}");
+    assert_eq!(home.generations(), vec![1], "the previous generation is untouched");
+    let (out, _, status) = home.sh("echo works");
+    assert_eq!((out.as_str(), status), ("works\n", 0));
+}
