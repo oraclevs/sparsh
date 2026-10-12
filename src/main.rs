@@ -20,10 +20,8 @@ usage:
   sparsh --version
 ";
 
-const BUILD_FINGERPRINT: &str = "foundation-v2.9";
-
 fn version_string() -> String {
-    format!("sparsh {} ({BUILD_FINGERPRINT})", env!("CARGO_PKG_VERSION"))
+    format!("sparsh {}", env!("CARGO_PKG_VERSION"))
 }
 
 enum CliMode {
@@ -33,6 +31,7 @@ enum CliMode {
     Startup(StartupMode),
     Help,
     Version,
+    PromptWorker,
 }
 
 fn parse_args(arguments: impl IntoIterator<Item = String>) -> Result<CliMode, String> {
@@ -42,6 +41,7 @@ fn parse_args(arguments: impl IntoIterator<Item = String>) -> Result<CliMode, St
         [name, args @ ..] if name == "theme" => Ok(CliMode::Theme(args.to_vec())),
         [flag] if flag == "--help" => Ok(CliMode::Help),
         [flag] if flag == "--version" => Ok(CliMode::Version),
+        [flag] if flag == "--prompt-worker" => Ok(CliMode::PromptWorker),
         [flag] if flag == "--login" => Ok(CliMode::Startup(StartupMode::Login)),
         [flag, path] if flag == "--edit-buffer" => {
             Ok(CliMode::EditBuffer(PathBuf::from(path.as_str())))
@@ -241,6 +241,7 @@ fn run() -> i32 {
             print!("{HELP}");
             0
         }
+        Ok(CliMode::PromptWorker) => sparsh_core::prompt_worker::serve(),
         Ok(CliMode::Version) => {
             println!("{}", version_string());
             0
@@ -295,7 +296,7 @@ mod tests {
     }
 
     #[test]
-    fn version_identifies_foundation_patch_build() {
-        assert_eq!(version_string(), "sparsh 0.1.0 (foundation-v2.9)");
+    fn version_matches_package() {
+        assert_eq!(version_string(), "sparsh 0.1.0");
     }
 }

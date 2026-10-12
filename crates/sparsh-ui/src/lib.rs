@@ -2,25 +2,26 @@ use std::io::{self, BufRead, Write};
 
 use sparsh_core::{render_value, CommandDiagnostic, ShellResult, ShellSession};
 
+mod bordered_menu;
 mod command_editor;
 mod completion;
-mod hint;
-mod bordered_menu;
-mod menu;
 mod data_view;
 mod diagnostic;
 mod editor;
 mod encoded;
 mod git;
-mod highlight;
 mod help_view;
-mod repo_view;
+mod highlight;
+mod hint;
 mod history;
 mod http_view;
+mod menu;
+pub mod native_prompt;
 mod pager;
 mod paste;
 mod project;
 mod prompt;
+mod repo_view;
 mod sampler;
 mod structured;
 mod styled;
@@ -322,14 +323,20 @@ mod tests {
         use indexmap::IndexMap;
 
         let table = spar::TableValue::from_records(vec![
-            spar::Value::Object(IndexMap::from([
-                ("name".into(), spar::Value::String("Obi".into())),
-                ("age".into(), spar::Value::Int(24)),
-            ]).into()),
-            spar::Value::Object(IndexMap::from([
-                ("name".into(), spar::Value::String("Ada".into())),
-                ("age".into(), spar::Value::Int(31)),
-            ]).into()),
+            spar::Value::Object(
+                IndexMap::from([
+                    ("name".into(), spar::Value::String("Obi".into())),
+                    ("age".into(), spar::Value::Int(24)),
+                ])
+                .into(),
+            ),
+            spar::Value::Object(
+                IndexMap::from([
+                    ("name".into(), spar::Value::String("Ada".into())),
+                    ("age".into(), spar::Value::Int(31)),
+                ])
+                .into(),
+            ),
         ])
         .unwrap();
         let result = ShellResult::Structured(spar::InteractiveRuntimeValue {
@@ -356,10 +363,13 @@ mod tests {
     fn schema_and_inspect_use_dedicated_interactive_presentations() {
         use indexmap::IndexMap;
 
-        let table = spar::TableValue::from_records(vec![spar::Value::Object(IndexMap::from([
-            ("name".into(), spar::Value::String("Obi".into())),
-            ("age".into(), spar::Value::Int(24)),
-        ]).into())])
+        let table = spar::TableValue::from_records(vec![spar::Value::Object(
+            IndexMap::from([
+                ("name".into(), spar::Value::String("Obi".into())),
+                ("age".into(), spar::Value::Int(24)),
+            ])
+            .into(),
+        )])
         .unwrap();
 
         let schema_result = ShellResult::Structured(spar::InteractiveRuntimeValue {
@@ -409,10 +419,13 @@ mod tests {
     fn no_color_policy_keeps_structured_layout_without_ansi() {
         use indexmap::IndexMap;
 
-        let table = spar::TableValue::from_records(vec![spar::Value::Object(IndexMap::from([
-            ("name".into(), spar::Value::String("Obi".into())),
-            ("age".into(), spar::Value::Int(24)),
-        ]).into())])
+        let table = spar::TableValue::from_records(vec![spar::Value::Object(
+            IndexMap::from([
+                ("name".into(), spar::Value::String("Obi".into())),
+                ("age".into(), spar::Value::Int(24)),
+            ])
+            .into(),
+        )])
         .unwrap();
         let result = ShellResult::Structured(spar::InteractiveRuntimeValue {
             value: spar::Value::Table(table.into()),

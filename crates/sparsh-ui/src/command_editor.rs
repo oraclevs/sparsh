@@ -84,7 +84,11 @@ impl TextBuffer {
         if anchor == cursor {
             return None;
         }
-        Some(if anchor < cursor { (anchor, cursor) } else { (cursor, anchor) })
+        Some(if anchor < cursor {
+            (anchor, cursor)
+        } else {
+            (cursor, anchor)
+        })
     }
 
     /// The selected columns of `row`, as a char range.
@@ -94,7 +98,11 @@ impl TextBuffer {
             return None;
         }
         let from = if row == start_row { start_column } else { 0 };
-        let to = if row == end_row { end_column } else { self.lines[row].len() };
+        let to = if row == end_row {
+            end_column
+        } else {
+            self.lines[row].len()
+        };
         (from < to || (row != end_row && from <= to)).then_some(from..to.max(from))
     }
 
@@ -106,7 +114,11 @@ impl TextBuffer {
         for row in start_row..=end_row {
             let line = &self.lines[row];
             let from = if row == start_row { start_column } else { 0 };
-            let to = if row == end_row { end_column } else { line.len() };
+            let to = if row == end_row {
+                end_column
+            } else {
+                line.len()
+            };
             text.extend(&line[from.min(line.len())..to.min(line.len())]);
             if row != end_row {
                 text.push('\n');
@@ -280,7 +292,10 @@ impl TextBuffer {
         let snapshot = session.completion_snapshot();
         let items = sparsh_core::complete(
             &snapshot,
-            sparsh_core::CompletionRequest { line: &line, cursor },
+            sparsh_core::CompletionRequest {
+                line: &line,
+                cursor,
+            },
         );
         if items.len() == 1 {
             let item = &items[0];
@@ -328,7 +343,13 @@ impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let _ = terminal::disable_raw_mode();
         let mut output = io::stdout();
-        let _ = execute!(output, DisableBracketedPaste, Show, LeaveAlternateScreen, ResetColor);
+        let _ = execute!(
+            output,
+            DisableBracketedPaste,
+            Show,
+            LeaveAlternateScreen,
+            ResetColor
+        );
     }
 }
 
@@ -443,7 +464,12 @@ fn edit_buffer(
                 let shift = key.modifiers.contains(KeyModifiers::SHIFT);
                 let movement = matches!(
                     key.code,
-                    KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down | KeyCode::Home | KeyCode::End
+                    KeyCode::Left
+                        | KeyCode::Right
+                        | KeyCode::Up
+                        | KeyCode::Down
+                        | KeyCode::Home
+                        | KeyCode::End
                 );
                 if movement {
                     // Shift extends a selection from where it started; a plain move clears it.
@@ -456,14 +482,18 @@ fn edit_buffer(
 
                 match key.code {
                     KeyCode::Esc => return Ok(None),
-                    KeyCode::Char('e' | 'E') if allow_execute && key.modifiers.contains(KeyModifiers::ALT) => {
+                    KeyCode::Char('e' | 'E')
+                        if allow_execute && key.modifiers.contains(KeyModifiers::ALT) =>
+                    {
                         return Ok(finalize_editor_result(
                             initial,
                             &buffer.to_string(),
                             EditorAction::Execute,
                         ));
                     }
-                    KeyCode::Char('a' | 'A') if key.modifiers.contains(KeyModifiers::ALT) => buffer.select_all(),
+                    KeyCode::Char('a' | 'A') if key.modifiers.contains(KeyModifiers::ALT) => {
+                        buffer.select_all()
+                    }
                     KeyCode::Char(character) => {
                         buffer.delete_selection();
                         buffer.insert_char(character);
@@ -517,8 +547,16 @@ fn copy_to_terminal_clipboard(output: &mut impl Write, text: &str) -> io::Result
             | u32::from(*chunk.get(2).unwrap_or(&0));
         encoded.push(ALPHABET[(n >> 18) as usize & 63] as char);
         encoded.push(ALPHABET[(n >> 12) as usize & 63] as char);
-        encoded.push(if chunk.len() > 1 { ALPHABET[(n >> 6) as usize & 63] as char } else { '=' });
-        encoded.push(if chunk.len() > 2 { ALPHABET[n as usize & 63] as char } else { '=' });
+        encoded.push(if chunk.len() > 1 {
+            ALPHABET[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        encoded.push(if chunk.len() > 2 {
+            ALPHABET[n as usize & 63] as char
+        } else {
+            '='
+        });
     }
     write!(output, "\x1b]52;c;{encoded}\x07")?;
     output.flush()
@@ -603,9 +641,16 @@ fn render(
             // Selected text is drawn in reverse video over the visible slice.
             let chars: Vec<char> = visible.chars().collect();
             let from = selected.start.saturating_sub(start_char).min(chars.len());
-            let to = selected.end.saturating_sub(start_char).clamp(from, chars.len());
+            let to = selected
+                .end
+                .saturating_sub(start_char)
+                .clamp(from, chars.len());
             // An empty selected part (a selected line break) still shows one cell.
-            let to_cells = if from == to && selected.start == selected.end { to } else { to };
+            let to_cells = if from == to && selected.start == selected.end {
+                to
+            } else {
+                to
+            };
             queue!(
                 output,
                 Print(chars[..from].iter().collect::<String>()),
@@ -624,7 +669,9 @@ fn render(
                     let base = row_starts[row];
                     let local: Vec<crate::highlight::HighlightSpan> = spans
                         .iter()
-                        .filter(|span| span.range.end > base && span.range.start < base + line.len())
+                        .filter(|span| {
+                            span.range.end > base && span.range.start < base + line.len()
+                        })
                         .map(|span| crate::highlight::HighlightSpan {
                             range: span.range.start.saturating_sub(base)
                                 ..(span.range.end - base).min(line.len()),
@@ -647,15 +694,25 @@ fn render(
         session.editor_diagnostics(&buffer.to_string())
     };
     let diagnostic_row = height.saturating_sub(2);
-    queue!(output, MoveTo(0, diagnostic_row), Clear(ClearType::CurrentLine))?;
+    queue!(
+        output,
+        MoveTo(0, diagnostic_row),
+        Clear(ClearType::CurrentLine)
+    )?;
     if let Some(error) = diagnostics.first() {
         let message = spar::naming::demangle(&format!("{}", error));
         let text = truncate_to_width(&message, width);
-        queue!(output, Print(theme.paint(crate::theme::SemanticRole::Error, &text)))?;
+        queue!(
+            output,
+            Print(theme.paint(crate::theme::SemanticRole::Error, &text))
+        )?;
     } else if !completion_hints.is_empty() {
         let message = completion_hints.join("  ");
         let text = truncate_to_width(&message, width);
-        queue!(output, Print(theme.paint(crate::theme::SemanticRole::Secondary, &text)))?;
+        queue!(
+            output,
+            Print(theme.paint(crate::theme::SemanticRole::Secondary, &text))
+        )?;
     }
 
     let status_row = height.saturating_sub(1);

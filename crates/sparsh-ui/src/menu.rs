@@ -48,7 +48,9 @@ pub(crate) fn kind_role(kind: ItemKind) -> SemanticRole {
 }
 
 fn first_line(text: &str) -> String {
-    sanitize(text.lines().next().unwrap_or("")).trim().to_string()
+    sanitize(text.lines().next().unwrap_or(""))
+        .trim()
+        .to_string()
 }
 
 /// Details that only restate the kind (or say nothing useful) are not shown.
@@ -114,14 +116,22 @@ mod tests {
             (ItemKind::Method, "method", SemanticRole::CompletionFunction),
             (ItemKind::Variable, "var", SemanticRole::CompletionVariable),
             (ItemKind::Field, "field", SemanticRole::CompletionVariable),
-            (ItemKind::Parameter, "param", SemanticRole::CompletionVariable),
+            (
+                ItemKind::Parameter,
+                "param",
+                SemanticRole::CompletionVariable,
+            ),
             (ItemKind::Struct, "struct", SemanticRole::CompletionType),
             (ItemKind::Enum, "enum", SemanticRole::CompletionType),
             (ItemKind::EnumMember, "member", SemanticRole::CompletionType),
             (ItemKind::Type, "type", SemanticRole::CompletionType),
             (ItemKind::Keyword, "kw", SemanticRole::CompletionKeyword),
             (ItemKind::File, "file", SemanticRole::CompletionPath),
-            (ItemKind::Directory, "dir", SemanticRole::CompletionDirectory),
+            (
+                ItemKind::Directory,
+                "dir",
+                SemanticRole::CompletionDirectory,
+            ),
             (ItemKind::Command, "cmd", SemanticRole::CompletionCommand),
             (ItemKind::Alias, "alias", SemanticRole::Alias),
             (ItemKind::Builtin, "builtin", SemanticRole::Builtin),
@@ -155,28 +165,47 @@ mod tests {
             (SemanticRole::CompletionType, SemanticRole::TypeName),
             (SemanticRole::CompletionKeyword, SemanticRole::SparSyntax),
             (SemanticRole::CompletionPath, SemanticRole::Path),
-            (SemanticRole::CompletionDirectory, SemanticRole::FileDirectory),
-            (SemanticRole::CompletionCommand, SemanticRole::ExternalCommand),
+            (
+                SemanticRole::CompletionDirectory,
+                SemanticRole::FileDirectory,
+            ),
+            (
+                SemanticRole::CompletionCommand,
+                SemanticRole::ExternalCommand,
+            ),
         ];
         for (new, old) in pairs {
             assert_eq!(theme.style(new), theme.style(old), "{new:?}");
         }
-        assert_eq!(Theme::plain().style(SemanticRole::CompletionFunction), nu_ansi_term::Style::new());
+        assert_eq!(
+            Theme::plain().style(SemanticRole::CompletionFunction),
+            nu_ansi_term::Style::new()
+        );
     }
 
     #[test]
     fn suggestion_keeps_value_span_and_carries_detail_and_style() {
-        let it = item(Some(ItemKind::Function), "greet(", Some("(name: str) -> str"));
+        let it = item(
+            Some(ItemKind::Function),
+            "greet(",
+            Some("(name: str) -> str"),
+        );
         let s = suggestion(&it, &Theme::colored());
         assert_eq!(s.value, "greet(");
         assert_eq!((s.span.start, s.span.end), (2, 5));
         assert_eq!(s.description.as_deref(), Some("(name: str) -> str"));
-                assert_eq!(s.style, Some(Theme::colored().style(SemanticRole::CompletionFunction)));
+        assert_eq!(
+            s.style,
+            Some(Theme::colored().style(SemanticRole::CompletionFunction))
+        );
         let plain = suggestion(&it, &Theme::plain());
         assert_eq!(plain.style, None);
         let none = suggestion(&item(None, "x", None), &Theme::colored());
         assert_eq!((none.description, none.style), (None, None));
-        let tag_only = suggestion(&item(Some(ItemKind::Directory), "d/", None), &Theme::plain());
+        let tag_only = suggestion(
+            &item(Some(ItemKind::Directory), "d/", None),
+            &Theme::plain(),
+        );
         assert_eq!(tag_only.description, None);
         assert_eq!(tag_only.extra, Some(vec!["dir".to_string()]));
     }
@@ -196,7 +225,10 @@ mod tests {
             let s = suggestion(&item(Some(kind), "x", Some(detail)), &Theme::plain());
             assert_eq!(s.description, None, "{kind:?} {detail}");
         }
-        let kept = suggestion(&item(Some(ItemKind::Alias), "ll", Some("ls -la")), &Theme::plain());
+        let kept = suggestion(
+            &item(Some(ItemKind::Alias), "ll", Some("ls -la")),
+            &Theme::plain(),
+        );
         assert_eq!(kept.description.as_deref(), Some("ls -la"));
     }
 }

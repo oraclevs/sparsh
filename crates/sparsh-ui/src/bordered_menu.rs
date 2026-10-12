@@ -9,7 +9,7 @@
 use nu_ansi_term::Style;
 use reedline::{
     menu_functions, ColumnarMenu, Completer, Editor, InputMode, Menu, MenuBuilder, MenuEvent,
-    MenuTextStyle, Painter, Suggestion,
+    MenuTextStyle, OutputMode, Painter, Suggestion,
 };
 
 use crate::width::{display_width, truncate_display};
@@ -135,6 +135,19 @@ fn wrap_display(text: &str, width: usize, max_lines: usize) -> Vec<String> {
     lines
 }
 
+/// Turn multiline history into a safe, readable one-line preview.
+fn history_preview(command: &str) -> String {
+    command
+        .chars()
+        .map(|character| match character {
+            '\n' => " ↵ ".to_string(),
+            '\t' => " ⇥ ".to_string(),
+            value if value.is_control() => " ".to_string(),
+            value => value.to_string(),
+        })
+        .collect()
+}
+
 fn paint(style: Option<Style>, text: &str) -> String {
     match style {
         Some(style) if !text.is_empty() => style.paint(text).to_string(),
@@ -153,6 +166,28 @@ pub(crate) fn render_box(
     terminal_width: usize,
     styles: Option<&BoxStyles>,
     kind_styles: &[Option<Style>],
+) -> Vec<String> {
+    render_box_with_preview(
+        rows,
+        selected,
+        first,
+        max_rows,
+        terminal_width,
+        styles,
+        kind_styles,
+        None,
+    )
+}
+
+fn render_box_with_preview(
+    rows: &[Row],
+    selected: usize,
+    first: usize,
+    max_rows: usize,
+    terminal_width: usize,
+    styles: Option<&BoxStyles>,
+    kind_styles: &[Option<Style>],
+    preview: Option<&str>,
 ) -> Vec<String> {
     let max_w = terminal_width.saturating_sub(2);
     if max_w < 8 {
@@ -198,7 +233,12 @@ pub(crate) fn render_box(
         let body = format!("   {msg}");
         return vec![
             top,
-            format!(" {}{}{}", side("│"), paint(detail_style, &pad_right(&body, inner)), side("│")),
+            format!(
+                " {}{}{}",
+                side("│"),
+                paint(detail_style, &pad_right(&body, inner)),
+                side("│")
+            ),
             format!(" {}", paint(border, &format!("╰{}╯", "─".repeat(inner)))),
         ];
     }
@@ -207,7 +247,11 @@ pub(crate) fn render_box(
     kind_w = kind_w.min(avail / 3);
     let kind_part = if kind_w > 0 { 2 + kind_w } else { 0 };
     let room = avail.saturating_sub(kind_part);
-    let reserve_detail = if detail_nat > 0 { 2 + detail_nat.min(12) } else { 0 };
+    let reserve_detail = if detail_nat > 0 {
+        2 + detail_nat.min(12)
+    } else {
+        0
+    };
     let label_w = label_nat.min(room.saturating_sub(reserve_detail).max(room.min(10)));
     let after_label = room - label_w;
     let detail_w = if detail_nat > 0 && after_label > 2 {
@@ -227,7 +271,10 @@ pub(crate) fn render_box(
         let prefix = format!(" {marker} ");
         let label = pad_right(&truncate_display(&labels[index], label_w), label_w);
         let detail_part = if detail_w > 0 {
-            format!("  {}", pad_right(&truncate_display(&details[index], detail_w), detail_w))
+            format!(
+                "  {}",
+                pad_right(&truncate_display(&details[index], detail_w), detail_w)
+            )
         } else {
             String::new()
         };
@@ -255,9 +302,12 @@ pub(crate) fn render_box(
         out.push(format!(" {}{}{}", side("│"), body, side("│")));
     }
 
-    let detail = &details[selected];
+    let detail = preview.unwrap_or(&details[selected]);
     if !detail.is_empty() {
-        out.push(format!(" {}", paint(border, &format!("├{}┤", "─".repeat(inner)))));
+        out.push(format!(
+            " {}",
+            paint(border, &format!("├{}┤", "─".repeat(inner)))
+        ));
         for line in wrap_display(detail, inner.saturating_sub(2), MAX_FOOTER_LINES) {
             let padded = pad_right(&line, inner.saturating_sub(2));
             out.push(format!(
@@ -274,7 +324,10 @@ pub(crate) fn render_box(
     let bottom = if display_width(&indicator) + 2 <= inner {
         format!(
             "{}{}{}",
-            paint(border, &format!("╰{}", "─".repeat(inner - display_width(&indicator)))),
+            paint(
+                border,
+                &format!("╰{}", "─".repeat(inner - display_width(&indicator)))
+            ),
             paint(count_style, &indicator),
             paint(border, "╯")
         )
@@ -297,6 +350,7 @@ pub(crate) struct BorderedMenu {
     width: usize,
     height: usize,
     event: Option<MenuEvent>,
+    history: bool,
 }
 
 impl BorderedMenu {
@@ -323,6 +377,32 @@ impl BorderedMenu {
             width: 0,
             height: 0,
             event: None,
+            history: false,
+        }
+    }
+
+    /// History search uses the same box as completion, with Reedline's
+    /// cursor-prefix input mode and whole-buffer insertion on selection.
+    pub(crate) fn history(indicator: &str, styles: MenuTextStyle, theme: Theme) -> Self {
+        let inner = ColumnarMenu::default()
+            .with_name("history_menu")
+            .with_input_mode(InputMode::CursorPrefix)
+            .with_output_mode(OutputMode::FullBuffer)
+            .with_text_style(styles.text_style)
+            .with_selected_text_style(styles.selected_text_style)
+            .with_description_text_style(styles.description_style)
+            .with_match_text_style(styles.match_style)
+            .with_selected_match_text_style(styles.selected_match_style);
+        Self {
+            inner,
+            indicator: indicator.to_string(),
+            theme,
+            selected: 0,
+            first: 0,
+            width: 0,
+            height: 0,
+            event: None,
+            history: true,
         }
     }
 
@@ -376,12 +456,19 @@ impl BorderedMenu {
             .iter()
             .map(|s: &Suggestion| Row {
                 label: s.value.clone(),
-                detail: s.description.clone().unwrap_or_default(),
-                kind: s
-                    .extra
-                    .as_ref()
-                    .and_then(|extra| extra.first().cloned())
-                    .unwrap_or_default(),
+                detail: if self.history {
+                    String::new()
+                } else {
+                    s.description.clone().unwrap_or_default()
+                },
+                kind: if self.history {
+                    "history".into()
+                } else {
+                    s.extra
+                        .as_ref()
+                        .and_then(|extra| extra.first().cloned())
+                        .unwrap_or_default()
+                },
             })
             .collect();
         let kind_styles = values.iter().map(|s| s.style).collect();
@@ -391,7 +478,16 @@ impl BorderedMenu {
     fn lines(&self, ansi: bool) -> Vec<String> {
         let (rows, kind_styles) = self.rows();
         let box_styles = BoxStyles::from_theme(&self.theme);
-        render_box(
+        let preview = self
+            .history
+            .then(|| {
+                self.inner
+                    .get_values()
+                    .get(self.selected)
+                    .map(|suggestion| history_preview(&suggestion.value))
+            })
+            .flatten();
+        render_box_with_preview(
             &rows,
             self.selected,
             self.first,
@@ -399,6 +495,7 @@ impl BorderedMenu {
             self.width,
             ansi.then_some(&box_styles),
             &kind_styles,
+            preview.as_deref(),
         )
     }
 }
@@ -419,12 +516,21 @@ impl Menu for BorderedMenu {
     }
 
     fn menu_event(&mut self, event: MenuEvent) {
-        self.inner.menu_event(event.clone());
+        let inner_event = if self.history {
+            match event {
+                MenuEvent::Activate(_) => MenuEvent::Activate(false),
+                MenuEvent::Edit(_) => MenuEvent::Edit(false),
+                _ => event.clone(),
+            }
+        } else {
+            event.clone()
+        };
+        self.inner.menu_event(inner_event);
         self.event = Some(event);
     }
 
     fn can_quick_complete(&self) -> bool {
-        true
+        !self.history
     }
 
     fn can_partially_complete(
@@ -433,6 +539,9 @@ impl Menu for BorderedMenu {
         editor: &mut Editor,
         completer: &mut dyn Completer,
     ) -> bool {
+        if self.history {
+            return false;
+        }
         let done = self
             .inner
             .can_partially_complete(values_updated, editor, completer);
@@ -455,7 +564,8 @@ impl Menu for BorderedMenu {
     ) {
         self.width = usize::from(painter.screen_width());
         self.height = usize::from(painter.screen_height());
-        self.inner.update_working_details(editor, completer, painter);
+        self.inner
+            .update_working_details(editor, completer, painter);
         if let Some(event) = self.event.take() {
             self.apply(&event);
         }
@@ -464,7 +574,8 @@ impl Menu for BorderedMenu {
     fn replace_in_buffer(&self, editor: &mut Editor) {
         if self.boxed() {
             let value = self.inner.get_values().get(self.selected).cloned();
-            menu_functions::replace_in_buffer(value, editor, None);
+            let output = self.history.then_some(OutputMode::FullBuffer);
+            menu_functions::replace_in_buffer(value, editor, output);
         } else {
             self.inner.replace_in_buffer(editor);
         }
@@ -504,10 +615,82 @@ mod tests {
     use super::*;
 
     #[test]
+    fn history_menu_uses_box_selection_without_quick_completion() {
+        let theme = crate::Theme::plain();
+        let menu = BorderedMenu::history("history> ", MenuTextStyle::default(), theme);
+        assert_eq!(menu.name(), "history_menu");
+        assert_eq!(menu.indicator(), "history> ");
+        assert!(!menu.can_quick_complete());
+        assert!(menu.history);
+    }
+
+    struct OneHistoryMatch;
+
+    impl Completer for OneHistoryMatch {
+        fn complete(&mut self, query: &str, position: usize) -> Vec<Suggestion> {
+            if query == "fir" {
+                vec![Suggestion {
+                    value: "echo first".into(),
+                    span: reedline::Span::new(position - query.len(), position),
+                    ..Suggestion::default()
+                }]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+
+    #[test]
+    fn history_selection_replaces_the_whole_buffer_for_editing() {
+        let theme = crate::Theme::plain();
+        let mut menu = BorderedMenu::history("history> ", MenuTextStyle::default(), theme);
+        let mut editor = Editor::default();
+        editor.edit_buffer(
+            |buffer| buffer.replace_range(0..0, "draft"),
+            reedline::UndoBehavior::CreateUndoPoint,
+        );
+        editor.edit_buffer(
+            |buffer| buffer.replace_range(0..5, ""),
+            reedline::UndoBehavior::CreateUndoPoint,
+        );
+        menu.width = 80;
+        menu.menu_event(MenuEvent::Activate(false));
+        menu.update_values(&mut editor, &mut OneHistoryMatch);
+        editor.edit_buffer(
+            |buffer| {
+                buffer.replace_range(0..0, "fir");
+                buffer.set_insertion_point(3);
+            },
+            reedline::UndoBehavior::CreateUndoPoint,
+        );
+        menu.update_values(&mut editor, &mut OneHistoryMatch);
+        assert_eq!(menu.get_values().len(), 1);
+        menu.replace_in_buffer(&mut editor);
+        assert_eq!(editor.get_buffer(), "echo first");
+    }
+
+    #[test]
+    fn history_preview_keeps_multiline_content_visible_and_controls_inert() {
+        let preview = history_preview("echo first\nprint 🌍\tthen\u{1b}[31m");
+        assert_eq!(preview, "echo first ↵ print 🌍 ⇥ then [31m");
+        let rows = [row("echo first", "", "history")];
+        let lines = render_box_with_preview(&rows, 0, 0, 8, 80, None, &[], Some(&preview));
+        let rendered = lines.join("\n");
+        assert!(rendered.contains("echo first"));
+        assert!(rendered.contains("↵"));
+        assert!(rendered.contains("🌍"));
+        assert!(rendered.contains("⇥"));
+        assert!(lines.iter().all(|line| !line.contains('\u{1b}')));
+    }
+
+    #[test]
     fn box_styles_follow_theme_roles() {
         let theme = crate::Theme::colored();
         let styles = BoxStyles::from_theme(&theme);
-        assert_eq!(styles.selected, theme.style(crate::SemanticRole::MenuSelected));
+        assert_eq!(
+            styles.selected,
+            theme.style(crate::SemanticRole::MenuSelected)
+        );
         assert_eq!(styles.border, theme.style(crate::SemanticRole::MenuBorder));
         assert_eq!(styles.detail, theme.style(crate::SemanticRole::MenuDetail));
         assert_eq!(styles.footer, theme.style(crate::SemanticRole::MenuFooter));
@@ -532,7 +715,13 @@ mod tests {
         ]
     }
 
-    fn plain(rows: &[Row], selected: usize, first: usize, max_rows: usize, width: usize) -> Vec<String> {
+    fn plain(
+        rows: &[Row],
+        selected: usize,
+        first: usize,
+        max_rows: usize,
+        width: usize,
+    ) -> Vec<String> {
         render_box(rows, selected, first, max_rows, width, None, &[])
     }
 
@@ -566,7 +755,9 @@ mod tests {
         let lines = plain(&sample(), 0, 0, MAX_ROWS, 80);
         assert!(lines[0].starts_with(" ╭") && lines[0].ends_with('╮'));
         assert!(lines.last().unwrap().starts_with(" ╰") && lines.last().unwrap().ends_with('╯'));
-        assert!(lines.iter().any(|l| l.starts_with(" ├") && l.ends_with('┤')));
+        assert!(lines
+            .iter()
+            .any(|l| l.starts_with(" ├") && l.ends_with('┤')));
     }
 
     #[test]
@@ -606,7 +797,9 @@ mod tests {
 
     #[test]
     fn at_most_max_rows_rows_and_window_follows_selection() {
-        let rows: Vec<Row> = (0..20).map(|i| row(&format!("item{i:02}"), "", "var")).collect();
+        let rows: Vec<Row> = (0..20)
+            .map(|i| row(&format!("item{i:02}"), "", "var"))
+            .collect();
         let first = window_start(10, 0, MAX_ROWS, rows.len());
         assert_eq!(first, 3);
         let lines = plain(&rows, 10, first, MAX_ROWS, 80);
@@ -681,7 +874,10 @@ mod tests {
         let rows = vec![row("f", &"word ".repeat(60), "fn")];
         let lines = plain(&rows, 0, 0, MAX_ROWS, 40);
         // top, row, separator, up to 3 footer lines, bottom
-        assert!(lines.len() <= 1 + 1 + 1 + MAX_FOOTER_LINES + 1, "{lines:#?}");
+        assert!(
+            lines.len() <= 1 + 1 + 1 + MAX_FOOTER_LINES + 1,
+            "{lines:#?}"
+        );
         assert!(lines[lines.len() - 2].contains('…'));
     }
 

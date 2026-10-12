@@ -316,7 +316,15 @@ fn draw(out: &mut io::Stdout, state: &PagerState, theme: &Theme) -> io::Result<(
         queue!(
             out,
             MoveTo(0, row as u16),
-            Print(render_line(state, if row < state.pinned { row } else { state.top + row - state.pinned }, theme))
+            Print(render_line(
+                state,
+                if row < state.pinned {
+                    row
+                } else {
+                    state.top + row - state.pinned
+                },
+                theme
+            ))
         )?;
     }
     let status = truncate(&state.status_line(), state.width);
@@ -496,10 +504,15 @@ mod tests {
         state.find(true);
         assert_eq!(state.selected, Some(12));
         let mut config = sparsh_core::ThemeLayer::default();
-        config.roles.insert(SemanticRole::PagerSelected, sparsh_core::ThemeStyleSpec {
-            background: Some(sparsh_core::ThemeColor::Literal(sparsh_core::ColorSpec::Indexed(203))),
-            ..Default::default()
-        });
+        config.roles.insert(
+            SemanticRole::PagerSelected,
+            sparsh_core::ThemeStyleSpec {
+                background: Some(sparsh_core::ThemeColor::Literal(
+                    sparsh_core::ColorSpec::Indexed(203),
+                )),
+                ..Default::default()
+            },
+        );
         let themed = Theme::from_layers(true, &sparsh_core::ThemeLayer::default(), &config);
         let selected = render_line(&state, 12, &themed);
         assert!(selected.contains("48;5;203"), "{selected:?}");

@@ -94,7 +94,10 @@ fn leaf(value: &Value) -> Option<Line> {
         ),
         Value::Error(error) => Line::of(
             Some(SemanticRole::Error),
-            sanitize(&format!("error[{}:{}] {}", error.kind, error.code, error.message)),
+            sanitize(&format!(
+                "error[{}:{}] {}",
+                error.kind, error.code, error.message
+            )),
         ),
         Value::Object(_) | Value::List(_) | Value::Map(_) | Value::Table(_) => return None,
         other => Line::of(null, sanitize(&crate::structured::plain_text(other))),
@@ -167,7 +170,9 @@ fn value_lines(value: &Value, depth: usize) -> Vec<Line> {
             let mut entries = fields.iter().collect::<Vec<_>>();
             entries.sort_by_key(|(name, _)| *name);
             entries_lines(
-                entries.into_iter().map(|(key, value)| (key.to_string(), value)),
+                entries
+                    .into_iter()
+                    .map(|(key, value)| (key.to_string(), value)),
                 depth,
             )
         }
@@ -476,7 +481,12 @@ fn index_column(rows: usize, offset: usize) -> Column {
     Column {
         header: Some(Line::of(Some(SemanticRole::TableHeader), "#")),
         cells: (0..rows)
-            .map(|row| Cell::text(Some(SemanticRole::TableIndex), (offset + row + 1).to_string()))
+            .map(|row| {
+                Cell::text(
+                    Some(SemanticRole::TableIndex),
+                    (offset + row + 1).to_string(),
+                )
+            })
             .collect(),
         index: true,
     }
@@ -746,11 +756,7 @@ fn list_view(items: &[Value], theme: &Theme, options: &RenderOptions) -> String 
     )
 }
 
-fn record_view(
-    fields: &spar::Record,
-    theme: &Theme,
-    options: &RenderOptions,
-) -> String {
+fn record_view(fields: &spar::Record, theme: &Theme, options: &RenderOptions) -> String {
     if fields.is_empty() {
         return theme.paint(SemanticRole::Secondary, "(empty record)");
     }
@@ -835,23 +841,29 @@ mod tests {
     use crate::{SemanticRole, Theme};
 
     fn sample_table() -> TableValue {
-        TableValue::from_records(vec![Value::Object(IndexMap::from([
-            ("name".into(), Value::String("Obi".into())),
-            ("age".into(), Value::Int(24)),
-            ("active".into(), Value::Bool(true)),
-            ("note".into(), Value::Option(None)),
-        ]).into())])
+        TableValue::from_records(vec![Value::Object(
+            IndexMap::from([
+                ("name".into(), Value::String("Obi".into())),
+                ("age".into(), Value::Int(24)),
+                ("active".into(), Value::Bool(true)),
+                ("note".into(), Value::Option(None)),
+            ])
+            .into(),
+        )])
         .unwrap()
     }
 
     fn listing_table() -> TableValue {
         let row = |name: &str, kind: &str, size: i64, modified: &str| {
-            Value::Object(IndexMap::from([
-                ("name".into(), Value::String(name.into())),
-                ("type".into(), Value::String(kind.into())),
-                ("size".into(), Value::Int(size)),
-                ("modified".into(), Value::String(modified.into())),
-            ]).into())
+            Value::Object(
+                IndexMap::from([
+                    ("name".into(), Value::String(name.into())),
+                    ("type".into(), Value::String(kind.into())),
+                    ("size".into(), Value::Int(size)),
+                    ("modified".into(), Value::String(modified.into())),
+                ])
+                .into(),
+            )
         };
         let mut table = TableValue::from_records(vec![
             row("assets", "dir", 4096, "2020-01-01T00:00:00Z"),
@@ -874,10 +886,13 @@ mod tests {
     fn unbounded_rendering_keeps_every_row_and_column_for_the_pager() {
         let rows = (0..300)
             .map(|n| {
-                Value::Object(IndexMap::from([
-                    ("id".into(), Value::Int(n)),
-                    ("wide".into(), Value::String("x".repeat(200))),
-                ]).into())
+                Value::Object(
+                    IndexMap::from([
+                        ("id".into(), Value::Int(n)),
+                        ("wide".into(), Value::String("x".repeat(200))),
+                    ])
+                    .into(),
+                )
             })
             .collect::<Vec<_>>();
         let table = TableValue::from_records(rows).unwrap();
@@ -923,7 +938,10 @@ mod tests {
         assert!(output.contains("4.1 KB"), "{output}");
         assert!(output.contains("35.1 KB"), "{output}");
         assert!(output.contains("AM") || output.contains("PM"), "{output}");
-        assert!(output.contains(" 2020, ") || output.contains(" 2019, "), "{output}");
+        assert!(
+            output.contains(" 2020, ") || output.contains(" 2019, "),
+            "{output}"
+        );
         assert!(!output.contains("2020-01-01"), "{output}");
     }
 
@@ -991,10 +1009,9 @@ mod tests {
 
     #[test]
     fn void_values_in_a_record_show_as_null_not_blank() {
-        let record = Value::Object(IndexMap::from([
-            ("id".into(), Value::Int(5)),
-            ("meta".into(), Value::Void),
-        ]).into());
+        let record = Value::Object(
+            IndexMap::from([("id".into(), Value::Int(5)), ("meta".into(), Value::Void)]).into(),
+        );
         let output = render_value_view(&record, &Theme::plain(), &RenderOptions::new(60));
         assert!(output.contains("null"), "{output}");
     }
@@ -1041,10 +1058,9 @@ mod tests {
 
     #[test]
     fn wide_unicode_cells_keep_valid_width_and_utf8() {
-        let table = TableValue::from_records(vec![Value::Object(IndexMap::from([(
-            "name".into(),
-            Value::String("猫🙂東京🙂猫".repeat(8)),
-        )]).into())])
+        let table = TableValue::from_records(vec![Value::Object(
+            IndexMap::from([("name".into(), Value::String("猫🙂東京🙂猫".repeat(8)))]).into(),
+        )])
         .unwrap();
         let output = render_table(
             &table,
@@ -1063,19 +1079,28 @@ mod tests {
 
     #[test]
     fn nested_values_are_readable_instead_of_one_long_dump() {
-        let value = Value::Object(IndexMap::from([(
-            "user".into(),
-            Value::Object(IndexMap::from([
-                ("name".into(), Value::String("Obi".into())),
-                (
-                    "tags".into(),
-                    Value::List(vec![
-                        Value::String("rust".into()),
-                        Value::String("flutter".into()),
-                    ].into()),
+        let value = Value::Object(
+            IndexMap::from([(
+                "user".into(),
+                Value::Object(
+                    IndexMap::from([
+                        ("name".into(), Value::String("Obi".into())),
+                        (
+                            "tags".into(),
+                            Value::List(
+                                vec![
+                                    Value::String("rust".into()),
+                                    Value::String("flutter".into()),
+                                ]
+                                .into(),
+                            ),
+                        ),
+                    ])
+                    .into(),
                 ),
-            ]).into()),
-        )]).into());
+            )])
+            .into(),
+        );
         let output = render_value_view(&value, &Theme::plain(), &RenderOptions::new(80));
         assert!(output.lines().count() > 3, "{output}");
         assert!(output.contains("user"));
@@ -1107,10 +1132,9 @@ mod tests {
 
     #[test]
     fn multiline_strings_keep_the_data_string_role() {
-        let table = TableValue::from_records(vec![Value::Object(IndexMap::from([(
-            "message".into(),
-            Value::String("hello\nworld".into()),
-        )]).into())])
+        let table = TableValue::from_records(vec![Value::Object(
+            IndexMap::from([("message".into(), Value::String("hello\nworld".into()))]).into(),
+        )])
         .unwrap();
         let theme = Theme::colored();
         let output = render_table(&table, &theme, &RenderOptions::new(80));

@@ -1,6 +1,6 @@
 use reedline::{
-    FileBackedHistory, History, HistoryItem, HistoryItemId, HistorySessionId,
-    Result as ReedlineResult, SearchDirection, SearchQuery,
+    EditCommand, FileBackedHistory, History, HistoryItem, HistoryItemId, HistorySessionId,
+    MenuTextStyle, ReedlineEvent, Result as ReedlineResult, SearchDirection, SearchQuery,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
@@ -9,8 +9,91 @@ use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use crate::bordered_menu::BorderedMenu;
+use crate::{SemanticRole, Theme};
+
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
+
+#[derive(Clone, Default)]
+pub(crate) struct HistoryMenuState(Arc<Mutex<HistoryMenuSnapshot>>);
+
+#[derive(Default)]
+struct HistoryMenuSnapshot {
+    armed: bool,
+    original: Option<(String, usize)>,
+    last_rendered: Option<(String, usize)>,
+}
+
+impl HistoryMenuState {
+    /// Called when Ctrl+R opens the menu, before Reedline's first repaint.
+    pub(crate) fn arm(&self) {
+        if let Ok(mut state) = self.0.lock() {
+            state.armed = true;
+            state.original = state.last_rendered.clone();
+        }
+    }
+
+    /// Called from the highlighter during the first repaint after activation.
+    /// Keeping the first snapshot prevents each typed query character from
+    /// overwriting the original edit buffer.
+    pub(crate) fn capture(&self, line: &str, cursor: usize) {
+        if let Ok(mut state) = self.0.lock() {
+            if line.is_char_boundary(cursor) {
+                let current = (line.to_string(), cursor);
+                if state.armed && state.original.is_none() {
+                    state.original = Some(current.clone());
+                }
+                state.last_rendered = Some(current);
+            }
+        }
+    }
+
+    /// Called when a menu selection is accepted, or the search ends otherwise.
+    pub(crate) fn disarm(&self) {
+        if let Ok(mut state) = self.0.lock() {
+            state.armed = false;
+            state.original = None;
+        }
+    }
+
+    /// Restore the buffer and byte-position cursor on Escape. The caller
+    /// returns this event instead of the bare Escape event.
+    pub(crate) fn cancel_event(&self) -> Option<ReedlineEvent> {
+        let mut state = self.0.lock().ok()?;
+        if !state.armed {
+            return None;
+        }
+        state.armed = false;
+        let (buffer, position) = state.original.take()?;
+        Some(ReedlineEvent::Multiple(vec![
+            ReedlineEvent::Edit(vec![
+                EditCommand::SelectAll,
+                EditCommand::InsertString(buffer),
+                EditCommand::MoveToPosition {
+                    position,
+                    select: false,
+                },
+            ]),
+            ReedlineEvent::Esc,
+        ]))
+    }
+}
+
+/// Reedline's history completer already searches backward by substring and
+/// deduplicates command text; this menu uses that provider and the existing
+/// Stow-aware history database with Sparsh's bordered shell menu.
+pub(crate) fn interactive_history_menu(theme: &Theme) -> BorderedMenu {
+    let selected = theme.style(SemanticRole::MenuSelected);
+    let styles = MenuTextStyle {
+        text_style: theme.style(SemanticRole::MenuText),
+        selected_text_style: selected,
+        description_style: theme.style(SemanticRole::MenuFooter),
+        match_style: theme.style(SemanticRole::MenuMatch),
+        selected_match_style: selected,
+    };
+    BorderedMenu::history("history> ", styles, theme.clone())
+}
 
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
@@ -118,7 +201,10 @@ impl Store {
             }
             Some("dir") => {
                 if let Some(path) = value["path"].as_str() {
-                    let entry = self.directories.entry(PathBuf::from(path)).or_insert((0, 0));
+                    let entry = self
+                        .directories
+                        .entry(PathBuf::from(path))
+                        .or_insert((0, 0));
                     entry.0 += value["n"].as_u64().unwrap_or(1);
                     entry.1 = entry.1.max(ts);
                     self.cwd = path.to_string();
@@ -178,7 +264,9 @@ impl Store {
         }
         for (path, (count, last)) in &self.directories {
             if let Some(path) = path.to_str() {
-                text.push_str(&json!({"t": "dir", "ts": last, "path": path, "n": count}).to_string());
+                text.push_str(
+                    &json!({"t": "dir", "ts": last, "path": path, "n": count}).to_string(),
+                );
                 text.push('\n');
             }
         }
@@ -213,8 +301,8 @@ impl SparshHistory {
         dedupe_consecutive: bool,
     ) -> std::io::Result<Self> {
         let store = Store::load(path, capacity)?;
-        let mut inner =
-            FileBackedHistory::new(capacity).map_err(|error| std::io::Error::other(error.to_string()))?;
+        let mut inner = FileBackedHistory::new(capacity)
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
         for record in &store.commands {
             let _ = inner.save(HistoryItem::from_command_line(record.command.clone()));
         }
@@ -244,8 +332,8 @@ impl SparshHistory {
                 self.store.directories.clear();
             }
             self.store.rewrite().map_err(|error| error.to_string())?;
-            let mut inner = FileBackedHistory::new(self.store.capacity)
-                .map_err(|error| error.to_string())?;
+            let mut inner =
+                FileBackedHistory::new(self.store.capacity).map_err(|error| error.to_string())?;
             for record in &self.store.commands {
                 let _ = inner.save(HistoryItem::from_command_line(record.command.clone()));
             }
@@ -263,7 +351,11 @@ impl SparshHistory {
             return Ok(());
         };
         let now = unix_now();
-        let entry = self.store.directories.entry(path.to_path_buf()).or_insert((0, 0));
+        let entry = self
+            .store
+            .directories
+            .entry(path.to_path_buf())
+            .or_insert((0, 0));
         entry.0 += 1;
         entry.1 = now;
         self.store.cwd = text.to_string();
@@ -273,14 +365,20 @@ impl SparshHistory {
     }
 
     fn dir_aliases(&self) -> Vec<sparsh_core::DirAlias> {
-        self.store.aliases.iter().map(|(name, path)| (name.clone(), path.clone())).collect()
+        self.store
+            .aliases
+            .iter()
+            .map(|(name, path)| (name.clone(), path.clone()))
+            .collect()
     }
 
     fn set_dir_alias(&mut self, name: &str, path: &Path) -> Result<(), String> {
         let Some(text) = path.to_str() else {
             return Err("path is not valid UTF-8".into());
         };
-        self.store.aliases.insert(name.to_string(), path.to_path_buf());
+        self.store
+            .aliases
+            .insert(name.to_string(), path.to_path_buf());
         self.store
             .append(&json!({"t": "alias", "name": name, "path": text}).to_string())
             .map_err(|error| error.to_string())
@@ -414,7 +512,11 @@ impl sparsh_core::HistoryAccess for SharedHistory {
     }
 
     fn dir_aliases(&self) -> Result<Vec<sparsh_core::DirAlias>, String> {
-        Ok(self.inner.lock().map_err(|_| "history lock poisoned")?.dir_aliases())
+        Ok(self
+            .inner
+            .lock()
+            .map_err(|_| "history lock poisoned")?
+            .dir_aliases())
     }
 
     fn set_dir_alias(&self, name: &str, path: &std::path::Path) -> Result<(), String> {
@@ -521,7 +623,9 @@ impl History for SparshHistory {
             };
             let line = record.to_line();
             self.store.push_command(record);
-            self.store.append(&line).map_err(reedline::ReedlineError::from)?;
+            self.store
+                .append(&line)
+                .map_err(reedline::ReedlineError::from)?;
         }
         self.last_saved = Some(saved.clone());
         Ok(saved)
@@ -574,8 +678,72 @@ mod tests {
     use reedline::{History, HistoryItem};
     use tempfile::TempDir;
 
-    use super::{SharedHistory, SparshHistory};
+    use super::{interactive_history_menu, HistoryMenuState, SharedHistory, SparshHistory};
+    use reedline::{EditCommand, Menu, ReedlineEvent};
     use sparsh_core::HistoryAccess;
+
+    #[test]
+    fn history_menu_is_named_and_uses_a_visible_search_marker() {
+        let menu = interactive_history_menu(&crate::Theme::plain());
+        assert_eq!(menu.name(), "history_menu");
+        assert_eq!(menu.indicator(), "history> ");
+    }
+
+    #[test]
+    fn history_menu_cancel_restores_original_unicode_buffer_and_cursor() {
+        let state = HistoryMenuState::default();
+        assert!(state.cancel_event().is_none());
+        state.arm();
+        state.capture("echo 🌍 ready", "echo 🌍".len());
+        state.capture("echo 🌍 ready query", "echo 🌍 ready query".len());
+        assert_eq!(
+            state.cancel_event(),
+            Some(ReedlineEvent::Multiple(vec![
+                ReedlineEvent::Edit(vec![
+                    EditCommand::SelectAll,
+                    EditCommand::InsertString("echo 🌍 ready".into()),
+                    EditCommand::MoveToPosition {
+                        position: "echo 🌍".len(),
+                        select: false
+                    },
+                ]),
+                ReedlineEvent::Esc,
+            ]))
+        );
+        assert!(state.cancel_event().is_none());
+    }
+
+    #[test]
+    fn history_menu_acceptance_discards_original_buffer() {
+        let state = HistoryMenuState::default();
+        state.arm();
+        state.capture("draft", 2);
+        state.disarm();
+        assert!(state.cancel_event().is_none());
+    }
+
+    #[test]
+    fn reverse_substring_search_uses_persistent_history_without_private_entries() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("history");
+        let mut history = SparshHistory::open(path.clone(), 100, false).unwrap();
+        for command in ["echo café", "printf other", "echo café", "echo 🌍"] {
+            history
+                .save(HistoryItem::from_command_line(command))
+                .unwrap();
+        }
+        history.stealth_mode = true;
+        history
+            .save(HistoryItem::from_command_line("echo private 🌍"))
+            .unwrap();
+        history.sync().unwrap();
+        let reopened = SparshHistory::open(path, 100, false).unwrap();
+        let matches = reopened
+            .search(reedline::SearchQuery::all_that_contain_rev("echo".into()))
+            .unwrap();
+        let commands: Vec<_> = matches.into_iter().map(|item| item.command_line).collect();
+        assert_eq!(commands, ["echo 🌍", "echo café", "echo café"]);
+    }
 
     #[test]
     fn stealth_excludes_every_private_line_and_both_mode_switches() {
@@ -764,15 +932,22 @@ mod tests {
         let path = temp.path().join("history");
         let mut history = SparshHistory::open(path.clone(), 100, false).unwrap();
         history.record_dir(temp.path()).unwrap();
-        history.save(HistoryItem::from_command_line("cd /tmp")).unwrap();
-        history.save(HistoryItem::from_command_line("echo \"a\nb\"")).unwrap();
+        history
+            .save(HistoryItem::from_command_line("cd /tmp"))
+            .unwrap();
+        history
+            .save(HistoryItem::from_command_line("echo \"a\nb\""))
+            .unwrap();
         for line in std::fs::read_to_string(&path).unwrap().lines() {
             serde_json::from_str::<serde_json::Value>(line).unwrap();
         }
         let reopened = SparshHistory::open(path, 100, false).unwrap();
         assert_eq!(reopened.count_all().unwrap(), 2);
         assert_eq!(reopened.store.commands[0].kind, "dir");
-        assert_eq!(reopened.store.commands[0].cwd, temp.path().to_str().unwrap());
+        assert_eq!(
+            reopened.store.commands[0].cwd,
+            temp.path().to_str().unwrap()
+        );
         assert_eq!(reopened.store.commands[1].command, "echo \"a\nb\"");
         assert_eq!(reopened.directories()[0].count, 1);
     }
@@ -783,9 +958,17 @@ mod tests {
         let path = temp.path().join("history");
         std::fs::write(&path, "ls\ncd src\necho a<\\n>b\n").unwrap();
         let history = SparshHistory::open(path.clone(), 100, false).unwrap();
-        let commands: Vec<_> = history.store.commands.iter().map(|r| r.command.clone()).collect();
+        let commands: Vec<_> = history
+            .store
+            .commands
+            .iter()
+            .map(|r| r.command.clone())
+            .collect();
         assert_eq!(commands, ["ls", "cd src", "echo a\nb"]);
-        assert!(std::fs::read_to_string(&path).unwrap().lines().all(|l| l.starts_with('{')));
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .all(|l| l.starts_with('{')));
     }
 
     #[test]
@@ -798,7 +981,9 @@ mod tests {
         assert!(history.directories().is_empty());
         history.stealth_mode = false;
         history.record_dir(temp.path()).unwrap();
-        history.save(HistoryItem::from_command_line("echo x")).unwrap();
+        history
+            .save(HistoryItem::from_command_line("echo x"))
+            .unwrap();
         history.remove_where(|_, _| true).unwrap();
         assert!(history.directories().is_empty());
         assert!(std::fs::read_to_string(path).unwrap().trim().is_empty());
@@ -813,9 +998,14 @@ mod tests {
         history.set_dir_alias("tmp", temp.path()).unwrap();
         assert!(history.remove_dir_alias("tmp").unwrap());
         assert!(!history.remove_dir_alias("tmp").unwrap());
-        history.save(HistoryItem::from_command_line("echo x")).unwrap();
+        history
+            .save(HistoryItem::from_command_line("echo x"))
+            .unwrap();
         history.remove_where(|_, _| true).unwrap();
         let reopened = SparshHistory::open(path, 100, false).unwrap();
-        assert_eq!(reopened.dir_aliases(), vec![("work".to_string(), temp.path().to_path_buf())]);
+        assert_eq!(
+            reopened.dir_aliases(),
+            vec![("work".to_string(), temp.path().to_path_buf())]
+        );
     }
 }

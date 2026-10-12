@@ -48,13 +48,22 @@ fn table(
     total_width: usize,
 ) -> String {
     let border = |text: &str| theme.paint(SemanticRole::TableBorder, text);
-    let natural = rows.iter().map(|(a, _)| a.width()).chain([headers[0].width()]).max().unwrap_or(0);
+    let natural = rows
+        .iter()
+        .map(|(a, _)| a.width())
+        .chain([headers[0].width()])
+        .max()
+        .unwrap_or(0);
     // borders and padding take 7 columns; the left column gets at most 40%.
     let available = total_width.saturating_sub(7).max(24);
     let left = natural.min(available * 2 / 5).max(headers[0].width());
     let right = available.saturating_sub(left).max(12);
     let rule = |l: &str, m: &str, r: &str| {
-        border(&format!("{l}{}{m}{}{r}", "─".repeat(left + 2), "─".repeat(right + 2)))
+        border(&format!(
+            "{l}{}{m}{}{r}",
+            "─".repeat(left + 2),
+            "─".repeat(right + 2)
+        ))
     };
     let mut out = String::new();
     out.push_str(&rule("╭", "┬", "╮"));
@@ -101,23 +110,41 @@ pub(crate) fn render_help(page: &HelpPage, theme: &Theme, width: usize) -> Strin
     if !page.details.is_empty() {
         out.push('\n');
         for line in wrap(&page.details, width.saturating_sub(2)) {
-            out.push_str(&format!("  {}\n", theme.paint(SemanticRole::HelpBody, &line)));
+            out.push_str(&format!(
+                "  {}\n",
+                theme.paint(SemanticRole::HelpBody, &line)
+            ));
         }
     }
     out.push('\n');
     out.push_str(&heading("USAGE"));
     for line in &page.usage {
-        out.push_str(&format!("  {}\n", theme.paint(SemanticRole::HelpBody, line)));
+        out.push_str(&format!(
+            "  {}\n",
+            theme.paint(SemanticRole::HelpBody, line)
+        ));
     }
     if !page.options.is_empty() {
         out.push('\n');
         out.push_str(&heading("OPTIONS"));
-        out.push_str(&table(["option", "what it does"], &page.options, SemanticRole::HelpOption, theme, width));
+        out.push_str(&table(
+            ["option", "what it does"],
+            &page.options,
+            SemanticRole::HelpOption,
+            theme,
+            width,
+        ));
     }
     if !page.examples.is_empty() {
         out.push('\n');
         out.push_str(&heading("EXAMPLES"));
-        out.push_str(&table(["type this", "what happens"], &page.examples, SemanticRole::HelpExample, theme, width));
+        out.push_str(&table(
+            ["type this", "what happens"],
+            &page.examples,
+            SemanticRole::HelpExample,
+            theme,
+            width,
+        ));
     }
     if !page.see_also.is_empty() {
         let names: Vec<String> = page
@@ -125,7 +152,11 @@ pub(crate) fn render_help(page: &HelpPage, theme: &Theme, width: usize) -> Strin
             .iter()
             .map(|name| theme.paint(SemanticRole::HelpCrossReference, name))
             .collect();
-        out.push_str(&format!("\n{} {}\n", theme.paint(SemanticRole::HelpHeading, "SEE ALSO"), names.join(", ")));
+        out.push_str(&format!(
+            "\n{} {}\n",
+            theme.paint(SemanticRole::HelpHeading, "SEE ALSO"),
+            names.join(", ")
+        ));
     }
     out.push('\n');
     out
@@ -140,7 +171,15 @@ mod tests {
         let registry = sparsh_core::builtin::BuiltinRegistry::new();
         let page = sparsh_core::help_page("z", &registry).unwrap();
         let text = render_help(&page, &Theme::plain(), 80);
-        for part in ["USAGE", "OPTIONS", "EXAMPLES", "SEE ALSO", "z --set api", "╭", "╯"] {
+        for part in [
+            "USAGE",
+            "OPTIONS",
+            "EXAMPLES",
+            "SEE ALSO",
+            "z --set api",
+            "╭",
+            "╯",
+        ] {
             assert!(text.contains(part), "{part}\n{text}");
         }
         assert!(text.lines().all(|line| line.width() <= 80), "{text}");
@@ -158,6 +197,8 @@ mod tests {
     #[test]
     fn wrap_splits_long_words_and_keeps_short_lines() {
         assert_eq!(wrap("aaaa bbbb", 8), ["aaaa", "bbbb"]);
-        assert!(wrap(&"x".repeat(30), 10).iter().all(|line| line.width() <= 10));
+        assert!(wrap(&"x".repeat(30), 10)
+            .iter()
+            .all(|line| line.width() <= 10));
     }
 }

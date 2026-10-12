@@ -34,7 +34,11 @@ fn configured_editor(session: &ShellSession) -> Option<String> {
     })
 }
 
-pub(crate) fn run_repo(session: &mut ShellSession, theme: &Theme, use_editor: bool) -> io::Result<()> {
+pub(crate) fn run_repo(
+    session: &mut ShellSession,
+    theme: &Theme,
+    use_editor: bool,
+) -> io::Result<()> {
     let original = session.repo_source();
     let initial = if original.is_empty() {
         "// Nothing declared in this session yet. Add imports, variables, structs\n// and functions here.\n".to_string()
@@ -45,7 +49,9 @@ pub(crate) fn run_repo(session: &mut ShellSession, theme: &Theme, use_editor: bo
         let Some(editor) = configured_editor(session) else {
             return note(theme, EDITOR_HELP);
         };
-        return apply_loop(session, theme, &original, initial, |_, text| edit_externally(&editor, text));
+        return apply_loop(session, theme, &original, initial, |_, text| {
+            edit_externally(&editor, text)
+        });
     }
     apply_loop(session, theme, &original, initial, |session, text| {
         session.set_repo_editing(true);
@@ -66,13 +72,19 @@ fn edit_externally(editor: &str, text: &str) -> io::Result<Option<String>> {
     let Some(program) = words.next() else {
         return Ok(None);
     };
-    let file = tempfile::Builder::new().prefix("sparsh-repl-").suffix(".spar").tempfile()?;
+    let file = tempfile::Builder::new()
+        .prefix("sparsh-repl-")
+        .suffix(".spar")
+        .tempfile()?;
     std::fs::write(file.path(), text)?;
     let status = Command::new(program).args(words).arg(file.path()).status();
     match status {
         Ok(status) if status.success() => Ok(Some(std::fs::read_to_string(file.path())?)),
         Ok(status) => {
-            writeln!(io::stderr(), "repl: {program} exited with {status}; nothing applied")?;
+            writeln!(
+                io::stderr(),
+                "repl: {program} exited with {status}; nothing applied"
+            )?;
             Ok(None)
         }
         Err(error) => {
@@ -148,8 +160,16 @@ mod tests {
     #[test]
     fn external_editor_round_trips_text_through_a_temp_file() {
         // `true` leaves the file untouched.
-        assert_eq!(edit_externally("true", "var a: int = 1;").unwrap().as_deref(), Some("var a: int = 1;"));
+        assert_eq!(
+            edit_externally("true", "var a: int = 1;")
+                .unwrap()
+                .as_deref(),
+            Some("var a: int = 1;")
+        );
         assert_eq!(edit_externally("false", "x").unwrap(), None);
-        assert_eq!(edit_externally("definitely-not-an-editor-zzz", "x").unwrap(), None);
+        assert_eq!(
+            edit_externally("definitely-not-an-editor-zzz", "x").unwrap(),
+            None
+        );
     }
 }

@@ -526,7 +526,11 @@ mod tests {
             (90_061.0, "1d 1h 1m"),
         ] {
             i.last_duration = Some(Duration::from_secs_f64(seconds));
-            assert_eq!(render_with("{duration}", &i).unwrap(), expected, "{seconds}");
+            assert_eq!(
+                render_with("{duration}", &i).unwrap(),
+                expected,
+                "{seconds}"
+            );
         }
     }
 

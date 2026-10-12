@@ -38,6 +38,11 @@ impl ProjectKind {
     }
 }
 
+pub fn project_root(cwd: &Path) -> Option<&Path> {
+    cwd.ancestors()
+        .find(|directory| !projects_at(directory).is_empty())
+}
+
 pub fn detect_projects(cwd: &Path) -> Vec<ProjectKind> {
     for directory in cwd.ancestors() {
         let projects = projects_at(directory);

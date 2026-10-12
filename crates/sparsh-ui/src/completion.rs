@@ -1,7 +1,7 @@
 use std::sync::{Arc, RwLock};
 
-use reedline::{Completer, Suggestion};
 use crate::Theme;
+use reedline::{Completer, Suggestion};
 use sparsh_core::{complete, CompletionRequest, CompletionSnapshot};
 
 pub struct SparshCompleter {

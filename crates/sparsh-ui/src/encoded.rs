@@ -423,20 +423,26 @@ mod tests {
     use crate::{SemanticRole, Theme};
 
     fn record(name: &str, age: i64) -> Value {
-        Value::Object(IndexMap::from([
-            ("name".into(), Value::String(name.into())),
-            ("age".into(), Value::Int(age)),
-        ]).into())
+        Value::Object(
+            IndexMap::from([
+                ("name".into(), Value::String(name.into())),
+                ("age".into(), Value::Int(age)),
+            ])
+            .into(),
+        )
     }
 
     #[test]
     fn json_is_pretty_and_semantically_colored() {
-        let value = Value::Object(IndexMap::from([
-            ("name".into(), Value::String("Obi".into())),
-            ("age".into(), Value::Int(24)),
-            ("active".into(), Value::Bool(true)),
-            ("missing".into(), Value::Option(None)),
-        ]).into());
+        let value = Value::Object(
+            IndexMap::from([
+                ("name".into(), Value::String("Obi".into())),
+                ("age".into(), Value::Int(24)),
+                ("active".into(), Value::Bool(true)),
+                ("missing".into(), Value::Option(None)),
+            ])
+            .into(),
+        );
         let options = RenderOptions::new(100);
 
         let plain = render_encoded("json", &value, &Theme::plain(), &options);
@@ -484,11 +490,14 @@ mod tests {
 
     #[test]
     fn yaml_and_toml_color_keys_and_typed_scalars() {
-        let value = Value::Object(IndexMap::from([
-            ("active".into(), Value::Bool(true)),
-            ("age".into(), Value::Int(24)),
-            ("name".into(), Value::String("Obi".into())),
-        ]).into());
+        let value = Value::Object(
+            IndexMap::from([
+                ("active".into(), Value::Bool(true)),
+                ("age".into(), Value::Int(24)),
+                ("name".into(), Value::String("Obi".into())),
+            ])
+            .into(),
+        );
         let options = RenderOptions::new(100);
 
         for format in ["yaml", "toml"] {
@@ -511,18 +520,27 @@ mod tests {
 
     #[test]
     fn csv_and_tsv_color_headers_and_keep_delimiters_visible() {
-        let value = Value::List(vec![
-            Value::Object(IndexMap::from([
-                ("age".into(), Value::Int(24)),
-                ("name".into(), Value::String("Obi".into())),
-                ("team".into(), Value::String("core".into())),
-            ]).into()),
-            Value::Object(IndexMap::from([
-                ("age".into(), Value::Int(31)),
-                ("name".into(), Value::String("Ada".into())),
-                ("team".into(), Value::String("ops".into())),
-            ]).into()),
-        ].into());
+        let value = Value::List(
+            vec![
+                Value::Object(
+                    IndexMap::from([
+                        ("age".into(), Value::Int(24)),
+                        ("name".into(), Value::String("Obi".into())),
+                        ("team".into(), Value::String("core".into())),
+                    ])
+                    .into(),
+                ),
+                Value::Object(
+                    IndexMap::from([
+                        ("age".into(), Value::Int(31)),
+                        ("name".into(), Value::String("Ada".into())),
+                        ("team".into(), Value::String("ops".into())),
+                    ])
+                    .into(),
+                ),
+            ]
+            .into(),
+        );
         let options = RenderOptions::new(100);
 
         for (format, delimiter) in [("csv", ','), ("tsv", '\t')] {

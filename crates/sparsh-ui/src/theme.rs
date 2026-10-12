@@ -20,7 +20,11 @@ impl Theme {
     }
 
     pub fn from_layers(enabled: bool, file: &ThemeLayer, config: &ThemeLayer) -> Self {
-        Self { enabled, file: file.clone(), config: config.clone() }
+        Self {
+            enabled,
+            file: file.clone(),
+            config: config.clone(),
+        }
     }
 
     pub fn enabled(&self) -> bool {
@@ -28,15 +32,9 @@ impl Theme {
     }
 
     pub fn paint(&self, role: SemanticRole, text: &str) -> String {
-        if self.enabled {
-            self.style(role).paint(text).to_string()
-        } else {
-            text.to_string()
-        }
+        if self.enabled { self.style(role).paint(text).to_string() } else { text.to_string() }
     }
 
-    /// Paints `text` with a user-configured color and text style. Nothing is
-    /// emitted when colors are disabled or when there is nothing to apply.
     pub fn paint_spec(&self, color: Option<ColorSpec>, style: TextStyle, text: &str) -> String {
         if !self.enabled || (color.is_none() && style == TextStyle::default()) {
             return text.to_string();
@@ -48,6 +46,33 @@ impl Theme {
                 ColorSpec::Rgb(r, g, b) if truecolor_supported() => Color::Rgb(r, g, b),
                 ColorSpec::Rgb(r, g, b) => Color::Fixed(rgb_to_ansi256(r, g, b)),
             });
+        }
+        rendered.paint(text).to_string()
+    }
+
+    pub(crate) fn paint_segment(
+        &self,
+        foreground: Option<ColorSpec>,
+        background: Option<ColorSpec>,
+        style: TextStyle,
+        text: &str,
+    ) -> String {
+        if !self.enabled
+            || (foreground.is_none() && background.is_none() && style == TextStyle::default())
+        {
+            return text.to_string();
+        }
+        let to_ansi = |color| match color {
+            ColorSpec::Indexed(index) => Color::Fixed(index),
+            ColorSpec::Rgb(r, g, b) if truecolor_supported() => Color::Rgb(r, g, b),
+            ColorSpec::Rgb(r, g, b) => Color::Fixed(rgb_to_ansi256(r, g, b)),
+        };
+        let mut rendered = apply_text_style(Style::new(), style);
+        if let Some(color) = foreground {
+            rendered = rendered.fg(to_ansi(color));
+        }
+        if let Some(color) = background {
+            rendered = rendered.on(to_ansi(color));
         }
         rendered.paint(text).to_string()
     }
@@ -218,12 +243,22 @@ mod tests {
         let theme = Theme::colored();
         let index = |color: Color| -> Option<ColorSpec> {
             let value = match color {
-                Color::Black => 0, Color::Red => 1, Color::Green => 2,
-                Color::Yellow => 3, Color::Blue => 4, Color::Purple | Color::Magenta => 5,
-                Color::Cyan => 6, Color::White => 7, Color::DarkGray => 8,
-                Color::LightRed => 9, Color::LightGreen => 10, Color::LightYellow => 11,
-                Color::LightBlue => 12, Color::LightPurple | Color::LightMagenta => 13,
-                Color::LightCyan => 14, Color::LightGray => 15,
+                Color::Black => 0,
+                Color::Red => 1,
+                Color::Green => 2,
+                Color::Yellow => 3,
+                Color::Blue => 4,
+                Color::Purple | Color::Magenta => 5,
+                Color::Cyan => 6,
+                Color::White => 7,
+                Color::DarkGray => 8,
+                Color::LightRed => 9,
+                Color::LightGreen => 10,
+                Color::LightYellow => 11,
+                Color::LightBlue => 12,
+                Color::LightPurple | Color::LightMagenta => 13,
+                Color::LightCyan => 14,
+                Color::LightGray => 15,
                 Color::Fixed(value) => value,
                 Color::Rgb(r, g, b) => return Some(ColorSpec::Rgb(r, g, b)),
                 Color::Default => return None,
@@ -233,20 +268,36 @@ mod tests {
         for role in ThemeRole::ALL {
             let actual = theme.style(*role);
             let spec = &exported.roles[role];
-            assert_eq!(actual.foreground.and_then(index).map(ThemeColor::Literal), spec.foreground, "{role:?} foreground");
-            assert_eq!(actual.background.and_then(index).map(ThemeColor::Literal), spec.background, "{role:?} background");
+            assert_eq!(
+                actual.foreground.and_then(index).map(ThemeColor::Literal),
+                spec.foreground,
+                "{role:?} foreground"
+            );
+            assert_eq!(
+                actual.background.and_then(index).map(ThemeColor::Literal),
+                spec.background,
+                "{role:?} background"
+            );
             assert_eq!(actual.is_bold, spec.bold.unwrap_or(false), "{role:?} bold");
             assert_eq!(actual.is_dimmed, spec.dim.unwrap_or(false), "{role:?} dim");
-            assert_eq!(actual.is_italic, spec.italic.unwrap_or(false), "{role:?} italic");
+            assert_eq!(
+                actual.is_italic,
+                spec.italic.unwrap_or(false),
+                "{role:?} italic"
+            );
         }
     }
 
     #[test]
     fn explicit_prompt_slot_style_has_the_last_word() {
         let mut file = sparsh_core::ThemeLayer::default();
-        file.palette.insert(sparsh_core::PaletteKey::Info, ColorSpec::Indexed(31));
+        file.palette
+            .insert(sparsh_core::PaletteKey::Info, ColorSpec::Indexed(31));
         let theme = Theme::from_layers(true, &file, &sparsh_core::ThemeLayer::default());
-        assert_ne!(theme.paint(SemanticRole::Path, "x"), Theme::colored().paint(SemanticRole::Path, "x"));
+        assert_ne!(
+            theme.paint(SemanticRole::Path, "x"),
+            Theme::colored().paint(SemanticRole::Path, "x")
+        );
         let slot = theme.paint_spec(Some(ColorSpec::Indexed(201)), TextStyle::default(), "x");
         assert!(slot.contains("38;5;201"), "{slot:?}");
         assert!(!slot.contains("38;5;31"), "{slot:?}");
@@ -257,23 +308,32 @@ mod tests {
         let default = Theme::colored();
         assert!(default.style(SemanticRole::PagerStatus).is_reverse);
         let mut config = sparsh_core::ThemeLayer::default();
-        config.roles.insert(SemanticRole::PagerStatus, sparsh_core::ThemeStyleSpec {
-            background: Some(sparsh_core::ThemeColor::Literal(ColorSpec::Indexed(55))),
-            ..Default::default()
-        });
+        config.roles.insert(
+            SemanticRole::PagerStatus,
+            sparsh_core::ThemeStyleSpec {
+                background: Some(sparsh_core::ThemeColor::Literal(ColorSpec::Indexed(55))),
+                ..Default::default()
+            },
+        );
         let changed = Theme::from_layers(true, &sparsh_core::ThemeLayer::default(), &config);
         assert!(!changed.style(SemanticRole::PagerStatus).is_reverse);
-        assert_eq!(changed.style(SemanticRole::PagerStatus).background, Some(nu_ansi_term::Color::Fixed(55)));
+        assert_eq!(
+            changed.style(SemanticRole::PagerStatus).background,
+            Some(nu_ansi_term::Color::Fixed(55))
+        );
     }
 
     #[test]
     fn pager_search_color_override_keeps_colors_in_their_requested_positions() {
         let mut config = sparsh_core::ThemeLayer::default();
-        config.roles.insert(SemanticRole::PagerSearch, sparsh_core::ThemeStyleSpec {
-            foreground: Some(sparsh_core::ThemeColor::Literal(ColorSpec::Indexed(201))),
-            background: Some(sparsh_core::ThemeColor::Literal(ColorSpec::Indexed(202))),
-            ..Default::default()
-        });
+        config.roles.insert(
+            SemanticRole::PagerSearch,
+            sparsh_core::ThemeStyleSpec {
+                foreground: Some(sparsh_core::ThemeColor::Literal(ColorSpec::Indexed(201))),
+                background: Some(sparsh_core::ThemeColor::Literal(ColorSpec::Indexed(202))),
+                ..Default::default()
+            },
+        );
         let changed = Theme::from_layers(true, &sparsh_core::ThemeLayer::default(), &config);
         let style = changed.style(SemanticRole::PagerSearch);
         assert!(!style.is_reverse);
@@ -385,15 +445,28 @@ fn apply_layer(
         }
         merge_attributes(&mut style, spec);
     }
-    if has_color_override && matches!(role, SemanticRole::PagerStatus | SemanticRole::PagerSearch | SemanticRole::EditorSelection) {
+    if has_color_override
+        && matches!(
+            role,
+            SemanticRole::PagerStatus | SemanticRole::PagerSearch | SemanticRole::EditorSelection
+        )
+    {
         style.is_reverse = false;
     }
     style
 }
 
 fn merge_attributes(style: &mut Style, spec: &ThemeStyleSpec) {
-    if let Some(value) = spec.bold { style.is_bold = value; }
-    if let Some(value) = spec.dim { style.is_dimmed = value; }
-    if let Some(value) = spec.italic { style.is_italic = value; }
-    if let Some(value) = spec.underline { style.is_underline = value; }
+    if let Some(value) = spec.bold {
+        style.is_bold = value;
+    }
+    if let Some(value) = spec.dim {
+        style.is_dimmed = value;
+    }
+    if let Some(value) = spec.italic {
+        style.is_italic = value;
+    }
+    if let Some(value) = spec.underline {
+        style.is_underline = value;
+    }
 }

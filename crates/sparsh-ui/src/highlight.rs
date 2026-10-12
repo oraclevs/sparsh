@@ -2,9 +2,10 @@ use std::ops::Range;
 use std::sync::{Arc, RwLock};
 
 use nu_ansi_term::Style;
-use reedline::{Highlighter, StyledText};
+use reedline::{AbbrExpandContext, Highlighter, StyledText};
 use sparsh_core::{CommandKind, ShellUiSnapshot};
 
+use crate::history::HistoryMenuState;
 use crate::theme::{SemanticRole, Theme};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -109,7 +110,11 @@ fn spar_scan(line: &str, snapshot: &ShellUiSnapshot) -> Option<Vec<HighlightSpan
     let mut paren_depth = 0usize;
     for (index, token) in tokens.iter().enumerate() {
         let (start, end) = (token.span.start, token.span.end);
-        if end <= start || end > line.len() || !line.is_char_boundary(start) || !line.is_char_boundary(end) {
+        if end <= start
+            || end > line.len()
+            || !line.is_char_boundary(start)
+            || !line.is_char_boundary(end)
+        {
             continue;
         }
         let text = &line[start..end];
@@ -126,7 +131,9 @@ fn spar_scan(line: &str, snapshot: &ShellUiSnapshot) -> Option<Vec<HighlightSpan
                     .is_some_and(|previous| {
                         matches!(
                             previous.token,
-                            Token::ShellWord(_) | Token::ShellLiteralWord(_) | Token::ShellFragment(_)
+                            Token::ShellWord(_)
+                                | Token::ShellLiteralWord(_)
+                                | Token::ShellFragment(_)
                         )
                     });
                 if !continues {
@@ -156,7 +163,10 @@ fn spar_scan(line: &str, snapshot: &ShellUiSnapshot) -> Option<Vec<HighlightSpan
             | Token::TypeShell => SemanticRole::TypeName,
             Token::Ident(name)
                 if matches!(
-                    index.checked_sub(1).and_then(|i| tokens.get(i)).map(|t| &t.token),
+                    index
+                        .checked_sub(1)
+                        .and_then(|i| tokens.get(i))
+                        .map(|t| &t.token),
                     Some(Token::StructuredPipe)
                 ) =>
             {
@@ -167,7 +177,10 @@ fn spar_scan(line: &str, snapshot: &ShellUiSnapshot) -> Option<Vec<HighlightSpan
             Token::Ident(name)
                 if matches!(name.as_str(), "from" | "to")
                     && matches!(
-                        index.checked_sub(1).and_then(|i| tokens.get(i)).map(|t| &t.token),
+                        index
+                            .checked_sub(1)
+                            .and_then(|i| tokens.get(i))
+                            .map(|t| &t.token),
                         Some(Token::Pipe | Token::StructuredPipe)
                     ) =>
             {
@@ -176,7 +189,10 @@ fn spar_scan(line: &str, snapshot: &ShellUiSnapshot) -> Option<Vec<HighlightSpan
             Token::Ident(_)
                 if index >= 2
                     && matches!(&tokens[index - 1].token, Token::Ident(word) if word == "from" || word == "to")
-                    && matches!(&tokens[index - 2].token, Token::Pipe | Token::StructuredPipe) =>
+                    && matches!(
+                        &tokens[index - 2].token,
+                        Token::Pipe | Token::StructuredPipe
+                    ) =>
             {
                 // The format after `from` / `to`: `| from json`, `|> to yaml`.
                 SemanticRole::Builtin
@@ -196,7 +212,11 @@ fn spar_scan(line: &str, snapshot: &ShellUiSnapshot) -> Option<Vec<HighlightSpan
                     SemanticRole::Argument
                 }
             }
-            _ if text.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_') => {
+            _ if text
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphabetic() || c == '_') =>
+            {
                 if matches!(
                     spar::token::keyword_or_ident(text.to_string()),
                     Token::Ident(_)
@@ -220,8 +240,7 @@ fn spar_scan(line: &str, snapshot: &ShellUiSnapshot) -> Option<Vec<HighlightSpan
     }
     for comment in comments {
         let end = comment.start + comment.text.len();
-        if end <= line.len() && line.is_char_boundary(comment.start) && line.is_char_boundary(end)
-        {
+        if end <= line.len() && line.is_char_boundary(comment.start) && line.is_char_boundary(end) {
             spans.push(HighlightSpan {
                 range: comment.start..end,
                 role: SemanticRole::Comment,
@@ -233,7 +252,8 @@ fn spar_scan(line: &str, snapshot: &ShellUiSnapshot) -> Option<Vec<HighlightSpan
     let regions = string_regions(line);
     spans.retain(|span| {
         regions.iter().all(|region| {
-            let inside = span.range.start >= region.range.start && span.range.end <= region.range.end;
+            let inside =
+                span.range.start >= region.range.start && span.range.end <= region.range.end;
             !inside
                 || region
                     .inner
@@ -684,16 +704,36 @@ fn is_spar_keyword(word: &str) -> bool {
 pub struct SparshHighlighter {
     snapshot: Arc<RwLock<ShellUiSnapshot>>,
     theme: Theme,
+    abbreviations: Vec<sparsh_core::Abbreviation>,
+    history_menu_state: Option<HistoryMenuState>,
 }
 
 impl SparshHighlighter {
     pub fn new(snapshot: Arc<RwLock<ShellUiSnapshot>>, theme: Theme) -> Self {
-        Self { snapshot, theme }
+        Self {
+            snapshot,
+            theme,
+            abbreviations: Vec::new(),
+            history_menu_state: None,
+        }
+    }
+
+    pub fn with_abbreviations(mut self, abbreviations: Vec<sparsh_core::Abbreviation>) -> Self {
+        self.abbreviations = abbreviations;
+        self
+    }
+
+    pub(crate) fn with_history_menu_state(mut self, state: HistoryMenuState) -> Self {
+        self.history_menu_state = Some(state);
+        self
     }
 }
 
 impl Highlighter for SparshHighlighter {
-    fn highlight(&self, line: &str, _cursor: usize) -> StyledText {
+    fn highlight(&self, line: &str, cursor: usize) -> StyledText {
+        if let Some(state) = &self.history_menu_state {
+            state.capture(line, cursor);
+        }
         let mut styled = StyledText::new();
         styled.push((Style::new(), line.to_string()));
         let Ok(snapshot) = self.snapshot.read() else {
@@ -707,6 +747,60 @@ impl Highlighter for SparshHighlighter {
             );
         }
         styled
+    }
+
+    fn should_expand_abbr(&self, line: &str, cursor: usize, _context: AbbrExpandContext) -> bool {
+        if cursor >= line.len() || !line.is_char_boundary(cursor) || looks_like_spar(line) {
+            return false;
+        }
+        let end = line[cursor..]
+            .find(char::is_whitespace)
+            .map_or(line.len(), |offset| cursor + offset);
+        let name = &line[cursor..end];
+        let Some(abbreviation) = self.abbreviations.iter().find(|item| item.name == name) else {
+            return false;
+        };
+        let Ok(snapshot) = self.snapshot.read() else {
+            return false;
+        };
+        let role = scan(line, &snapshot)
+            .into_iter()
+            .find(|span| span.range.start == cursor && span.range.end >= end)
+            .map(|span| span.role);
+        if matches!(
+            role,
+            Some(SemanticRole::QuotedString | SemanticRole::Comment | SemanticRole::DataString)
+        ) {
+            return false;
+        }
+        if let Some(command) = &abbreviation.command {
+            let preceding = scan(line, &snapshot)
+                .into_iter()
+                .filter(|span| {
+                    span.range.end <= cursor
+                        && matches!(
+                            span.role,
+                            SemanticRole::Builtin
+                                | SemanticRole::Alias
+                                | SemanticRole::ExternalCommand
+                                | SemanticRole::UnknownCommand
+                        )
+                })
+                .last();
+            return role.is_some() && preceding.is_some_and(|span| &line[span.range] == command);
+        }
+        if abbreviation.anywhere {
+            return role.is_some();
+        }
+        matches!(
+            role,
+            Some(
+                SemanticRole::Builtin
+                    | SemanticRole::Alias
+                    | SemanticRole::ExternalCommand
+                    | SemanticRole::UnknownCommand
+            )
+        )
     }
 }
 
@@ -727,6 +821,43 @@ mod tests {
             .iter()
             .map(|span| (span.range.clone(), span.role))
             .collect()
+    }
+
+    #[test]
+    fn abbreviation_expands_only_at_command_positions_unless_anywhere() {
+        let snapshot = Arc::new(RwLock::new(ShellSession::new().ui_snapshot()));
+        let command = sparsh_core::Abbreviation {
+            name: "gs".into(),
+            expansion: "git status".into(),
+            anywhere: false,
+            command: None,
+        };
+        let highlighter = SparshHighlighter::new(Arc::clone(&snapshot), Theme::plain())
+            .with_abbreviations(vec![command.clone()]);
+        let context = reedline::AbbrExpandContext::WordAbbreviation;
+        assert!(highlighter.should_expand_abbr("gs", 0, context));
+        assert!(highlighter.should_expand_abbr("gs ", 0, context));
+        assert!(highlighter.should_expand_abbr("echo ok | gs", 10, context));
+        assert!(!highlighter.should_expand_abbr("echo gs", 5, context));
+        assert!(!highlighter.should_expand_abbr("echo \"gs\"", 6, context));
+        assert!(!highlighter.should_expand_abbr("// gs", 3, context));
+        let anywhere = SparshHighlighter::new(snapshot, Theme::plain()).with_abbreviations(vec![
+            sparsh_core::Abbreviation {
+                anywhere: true,
+                ..command
+            },
+        ]);
+        assert!(anywhere.should_expand_abbr("echo gs", 5, context));
+        let specific = SparshHighlighter::new(Arc::clone(&anywhere.snapshot), Theme::plain())
+            .with_abbreviations(vec![sparsh_core::Abbreviation {
+                name: "co".into(),
+                expansion: "checkout".into(),
+                anywhere: true,
+                command: Some("git".into()),
+            }]);
+        assert!(specific.should_expand_abbr("git co", 4, context));
+        assert!(!specific.should_expand_abbr("echo co", 5, context));
+        assert!(!specific.should_expand_abbr("git x | echo co", 13, context));
     }
 
     #[test]
@@ -773,10 +904,8 @@ mod tests {
         ] {
             let spans = scan(input, &snapshot);
             assert!(
-                spans
-                    .iter()
-                    .any(|span| &input[span.range.clone()] == word
-                        && span.role == SemanticRole::SparSyntax),
+                spans.iter().any(|span| &input[span.range.clone()] == word
+                    && span.role == SemanticRole::SparSyntax),
                 "{input}: {:?}",
                 roles(&spans)
             );
@@ -845,8 +974,14 @@ mod tests {
         let spans = scan(source, &snapshot);
         assert_eq!(spans[0].range, 0..1);
         assert_eq!(spans[0].role, SemanticRole::SparSyntax);
-        assert_eq!(role_of(source, "ls", &snapshot), Some(SemanticRole::Builtin));
-        assert_eq!(role_of(source, "-la", &snapshot), Some(SemanticRole::Option));
+        assert_eq!(
+            role_of(source, "ls", &snapshot),
+            Some(SemanticRole::Builtin)
+        );
+        assert_eq!(
+            role_of(source, "-la", &snapshot),
+            Some(SemanticRole::Option)
+        );
         let spans = scan("~/bin/tool", &snapshot);
         assert_ne!(spans[0].role, SemanticRole::SparSyntax);
     }
@@ -856,8 +991,14 @@ mod tests {
         let snapshot = ShellSession::new().ui_snapshot();
         let source = "~ git status";
         let spans = scan(source, &snapshot);
-        assert_eq!((spans[0].range.clone(), spans[0].role), (0..1, SemanticRole::SparSyntax));
-        assert_eq!(role_of(source, "git", &snapshot), Some(SemanticRole::ExternalCommand));
+        assert_eq!(
+            (spans[0].range.clone(), spans[0].role),
+            (0..1, SemanticRole::SparSyntax)
+        );
+        assert_eq!(
+            role_of(source, "git", &snapshot),
+            Some(SemanticRole::ExternalCommand)
+        );
         for lone in ["~", "~\n", "~\nls"] {
             let spans = scan(lone, &snapshot);
             assert!(
@@ -867,7 +1008,9 @@ mod tests {
             );
         }
         let spans = scan("~", &snapshot);
-        assert!(spans.iter().all(|span| span.role != SemanticRole::SparSyntax));
+        assert!(spans
+            .iter()
+            .all(|span| span.role != SemanticRole::SparSyntax));
     }
 
     #[test]
@@ -1098,30 +1241,66 @@ mod tests {
     fn spar_lines_use_the_lexer_for_numbers_types_and_comments() {
         let snapshot = ShellSession::new().ui_snapshot();
         let input = "var count: int = 42; // note";
-        assert_eq!(word_role(input, &snapshot, "var"), Some(SemanticRole::SparSyntax));
-        assert_eq!(word_role(input, &snapshot, "int"), Some(SemanticRole::TypeName));
-        assert_eq!(word_role(input, &snapshot, "42"), Some(SemanticRole::DataNumber));
-        assert_eq!(word_role(input, &snapshot, "// note"), Some(SemanticRole::Comment));
-        assert_eq!(word_role(input, &snapshot, "count"), Some(SemanticRole::Argument));
+        assert_eq!(
+            word_role(input, &snapshot, "var"),
+            Some(SemanticRole::SparSyntax)
+        );
+        assert_eq!(
+            word_role(input, &snapshot, "int"),
+            Some(SemanticRole::TypeName)
+        );
+        assert_eq!(
+            word_role(input, &snapshot, "42"),
+            Some(SemanticRole::DataNumber)
+        );
+        assert_eq!(
+            word_role(input, &snapshot, "// note"),
+            Some(SemanticRole::Comment)
+        );
+        assert_eq!(
+            word_role(input, &snapshot, "count"),
+            Some(SemanticRole::Argument)
+        );
     }
 
     #[test]
     fn spar_types_booleans_and_null_get_their_roles() {
         let snapshot = ShellSession::new().ui_snapshot();
         let input = "var flags: List<bool> = [true, false, null];";
-        assert_eq!(word_role(input, &snapshot, "List"), Some(SemanticRole::TypeName));
-        assert_eq!(word_role(input, &snapshot, "bool"), Some(SemanticRole::TypeName));
-        assert_eq!(word_role(input, &snapshot, "true"), Some(SemanticRole::DataBool));
-        assert_eq!(word_role(input, &snapshot, "false"), Some(SemanticRole::DataBool));
-        assert_eq!(word_role(input, &snapshot, "null"), Some(SemanticRole::DataNull));
+        assert_eq!(
+            word_role(input, &snapshot, "List"),
+            Some(SemanticRole::TypeName)
+        );
+        assert_eq!(
+            word_role(input, &snapshot, "bool"),
+            Some(SemanticRole::TypeName)
+        );
+        assert_eq!(
+            word_role(input, &snapshot, "true"),
+            Some(SemanticRole::DataBool)
+        );
+        assert_eq!(
+            word_role(input, &snapshot, "false"),
+            Some(SemanticRole::DataBool)
+        );
+        assert_eq!(
+            word_role(input, &snapshot, "null"),
+            Some(SemanticRole::DataNull)
+        );
     }
 
     #[test]
     fn string_interpolation_highlights_the_expression_inside() {
         let snapshot = ShellSession::new().ui_snapshot();
         let input = "var s: str = \"n=${1 + 2}!\";";
-        assert_eq!(word_role(input, &snapshot, "1"), Some(SemanticRole::DataNumber));
-        assert_eq!(word_role(input, &snapshot, "2"), Some(SemanticRole::DataNumber));
+        assert_eq!(
+            word_role(input, &snapshot, "1"),
+            Some(SemanticRole::DataNumber)
+        );
+        assert_eq!(
+            word_role(input, &snapshot, "2"),
+            Some(SemanticRole::DataNumber)
+        );
         let fragment = input.find("n=").unwrap();
         let spans = scan(input, &snapshot);
         assert!(
@@ -1141,9 +1320,18 @@ mod tests {
             .unwrap();
         let snapshot = session.ui_snapshot();
         let input = "add(a: 1, b: 2)";
-        assert_eq!(word_role(input, &snapshot, "add"), Some(SemanticRole::Function));
-        assert_eq!(word_role(input, &snapshot, "a"), Some(SemanticRole::Parameter));
-        assert_eq!(word_role(input, &snapshot, "1"), Some(SemanticRole::DataNumber));
+        assert_eq!(
+            word_role(input, &snapshot, "add"),
+            Some(SemanticRole::Function)
+        );
+        assert_eq!(
+            word_role(input, &snapshot, "a"),
+            Some(SemanticRole::Parameter)
+        );
+        assert_eq!(
+            word_role(input, &snapshot, "1"),
+            Some(SemanticRole::DataNumber)
+        );
     }
 
     #[test]
@@ -1152,7 +1340,10 @@ mod tests {
         let input = "var s: str = \"abc";
         let spans = scan(input, &snapshot);
         assert!(!spans.is_empty());
-        assert_eq!(word_role(input, &snapshot, "var"), Some(SemanticRole::SparSyntax));
+        assert_eq!(
+            word_role(input, &snapshot, "var"),
+            Some(SemanticRole::SparSyntax)
+        );
     }
 
     #[test]
@@ -1193,18 +1384,32 @@ mod tests {
     #[test]
     fn pipeline_stages_and_formats_are_colored_after_a_call() {
         let mut session = ShellSession::new();
-        session.submit_spar("async fn dadJokes(limit: int = 5) -> List<int> { return []; };").unwrap();
+        session
+            .submit_spar("async fn dadJokes(limit: int = 5) -> List<int> { return []; };")
+            .unwrap();
         let snapshot = session.ui_snapshot();
         let role_of = |line: &str, word: &str| {
             let spans = scan(line, &snapshot);
             let start = line.find(word).unwrap();
-            spans.into_iter().find(|s| s.range.start == start).map(|s| s.role)
+            spans
+                .into_iter()
+                .find(|s| s.range.start == start)
+                .map(|s| s.role)
         };
         let piped = "await dadJokes(limit: 4) |> select(fields: [\"joke\"])";
         assert_eq!(role_of(piped, "select"), Some(SemanticRole::Function));
-        assert_eq!(role_of("dadJokes(limit: 4) | from json", "from"), Some(SemanticRole::SparSyntax));
-        assert_eq!(role_of("dadJokes(limit: 4) | from json", "json"), Some(SemanticRole::Builtin));
+        assert_eq!(
+            role_of("dadJokes(limit: 4) | from json", "from"),
+            Some(SemanticRole::SparSyntax)
+        );
+        assert_eq!(
+            role_of("dadJokes(limit: 4) | from json", "json"),
+            Some(SemanticRole::Builtin)
+        );
         // Half-typed: the call keeps its colors.
-        assert_eq!(role_of("await dadJokes(limit: 4, term: \"so", "dadJokes"), Some(SemanticRole::Function));
+        assert_eq!(
+            role_of("await dadJokes(limit: 4, term: \"so", "dadJokes"),
+            Some(SemanticRole::Function)
+        );
     }
 }

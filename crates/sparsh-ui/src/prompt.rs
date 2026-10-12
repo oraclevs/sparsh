@@ -184,6 +184,7 @@ impl PromptState {
             left: first_line,
             right: String::new(),
             indicator: prompt_indicator(theme),
+            continuation: "· ".into(),
         }
     }
 
@@ -437,6 +438,29 @@ pub struct SparshPrompt {
     left: String,
     right: String,
     indicator: String,
+    continuation: String,
+}
+
+impl From<crate::native_prompt::Rendered> for SparshPrompt {
+    fn from(value: crate::native_prompt::Rendered) -> Self {
+        Self {
+            left: value.left,
+            right: value.right,
+            indicator: String::new(),
+            continuation: value.continuation,
+        }
+    }
+}
+
+impl SparshPrompt {
+    pub(crate) fn native(value: crate::native_prompt::Rendered, indicator: String) -> Self {
+        Self {
+            left: value.left,
+            right: value.right,
+            indicator,
+            continuation: value.continuation,
+        }
+    }
 }
 
 impl Prompt for SparshPrompt {
@@ -453,7 +477,7 @@ impl Prompt for SparshPrompt {
     }
 
     fn render_prompt_multiline_indicator(&self) -> Cow<'_, str> {
-        Cow::Borrowed("· ")
+        Cow::Borrowed(&self.continuation)
     }
 
     fn render_prompt_history_search_indicator(
