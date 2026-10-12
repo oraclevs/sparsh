@@ -28,6 +28,8 @@ import tempfile
 import time
 from pathlib import Path
 
+from safe_home import disposable_home, refuse_real_home
+
 GLYPH = "❯".encode()
 PRINTABLE = b"~"
 DURATION = re.compile(rb"(\w+)=([0-9.]+)(ns|\xc2\xb5s|ms|s)")
@@ -122,6 +124,41 @@ def measure(shell, command):
     }
 
 
+def tab_sample(shell, text, expect):
+    """Types `text`, presses Tab and times until `expect` is on screen; then clears the line."""
+    os.write(shell.fd, text.encode())
+    # A human types, then presses Tab: let the echo settle so keystrokes are not read as one paste burst.
+    time.sleep(0.25)
+    while select.select([shell.fd], [], [], 0.05)[0]:
+        os.read(shell.fd, 65536)
+    shell.pending = b""
+    sent = time.perf_counter()
+    os.write(shell.fd, b"\t")
+    _, seen = shell.read_until(lambda b: expect.encode() in b, timeout=5)
+    os.write(shell.fd, b"\x1b")  # Escape closes the menu
+    time.sleep(0.05)
+    os.write(shell.fd, b"\x15")  # Ctrl-U clears the line
+    time.sleep(0.05)
+    shell.pending = b""
+    return (seen - sent) * 1000
+
+
+def run_tab_bench(shell, repo, runs):
+    """First and warm Tab for a static man-page spec, a subprocess provider and a path."""
+    os.write(shell.fd, f"cd {repo}\r".encode())
+    wait_prompt(shell)
+    rows = {}
+    for label, text, expect in [
+        ("tab: man-page options", "cargo build --rel", "--release"),
+        ("tab: git refs (subprocess)", "git checkout mai", "main"),
+        ("tab: subcommand list", "git remote sh", "show"),
+        ("tab: directory", "cd ", "/"),
+    ]:
+        samples = [tab_sample(shell, text, expect) for _ in range(runs + 1)]
+        rows[label] = (samples[0], samples[1:])
+    return rows
+
+
 def run(binary, home, runs, repo):
     shell = Shell(binary, home, repo.parent)
     boot_buffer, _, boot_echo = wait_prompt(shell)
@@ -140,11 +177,12 @@ def run(binary, home, runs, repo):
             for command in commands:
                 samples.append(measure(shell, command))
         results[label] = samples
+    tabs = run_tab_bench(shell, repo, runs)
     shell.close()
-    return startup_ms, results
+    return startup_ms, results, tabs
 
 
-def report(startup_ms, results):
+def report(startup_ms, results, tabs=None):
     print(f"startup to first input-ready: {startup_ms:.0f} ms")
     columns = ["submit_to_output", "execute", "prompt_build", "detector_wait", "redraw", "input_ready"]
     print(f"{'scenario':<20}" + "".join(f"{c:>20}" for c in columns))
@@ -155,14 +193,17 @@ def report(startup_ms, results):
             values = [s[column] for s in samples if s[column] is not None]
             cells.append(f"{statistics.median(values):8.1f} / {percentile(values, 95):7.1f}" if values else "n/a")
         print(f"{label:<20}" + "".join(f"{c:>20}" for c in cells))
+    for label, (first, warm) in (tabs or {}).items():
+        print(f"{label:<30} first {first:7.1f} ms   warm median {statistics.median(warm):6.1f} / p95 {percentile(warm, 95):6.1f} ms")
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--bin", default=shutil.which("sparsh") or "sparsh")
-    parser.add_argument("--home", default=os.path.expanduser("~"))
+    parser.add_argument("--home", default=None, help="disposable HOME; default: a temp copy of ~/.sparsh without caches")
     parser.add_argument("--runs", type=int, default=20)
     args = parser.parse_args()
+    args.home = refuse_real_home(args.home) if args.home else disposable_home()
     work = Path(tempfile.mkdtemp(prefix="sparsh-bench-"))
     repo = work / "repo"
     repo.mkdir()
