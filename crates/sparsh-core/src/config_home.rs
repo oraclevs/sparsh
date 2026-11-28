@@ -1,6 +1,6 @@
 //! The `~/.sparsh` directory as a Spar package: layout, one-time migration
 //! from the old flat layout, fresh-install seeding, and the package locator
-//! used for `import pkg`.
+//! used for `use pkg`.
 
 use std::path::{Path, PathBuf};
 
@@ -288,7 +288,7 @@ mod tests {
             &root.join("functions.spar"),
             "function f() -> int { return 1; };\n",
         );
-        write(&root.join("sparsh-types.spar"), "// types\n");
+        write(&root.join("sparsh_types.spar"), "// types\n");
         write(&root.join("lib/util.spar"), "var u: int = 2;\n");
         write(&root.join("notes.txt"), "keep me\n");
         write(&root.join(".hidden"), "dot\n");
@@ -308,7 +308,7 @@ mod tests {
             "var a: int = 1;\n"
         );
         assert!(root.join("src/functions.spar").is_file());
-        assert!(root.join("src/sparsh-types.spar").is_file());
+        assert!(root.join("src/sparsh_types.spar").is_file());
         assert!(
             root.join("src/lib/util.spar").is_file(),
             "directories holding .spar files move too"
@@ -317,7 +317,7 @@ mod tests {
         assert!(root.join(".hidden").is_file(), "dotfiles stay");
         assert!(!root.join("sparsh.spar").exists());
 
-        let manifest_path = root.join("spar.package.spar");
+        let manifest_path = root.join("SparManifest.spar");
         let manifest = spar::package::PackageManifest::parse(
             &fs::read_to_string(&manifest_path).unwrap(),
             &manifest_path,
@@ -325,7 +325,7 @@ mod tests {
         .unwrap();
         assert_eq!(manifest.name, "sparsh-config");
         assert_eq!(manifest.kind.as_str(), "config");
-        assert!(root.join("spar.package.lock.spar").is_file());
+        assert!(root.join("SparLock.spar").is_file());
     }
 
     #[test]
@@ -346,7 +346,7 @@ mod tests {
             "keep me\n"
         );
         assert!(
-            !backup.join("spar.package.spar").exists(),
+            !backup.join("SparManifest.spar").exists(),
             "backup predates the manifest"
         );
     }
@@ -375,7 +375,7 @@ mod tests {
         );
         let root = home.path().join(".sparsh");
         assert!(root.join("sparsh.spar").is_file());
-        assert!(!root.join("spar.package.spar").exists());
+        assert!(!root.join("SparManifest.spar").exists());
         assert_eq!(entry_for_home(home.path()), root.join("sparsh.spar"));
     }
 
@@ -385,8 +385,8 @@ mod tests {
         let outcome = prepare(home.path(), &test_store(home.path())).unwrap();
         assert_eq!(outcome, Prepared::Seeded);
         let root = home.path().join(".sparsh");
-        assert!(root.join("spar.package.spar").is_file());
-        assert!(root.join("spar.package.lock.spar").is_file());
+        assert!(root.join("SparManifest.spar").is_file());
+        assert!(root.join("SparLock.spar").is_file());
         assert!(fs::read_to_string(root.join("src/config.spar"))
             .unwrap()
             .contains("pkg add"));
@@ -424,7 +424,7 @@ mod tests {
             "var a: int = 1;\n"
         );
         assert!(root.join("functions.spar").is_file());
-        assert!(!root.join("spar.package.spar").exists());
+        assert!(!root.join("SparManifest.spar").exists());
         assert!(
             home.path().join(".sparsh.failed-migration").exists(),
             "failed tree kept aside"
@@ -449,12 +449,12 @@ mod tests {
         prepare(home.path(), &store).unwrap();
         let root = home.path().join(".sparsh");
         fs::write(
-            root.join("spar.package.lock.spar"),
+            root.join("SparLock.spar"),
             "this is not a lockfile {{{",
         )
         .unwrap();
         let message = locator_for(&root, &store).expect_err("malformed lock is an error");
-        assert!(message.contains("spar.package.lock.spar"), "{message}");
+        assert!(message.contains("SparLock.spar"), "{message}");
         assert!(message.contains("pkg install"), "{message}");
     }
 }

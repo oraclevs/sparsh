@@ -272,7 +272,7 @@ fn compiled_source_inputs(root: &Path) -> Result<Vec<PathBuf>, String> {
     }
     let mut files = Vec::new();
     collect(&root.join("src"), &mut files)?;
-    let lock = root.join("spar.package.lock.spar");
+    let lock = root.join("SparLock.spar");
     if lock.is_file() {
         let manifest = spar::package::Lockfile::read(&lock)
             .map_err(|error| format!("{}: {error}", lock.display()))?;
@@ -303,6 +303,10 @@ struct BaseSession {
 pub struct ShellSession {
     spar: spar::Session,
     compiled_config_program: Option<std::sync::Arc<spar::CompiledProgram>>,
+    /// Length of the committed source the cached program was built from; a longer one means functions changed since.
+    compiled_config_source_len: usize,
+    /// True only while the start-up load runs: a missing compiled config is then reported, never compiled.
+    startup_load: bool,
     compiled_config_value: Option<spar::Value>,
     config_cache_status: String,
     builtins: BuiltinRegistry,
@@ -382,6 +386,8 @@ impl ShellSession {
         Ok(Self {
             spar: spar::Engine::default().session(),
             compiled_config_program: None,
+            compiled_config_source_len: 0,
+            startup_load: false,
             compiled_config_value: None,
             config_cache_status: "not loaded".into(),
             builtins: BuiltinRegistry::new(),
@@ -1284,8 +1290,6 @@ impl ShellSession {
             message: format!("source: {}: {error}", path.display()),
             status: 1,
         })?;
-        let base = path.parent().unwrap_or_else(|| Path::new("."));
-        let source = rebase_relative_imports(&source, base);
         let cwd = self.services.directories.current().to_path_buf();
         let environment = self.services.environment.snapshot();
         let before = self.spar.committed_source().to_string();
@@ -1660,7 +1664,12 @@ impl ShellSession {
                 failed.reason,
                 failed.phase
             )))),
-            None => self.reload_config(),
+            None => {
+                self.startup_load = true;
+                let loaded = self.reload_config();
+                self.startup_load = false;
+                loaded
+            }
         };
         report.notices.extend(self.take_config_notices());
         if let Err(error) = result {
@@ -1683,7 +1692,7 @@ impl ShellSession {
     fn load_fingerprint(&self, root: &Path) -> String {
         let mut inputs = compiled_source_inputs(root).unwrap_or_default();
         inputs.extend(crate::config::config_path(&self.services.environment));
-        for name in ["spar.package.spar", "spar.package.lock.spar"] {
+        for name in ["SparManifest.spar", "SparLock.spar"] {
             inputs.push(root.join(name));
         }
         crate::recovery::fingerprint(root, &inputs)
@@ -2134,6 +2143,17 @@ impl ShellSession {
                     Err(error) => self.config_notices.push(format!("compiled config unavailable: {error}")),
                 }
             }
+            // Interactive start-up never compiles: the shell must be ready at once (scripts and `-c` still compile). A missing or stale compiled config
+            // falls back to defaults with a notice; `reload` compiles and publishes it.
+            if self.startup_load && self.mode == SessionMode::InteractiveTty && !explicit && !self.in_config_worker && self.forced_generation.is_none()
+                && path.as_deref().is_some_and(Path::is_file)
+            {
+                return Err(ShellError::Config(crate::ConfigLoadError::Invalid(
+                    "configuration is not compiled yet (or its sources changed): run `reload` to compile it; \
+                     the first compile can take up to a minute, later starts load the cache in milliseconds"
+                        .into(),
+                )));
+            }
             if let Some(seq) = self.forced_generation {
                 return Err(ShellError::Config(crate::ConfigLoadError::Invalid(format!(
                     "retained generation {seq} cannot be restored"
@@ -2190,7 +2210,7 @@ impl ShellSession {
                     Ok(artifacts) => {
                         let mut dependencies = program.source_dependencies();
                         if let Some(path) = crate::config::config_path(&self.services.environment) { dependencies.push(path); }
-                        for name in ["spar.package.spar", "spar.package.lock.spar"] {
+                        for name in ["SparManifest.spar", "SparLock.spar"] {
                             let path = root.join(name);
                             if path.is_file() { dependencies.push(path); }
                         }
@@ -2252,6 +2272,7 @@ impl ShellSession {
             }
         }
         self.spar = session;
+        self.compiled_config_source_len = self.spar.committed_source().len();
         self.compiled_config_program = program;
         self.compiled_config_value = value;
         self.config_cache_status = cache_status;
@@ -2284,10 +2305,15 @@ impl ShellSession {
     fn run_shell_result_call(&mut self, call: &str) -> Result<ShellResult, ShellError> {
         let cwd = self.services.directories.current().to_path_buf();
         let environment = self.services.environment.snapshot();
-        let evaluated = self
-            .spar
-            .eval_call_runtime_with_context(call, &cwd, &environment)
-            .map_err(|errors| ShellError::from_spar(errors, call));
+        // The cached program already holds every config function: running from it skips recompiling the whole
+        // config (and every package it imports) on each start-up hook or config function call.
+        let evaluated = match &self.compiled_config_program {
+            Some(program) if self.spar.committed_source().len() == self.compiled_config_source_len => {
+                self.spar.eval_call_runtime_with_program(program, call, &cwd, &environment)
+            }
+            _ => self.spar.eval_call_runtime_with_context(call, &cwd, &environment),
+        }
+        .map_err(|errors| ShellError::from_spar(errors, call));
         // Builtins the function called (`path append`, `export`, ...) ran as
         // no-ops inside Spar; apply them now, in order, in this session.
         let deferred = self.run_deferred_builtins();
@@ -2993,50 +3019,6 @@ fn is_redeclaration(error: &spar::SparError) -> bool {
         || text.contains("already declared")
 }
 
-fn rebase_relative_imports(source: &str, base: &Path) -> String {
-    let mut output = String::with_capacity(source.len());
-    let mut cursor = 0usize;
-    while cursor < source.len() {
-        let Some(relative) = source[cursor..].find("import") else {
-            output.push_str(&source[cursor..]);
-            break;
-        };
-        let start = cursor + relative;
-        output.push_str(&source[cursor..start]);
-        let statement_end = source[start..]
-            .find(';')
-            .map(|offset| start + offset + 1)
-            .unwrap_or(source.len());
-        let statement = &source[start..statement_end];
-        output.push_str(&rebase_import_statement(statement, base));
-        cursor = statement_end;
-    }
-    output
-}
-
-fn rebase_import_statement(statement: &str, base: &Path) -> String {
-    if statement.starts_with("import pkg ") {
-        return statement.to_string();
-    }
-    let Some(end_quote) = statement.rfind('"') else {
-        return statement.to_string();
-    };
-    let Some(start_quote) = statement[..end_quote].rfind('"') else {
-        return statement.to_string();
-    };
-    let raw = &statement[start_quote + 1..end_quote];
-    if !(raw.starts_with("./") || raw.starts_with("../")) {
-        return statement.to_string();
-    }
-    let absolute = base.join(raw);
-    format!(
-        "{}{}{}",
-        &statement[..start_quote + 1],
-        absolute.to_string_lossy(),
-        &statement[end_quote..]
-    )
-}
-
 fn append_fragment(target: &mut String, fragment: &str) {
     if fragment.trim().is_empty() {
         return;
@@ -3263,8 +3245,8 @@ mod tests {
         let source_dir = home.path().join(".sparsh/src");
         std::fs::create_dir_all(&source_dir).unwrap();
         std::fs::write(
-            source_dir.join("sparsh-types.spar"),
-            include_str!("../../../examples/sparsh-types.spar"),
+            source_dir.join("sparsh_types.spar"),
+            include_str!("../../../examples/sparsh_types.spar"),
         )
         .unwrap();
         std::fs::create_dir_all(source_dir.join(".generated")).unwrap();
@@ -3291,8 +3273,8 @@ mod tests {
         let source_dir = home.path().join(".sparsh/src");
         std::fs::create_dir_all(&source_dir).unwrap();
         std::fs::write(
-            source_dir.join("sparsh-types.spar"),
-            include_str!("../../../examples/sparsh-types.spar"),
+            source_dir.join("sparsh_types.spar"),
+            include_str!("../../../examples/sparsh_types.spar"),
         )
         .unwrap();
         std::fs::create_dir_all(source_dir.join(".generated")).unwrap();
@@ -3447,6 +3429,7 @@ mod tests {
 
     #[test]
     fn startup_function_is_the_single_startup_hook_and_runs_in_the_live_session() {
+        let _lock = PROCESS_STATE.lock().unwrap();
         let _cwd = CwdGuard::capture();
         let directory = tempfile::tempdir().unwrap();
         let mut session = ShellSession::new();
@@ -3466,6 +3449,7 @@ mod tests {
 
     #[test]
     fn ordinary_commands_never_reload_compiled_config_or_rerun_startup() {
+        let _lock = PROCESS_STATE.lock().unwrap();
         let _cwd = CwdGuard::capture();
         let mut session = ShellSession::new();
         session.submit_spar("var starts: int = 0; function startup() -> __shell { return __shell { true; }; };").unwrap();
@@ -3552,7 +3536,7 @@ mod tests {
     fn spar_variables_persist_and_bare_lookup_returns_the_typed_value() {
         let mut session = ShellSession::new();
         assert!(matches!(
-            session.submit("var project: str = \"spar\";").unwrap(),
+            session.submit("var project: string = \"spar\";").unwrap(),
             ShellResult::Empty
         ));
         let ShellResult::Value(value) = session.submit("project").unwrap() else {
@@ -3568,7 +3552,7 @@ mod tests {
         let mut session = ShellSession::new();
         session
             .submit(&format!(
-                "var payload: str = \"touch {}\";",
+                "var payload: string = \"touch {}\";",
                 target.display()
             ))
             .unwrap();
@@ -3604,6 +3588,7 @@ mod tests {
 
     #[test]
     fn exit_uses_the_previous_status_when_no_status_is_given() {
+        let _lock = PROCESS_STATE.lock().unwrap();
         let mut session = ShellSession::new();
         let ShellResult::Process(outcome) = session.submit("false").unwrap() else {
             panic!("expected a process outcome");
@@ -3702,7 +3687,7 @@ mod tests {
             home.path().join(".sparsh/sparsh.spar"),
             format!(
                 "{}\nstruct Config {{\n    aliases: Option<List<SparshAlias>> = some(value: [SparshAlias(name: \"gs\", command: [\"git\", \"status\"])]);\n    prompt: Option<SparshPrompt> = some(value: SparshPrompt(settings: SparshPromptSettings(right: some(value: SparshPromptRight(slot1: some(value: SparshPromptSlot(text: \"{{cpu}}\")), slot2: some(value: SparshPromptSlot(text: \"{{cpuu}}\")))))));\n}};\n",
-                include_str!("../../../examples/sparsh-types.spar")
+                include_str!("../../../examples/sparsh_types.spar")
             ),
         )
         .unwrap();
@@ -3744,7 +3729,7 @@ mod tests {
             home.path().join(".sparsh/sparsh.spar"),
             format!(
                 "{}\nstruct Config {{\n    keybindings: Option<List<SparshKeybinding>> = some(value: [SparshKeybinding(key: \"ctrl+l\", action: \"clearScreen\")]);\n}};\n",
-                include_str!("../../../examples/sparsh-types.spar")
+                include_str!("../../../examples/sparsh_types.spar")
             ),
         )
         .unwrap();
@@ -4008,13 +3993,14 @@ mod tests {
 
     #[test]
     fn errors_in_imported_functions_name_the_imported_file_and_trace() {
+        let _lock = PROCESS_STATE.lock().unwrap();
         let directory = tempfile::tempdir().unwrap();
+        let _cwd = CwdGuard::capture();
+        std::env::set_current_dir(directory.path()).unwrap();
         let lib = directory.path().join("lib.spar");
         std::fs::write(&lib, "fn boom(x: int) -> int {\n    return 10 / x;\n};\n").unwrap();
         let mut session = ShellSession::new();
-        session
-            .submit(&format!("import {{ boom }} from \"{}\";", lib.display()))
-            .unwrap();
+        session.submit("use mod lib::{boom};").unwrap();
         let error = session.submit("boom(x: 0)").unwrap_err();
         let errors = match error {
             super::ShellError::Spar(errors) => errors,
@@ -4032,17 +4018,18 @@ mod tests {
 
     #[test]
     fn missing_program_in_an_imported_function_names_the_program_and_its_line() {
+        let _lock = PROCESS_STATE.lock().unwrap();
         let directory = tempfile::tempdir().unwrap();
+        let _cwd = CwdGuard::capture();
+        std::env::set_current_dir(directory.path()).unwrap();
         let lib = directory.path().join("lib.spar");
         std::fs::write(
             &lib,
-            "fn badcmd() -> ShellResult<str, str> {\n    nonexistent_cmd_zzz --flag;\n    return ok(value: \"x\");\n};\n",
+            "fn badcmd() -> ShellResult<string, string> {\n    nonexistent_cmd_zzz --flag;\n    return ok(value: \"x\");\n};\n",
         )
         .unwrap();
         let mut session = ShellSession::new();
-        session
-            .submit(&format!("import {{ badcmd }} from \"{}\";", lib.display()))
-            .unwrap();
+        session.submit("use mod lib::{badcmd};").unwrap();
         let error = session.submit("badcmd()").unwrap_err();
         let errors = match error {
             super::ShellError::Spar(errors) => errors,
@@ -4169,7 +4156,7 @@ mod tests {
         std::fs::write(&image, b"image").unwrap();
         let mut session = ShellSession::new();
         session.submit(&format!(
-            "var img: str = $(find {} -type f \\( -iname '*.jpg' -o -iname '*.png' \\) | head -n1);",
+            "var img: string = $(find {} -type f \\( -iname '*.jpg' -o -iname '*.png' \\) | head -n1);",
             directory.path().display()
         )).unwrap();
         session
@@ -4187,9 +4174,9 @@ mod tests {
         let output = directory.path().join("profile.txt");
         let mut session = ShellSession::try_new_interactive().unwrap();
         session
-            .submit("struct Data { name: str = \"OCC\"; age: int = 33; };")
+            .submit("struct Data { name: string = \"OCC\"; age: int = 33; };")
             .unwrap();
-        session.submit("fn getProfile() -> ShellResult<Data, str> {\n    echo preparing;\n    echo ready;\n    return ok(value: Data());\n};").unwrap();
+        session.submit("fn getProfile() -> ShellResult<Data, string> {\n    echo preparing;\n    echo ready;\n    return ok(value: Data());\n};").unwrap();
         let result = session.submit("getProfile() | from json").unwrap();
         let ShellResult::Structured(value) = result else {
             panic!("expected structured result");
@@ -4209,7 +4196,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let side_effect = directory.path().join("side.txt");
         let mut session = ShellSession::new();
-        session.submit("fn emit(path: str) -> ShellResult<str, str> {\n echo side > \"${path}\";\n return ok(value: \"payload\");\n};").unwrap();
+        session.submit("fn emit(path: string) -> ShellResult<string, string> {\n echo side > \"${path}\";\n return ok(value: \"payload\");\n};").unwrap();
         let result = session
             .submit(&format!("emit(path: \"{}\")", side_effect.display()))
             .unwrap();
@@ -4222,14 +4209,14 @@ mod tests {
     fn shell_result_quiet_ok_prints_nothing_and_err_keeps_exit_code() {
         let mut session = ShellSession::new();
         session
-            .submit("fn loud() -> ShellResult<int, str> { return ok(value: 5); };")
+            .submit("fn loud() -> ShellResult<int, string> { return ok(value: 5); };")
             .unwrap();
         session
-            .submit("fn quiet() -> ShellResult<int, str> { return ok(value: 5, quiet: true); };")
+            .submit("fn quiet() -> ShellResult<int, string> { return ok(value: 5, quiet: true); };")
             .unwrap();
         session
             .submit(
-                "fn bad() -> ShellResult<int, str> { return err(error: \"boom\", exitCode: 7); };",
+                "fn bad() -> ShellResult<int, string> { return err(error: \"boom\", exitCode: 7); };",
             )
             .unwrap();
         assert_eq!(builtin_stdout(session.submit("loud()").unwrap()), "5\n");
@@ -4379,7 +4366,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let mut session = session_with_home(home.path());
         session
-            .submit_spar("import pkg { get as gFetch } from \"std/http\";")
+            .submit_spar("use pkg std::http::{ get as gFetch };")
             .unwrap();
         let source = session.repo_source();
         assert!(
@@ -4406,7 +4393,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let mut session = session_with_home(home.path());
         session
-            .submit_spar("struct DadJoke { id: str = \"\"; };")
+            .submit_spar("struct DadJoke { id: string = \"\"; };")
             .unwrap();
         let source = session.repo_source();
         session.set_repo_editing(true);
@@ -4424,14 +4411,14 @@ mod tests {
     fn result_values_show_their_content_and_ok_pretty_is_a_table() {
         let mut session = ShellSession::try_new_interactive().unwrap();
         session
-            .submit_spar("fn wrapped() -> Result<int, str> { return ok(value: 7); };")
+            .submit_spar("fn wrapped() -> Result<int, string> { return ok(value: 7); };")
             .unwrap();
         let shown = session.submit("wrapped()").unwrap();
         // No `Ok(7)` wrapper: the value itself.
         assert!(!format!("{shown:?}").contains("Ok("), "{shown:?}");
         session.submit_spar("struct Row { id: int = 1; };").unwrap();
         session
-            .submit_spar("fn rows() -> ShellResult<List<Row>, str> { return ok(value: [Row(), Row(id: 2)], pretty: true); };")
+            .submit_spar("fn rows() -> ShellResult<List<Row>, string> { return ok(value: [Row(), Row(id: 2)], pretty: true); };")
             .unwrap();
         assert!(matches!(
             session.submit("rows()").unwrap(),
@@ -4445,7 +4432,7 @@ mod tests {
         let _cwd = CwdGuard::capture();
         let home = tempfile::tempdir().unwrap();
         let mut session = session_with_home(home.path());
-        let source = "import pkg { get } from \"std/http\";\nstruct J { id: str = \"\"; };\nasync fn jokes(term: str = \"\") -> List<J> {\n    var response = await get(url: \"http://x.invalid/\");\n    return [];\n};\n";
+        let source = "use pkg std::http::{ get };\nstruct J { id: string = \"\"; };\nasync fn jokes(term: string = \"\") -> List<J> {\n    var response = await get(url: \"http://x.invalid/\");\n    return [];\n};\n";
         session.apply_repo_source(source).unwrap();
         assert!(
             session.repo_source().contains("async fn jokes"),
@@ -4459,7 +4446,7 @@ mod tests {
     fn echo_prints_any_value_the_way_print_does() {
         let mut session = ShellSession::new();
         session
-            .submit_spar("struct P { name: str = \"a\"; age: int = 3; };")
+            .submit_spar("struct P { name: string = \"a\"; age: int = 3; };")
             .unwrap();
         session.submit_spar("var l: List<int> = [1, 2];").unwrap();
         session.submit_spar("var p: P = P();").unwrap();
@@ -4499,7 +4486,7 @@ mod tests {
     fn shell_result_error_goes_to_stderr_and_sets_status() {
         let mut session = ShellSession::new();
         session
-            .submit("fn fail() -> ShellResult<str, str> { return err(error: \"no profile\"); };")
+            .submit("fn fail() -> ShellResult<string, string> { return err(error: \"no profile\"); };")
             .unwrap();
         let ShellResult::Builtin(direct) = session.submit("fail()").unwrap() else {
             panic!("expected builtin output");
@@ -4524,10 +4511,10 @@ mod tests {
     fn shell_function_output_decodes_with_json_bridge() {
         let mut session = ShellSession::try_new_interactive().unwrap();
         session
-            .submit("import pkg { stringify } from \"std/json\";")
+            .submit("use pkg std::json::{ stringify };")
             .unwrap();
         session
-            .submit("export struct Data { name: str = \"OCC\"; age: int = 33; };")
+            .submit("export struct Data { name: string = \"OCC\"; age: int = 33; };")
             .unwrap();
         session.submit("fn getProfileJson() -> __shell {\n return __shell {\n echo;\n println(value: stringify(value: Data()));\n };\n};").unwrap();
         let result = session.submit("getProfileJson() | from json").unwrap();
@@ -4552,7 +4539,7 @@ mod tests {
         let output = directory.path().join("result.txt");
         let mut session = ShellSession::new();
         session
-            .submit("export struct Data { name: str = \"OCC\"; age: int = 33; };")
+            .submit("export struct Data { name: string = \"OCC\"; age: int = 33; };")
             .unwrap();
         session.submit("fn getProfile() -> __shell {\n return __shell {\n echo;\n println(value: Data());\n };\n};").unwrap();
         session
@@ -4571,7 +4558,7 @@ mod tests {
             .unwrap();
         session
             .submit(
-                "fn select(path: str) -> __shell { return __shell { grep OCC > \"${path}\"; }; };",
+                "fn select(path: string) -> __shell { return __shell { grep OCC > \"${path}\"; }; };",
             )
             .unwrap();
         session
@@ -4774,6 +4761,7 @@ mod tests {
 
     #[test]
     fn pwd_stdout_can_be_redirected() {
+        let _lock = PROCESS_STATE.lock().unwrap();
         let directory = tempfile::tempdir().unwrap();
         let output = directory.path().join("pwd.txt");
         let mut session = ShellSession::new();
@@ -4840,14 +4828,15 @@ mod tests {
 
     #[test]
     fn mixed_shell_returning_function_executes_locals_and_command_substitution() {
+        let _lock = PROCESS_STATE.lock().unwrap();
         let directory = tempfile::tempdir().unwrap();
         let output = directory.path().join("mixed-shell.txt");
         let mut session = ShellSession::new();
         session
             .submit(
-                r#"function writeMarker(output: str) -> __shell {
+                r#"function writeMarker(output: string) -> __shell {
     return __shell {
-        var value: str = $(printf ready);
+        var value: string = $(printf ready);
         printf "%s" "${value}" > "${output}";
     };
 };"#,
@@ -4861,6 +4850,7 @@ mod tests {
 
     #[test]
     fn mixed_shell_returning_function_executes_for_loop_commands() {
+        let _lock = PROCESS_STATE.lock().unwrap();
         let directory = tempfile::tempdir().unwrap();
         let output = directory.path().join("loop-marker");
         let one = directory.path().join("loop-marker-one");
@@ -4868,9 +4858,9 @@ mod tests {
         let mut session = ShellSession::new();
         session
             .submit(
-                r#"function writeMarkers(output: str) -> __shell {
+                r#"function writeMarkers(output: string) -> __shell {
     return __shell {
-        var values: List<str> = ["one", "two"];
+        var values: List<string> = ["one", "two"];
         for value in values {
             touch "${output}-${value}";
         }
@@ -4996,7 +4986,7 @@ mod tests {
         session.submit("export SPARSH_GREETING=Hello").unwrap();
         session
             .submit_spar(
-                "function greet(name: str, output: str) -> __shell { return __shell { printf \"%s %s\" $SPARSH_GREETING ${name} > ${output}; }; }",
+                "function greet(name: string, output: string) -> __shell { return __shell { printf \"%s %s\" $SPARSH_GREETING ${name} > ${output}; }; }",
             )
             .unwrap();
         session
@@ -5156,18 +5146,21 @@ mod tests {
 
     #[test]
     fn source_spar_file_persists_declarations_and_resolves_relative_imports() {
+        let _lock = PROCESS_STATE.lock().unwrap();
         let directory = tempfile::tempdir().unwrap();
+        let _cwd = CwdGuard::capture();
+        std::env::set_current_dir(directory.path()).unwrap();
         let helper = directory.path().join("helper.spar");
         let sourced = directory.path().join("functions.spar");
         std::fs::write(
             &helper,
-            r#"function suffix(value: str) -> str { return "${value}-ok"; };"#,
+            r#"function suffix(value: string) -> string { return "${value}-ok"; };"#,
         )
         .unwrap();
         std::fs::write(
             &sourced,
-            r#"import "./helper.spar" as helper;
-function greet(name: str) -> str { return helper::suffix(value: name); };"#,
+            r#"use mod self::helper as helper;
+function greet(name: string) -> string { return helper::suffix(value: name); };"#,
         )
         .unwrap();
         let mut session = ShellSession::new();
@@ -5191,7 +5184,7 @@ function greet(name: str) -> str { return helper::suffix(value: name); };"#,
     fn dot_is_an_alias_for_source_in_the_current_spar_session() {
         let directory = tempfile::tempdir().unwrap();
         let sourced = directory.path().join("values.spar");
-        std::fs::write(&sourced, r#"var sourcedValue: str = "loaded";"#).unwrap();
+        std::fs::write(&sourced, r#"var sourcedValue: string = "loaded";"#).unwrap();
         let mut session = ShellSession::new();
 
         session.submit(&format!(". {}", sourced.display())).unwrap();
@@ -5358,6 +5351,7 @@ function greet(name: str) -> str { return helper::suffix(value: name); };"#,
 
     #[test]
     fn executable_spar_file_can_feed_an_external_pipeline() {
+        let _lock = PROCESS_STATE.lock().unwrap();
         let directory = tempfile::tempdir().unwrap();
         let script = directory.path().join("main.spar");
         let output = directory.path().join("filtered.txt");
@@ -5467,7 +5461,7 @@ function greet(name: str) -> str { return helper::suffix(value: name); };"#,
     fn direct_mixed_pipeline_without_to_returns_a_structured_table() {
         let mut session = ShellSession::try_new_interactive().unwrap();
         session
-            .submit_spar(r#"import pkg { where } from "std/data";"#)
+            .submit_spar(r#"use pkg std::data::{ where };"#)
             .unwrap();
 
         let result = session
@@ -5718,8 +5712,8 @@ function greet(name: str) -> str { return helper::suffix(value: name); };"#,
         let result = session
             .submit_spar(
                 r#"
-                import pkg { collectTable } from "std/data";
-                struct User { name: str = ""; age: int = 0; };
+                use pkg std::data::{ collectTable };
+                struct User { name: string = ""; age: int = 0; };
                 [User(name: "Obi", age: 24), User(name: "Ada", age: 31)]
                     |> collectTable()
                 "#,
@@ -5743,7 +5737,7 @@ function greet(name: str) -> str { return helper::suffix(value: name); };"#,
     fn json_array_pipes_as_rows_into_data_stages() {
         let mut session = ShellSession::try_new_interactive().unwrap();
         session
-            .submit("import pkg { where, select, take } from \"std/data\";")
+            .submit("use pkg std::data::{ where, select, take };")
             .unwrap();
         let json = "printf '[{\"name\":\"a\",\"age\":3},{\"name\":\"b\",\"age\":40}]'";
         for (stages, rows) in [
@@ -5828,7 +5822,7 @@ function greet(name: str) -> str { return helper::suffix(value: name); };"#,
         session.submit("var mut count: int = 0;").unwrap();
         session.submit("count = count + 1;").unwrap();
         session
-            .submit("import pkg { take } from \"std/data\";")
+            .submit("use pkg std::data::{ take };")
             .unwrap();
         let third = session.submit(source).unwrap();
         assert!(matches!(third, ShellResult::Structured(_)), "{third:?}");
@@ -5874,7 +5868,7 @@ function greet(name: str) -> str { return helper::suffix(value: name); };"#,
         let url = serve_once("text/plain", "hello ${world}");
         let mut session = ShellSession::try_new_interactive().unwrap();
         session
-            .submit("import pkg { get } from \"std/http\";")
+            .submit("use pkg std::http::{ get };")
             .unwrap();
         session
             .submit(&format!(
@@ -5901,7 +5895,7 @@ function greet(name: str) -> str { return helper::suffix(value: name); };"#,
         let url = serve_once("application/json", r#"{"name":"ditto","cry":null}"#);
         let mut session = ShellSession::try_new_interactive().unwrap();
         session
-            .submit("import pkg { get } from \"std/http\";")
+            .submit("use pkg std::http::{ get };")
             .unwrap();
 
         // No promise is shown: `await` waits and returns the response.
@@ -5952,7 +5946,7 @@ function greet(name: str) -> str { return helper::suffix(value: name); };"#,
         let url = serve_once("text/html", "<p>hi</p>");
         let mut session = ShellSession::try_new_interactive().unwrap();
         session
-            .submit("import pkg { get } from \"std/http\";")
+            .submit("use pkg std::http::{ get };")
             .unwrap();
         session
             .submit(&format!("await get(url: \"{url}\")"))
@@ -5973,10 +5967,10 @@ function greet(name: str) -> str { return helper::suffix(value: name); };"#,
         );
         let mut session = ShellSession::try_new_interactive().unwrap();
         session
-            .submit("import pkg { get } from \"std/http\";")
+            .submit("use pkg std::http::{ get };")
             .unwrap();
         session
-            .submit("struct Stat { stat: str; base: int; };")
+            .submit("struct Stat { stat: string; base: int; };")
             .unwrap();
         session
             .submit("struct Payload { stats: List<Stat>; };")
@@ -6003,7 +5997,7 @@ function greet(name: str) -> str { return helper::suffix(value: name); };"#,
         let url = serve(3, "application/json", STATS);
         let mut session = ShellSession::try_new_interactive().unwrap();
         session
-            .submit("import pkg { get } from \"std/http\";")
+            .submit("use pkg std::http::{ get };")
             .unwrap();
 
         let ShellResult::Structured(rows) = session
@@ -6051,8 +6045,8 @@ function greet(name: str) -> str { return helper::suffix(value: name); };"#,
     fn write_tools_package(dir: &std::path::Path) {
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::write(
-            dir.join("spar.package.spar"),
-            "struct Package {\n    name: str = \"my-tools\";\n    version: str = \"1.0.0\";\n    kind: str = \"library\";\n};\n",
+            dir.join("SparManifest.spar"),
+            "var sparConfig: Record = { name: \"my-tools\"; version: \"1.0.0\"; kind: \"library\"; };\n",
         )
         .unwrap();
         std::fs::write(
@@ -6104,7 +6098,7 @@ function greet(name: str) -> str { return helper::suffix(value: name); };"#,
             home.path().join(".sparsh/sparsh.spar"),
             format!(
                 "{}\nstruct Config {{\n    keybindings: Option<List<SparshKeybinding>> = some(value: [SparshKeybinding(key: \"ctrl+l\", action: \"clearScreen\")]);\n}};\n",
-                include_str!("../../../examples/sparsh-types.spar")
+                include_str!("../../../examples/sparsh_types.spar")
             ),
         )
         .unwrap();
@@ -6113,7 +6107,7 @@ function greet(name: str) -> str { return helper::suffix(value: name); };"#,
         session.reload_config().unwrap();
 
         assert_eq!(session.keybindings().len(), 1);
-        assert!(home.path().join(".sparsh/spar.package.spar").is_file());
+        assert!(home.path().join(".sparsh/SparManifest.spar").is_file());
         assert!(home.path().join(".sparsh/src/config.spar").is_file());
         assert!(home.path().join(".sparsh.bak/sparsh.spar").is_file());
     }
@@ -6123,7 +6117,7 @@ function greet(name: str) -> str { return helper::suffix(value: name); };"#,
         let _lock = PROCESS_STATE.lock().unwrap();
         let _cwd = CwdGuard::capture();
         let (home, _tools) = home_with_tools_dependency(
-            "import pkg { dismantler } from \"myTools\";\nvar answer: int = dismantler();\n",
+            "use pkg myTools::{ dismantler };\nvar answer: int = dismantler();\n",
         );
         let mut session = session_with_home(home.path());
 
@@ -6145,7 +6139,7 @@ function greet(name: str) -> str { return helper::suffix(value: name); };"#,
         session.reload_config().unwrap();
 
         session
-            .submit_spar("import pkg { dismantler } from \"myTools\";")
+            .submit_spar("use pkg myTools::{ dismantler };")
             .unwrap();
         let result = session.submit_spar("dismantler()").unwrap();
 
@@ -6165,7 +6159,7 @@ function greet(name: str) -> str { return helper::suffix(value: name); };"#,
 
         let result = session
             .submit_script(
-                "import pkg { dismantler } from \"myTools\";\nvar n: int = dismantler();\n",
+                "use pkg myTools::{ dismantler };\nvar n: int = dismantler();\n",
             )
             .unwrap();
 
@@ -6184,7 +6178,7 @@ function greet(name: str) -> str { return helper::suffix(value: name); };"#,
         session.reload_config().unwrap();
 
         let error = session
-            .submit_spar("import pkg { x } from \"nope\";")
+            .submit_spar("use pkg nope::{ x };")
             .expect_err("unknown alias must fail");
 
         let text = format!("{error:?}");
@@ -6224,7 +6218,7 @@ function greet(name: str) -> str { return helper::suffix(value: name); };"#,
         let _cwd = CwdGuard::capture();
         let (home, _tools) = home_with_tools_dependency("// empty\n");
         std::fs::write(
-            home.path().join(".sparsh/spar.package.lock.spar"),
+            home.path().join(".sparsh/SparLock.spar"),
             "not a lock {{{",
         )
         .unwrap();
@@ -6258,7 +6252,7 @@ function greet(name: str) -> str { return helper::suffix(value: name); };"#,
             "{output:?}"
         );
         session
-            .submit_spar("import pkg { dismantler } from \"myTools\";")
+            .submit_spar("use pkg myTools::{ dismantler };")
             .unwrap();
         let result = session.submit_spar("dismantler()").unwrap();
 
@@ -6339,6 +6333,7 @@ function greet(name: str) -> str { return helper::suffix(value: name); };"#,
 
     #[test]
     fn every_builtin_has_one_output_contract_and_each_probe_feeds_a_pipeline() {
+        let _lock = PROCESS_STATE.lock().unwrap();
         let registry = crate::BuiltinRegistry::new();
         let names: Vec<_> = registry.metadata().map(|m| m.name).collect();
         for name in &names {

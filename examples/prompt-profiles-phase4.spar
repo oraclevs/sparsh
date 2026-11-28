@@ -1,17 +1,17 @@
 // Copy this module into ~/.sparsh/src/modules/prompt_profiles.spar and import shellPromptConfig.
 // All layouts and enabled detectors remain editable SPA data.
-import pkg {
+use pkg sparsh::{
     SparshPrompt, SparshPromptProfile, SparshPromptTheme,
     SparshPromptPaletteColor, SparshPromptStyle, SparshPromptLayoutNode
-} from "sparsh";
-import pkg {
+};
+use pkg sparshThemes::{
     promptMinimal, promptGruvbox, promptCatppuccin, promptMonochrome
-} from "sparshThemes";
-import pkg {
+};
+use pkg sparshDetectors::{
     directoryModule, gitModule, rustModule, pythonModule, nodeModule,
     flutterModule, dartModule, statusModule, durationModule, timeModule,
     jobsModule, venvModule
-} from "sparshDetectors";
+};
 
 var powerlineTheme: SparshPromptTheme = SparshPromptTheme(
     name: "phase4-powerline",

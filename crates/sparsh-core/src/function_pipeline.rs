@@ -411,7 +411,7 @@ mod tests {
         let mut session = engine.session();
         session
             .eval(
-                r#"function emit(value: str) -> __shell {
+                r#"function emit(value: string) -> __shell {
                     return __shell { printf "%s\n" ${value}; };
                 };"#,
             )
@@ -442,7 +442,7 @@ mod tests {
         let engine = spar::Engine::default();
         let mut session = engine.session();
         session
-            .eval(r#"function value(name: str) -> str { return name; };"#)
+            .eval(r#"function value(name: string) -> string { return name; };"#)
             .unwrap();
         let environment: Vec<(OsString, OsString)> = Vec::new();
 

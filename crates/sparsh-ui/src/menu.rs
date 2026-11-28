@@ -189,12 +189,12 @@ mod tests {
         let it = item(
             Some(ItemKind::Function),
             "greet(",
-            Some("(name: str) -> str"),
+            Some("(name: string) -> string"),
         );
         let s = suggestion(&it, &Theme::colored());
         assert_eq!(s.value, "greet(");
         assert_eq!((s.span.start, s.span.end), (2, 5));
-        assert_eq!(s.description.as_deref(), Some("(name: str) -> str"));
+        assert_eq!(s.description.as_deref(), Some("(name: string) -> string"));
         assert_eq!(
             s.style,
             Some(Theme::colored().style(SemanticRole::CompletionFunction))

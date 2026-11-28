@@ -53,10 +53,14 @@ pub struct NativePromptLayoutNode {
     pub kind: String,
     pub value: String,
     pub children: Vec<usize>,
+    /// Theme style id for `text` and `slot` nodes.
+    pub style: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NativePromptStyle {
+    /// Replaces the icon the module gave its segment (an empty string removes it).
+    pub icon: Option<String>,
     pub extends: Option<String>,
     pub foreground: Option<String>,
     pub background: Option<String>,
@@ -79,6 +83,90 @@ pub struct NativePromptTheme {
     pub right_modules: Vec<String>,
     pub multiline: bool,
     pub layout: Vec<NativePromptLayoutNode>,
+    /// Cap before the first left segment (painted with that segment's background as foreground).
+    pub left_start: String,
+    /// Cap after the last left segment (painted with that segment's background as foreground).
+    pub left_end: String,
+    /// Text added inside both sides of every segment that has a background.
+    pub segment_padding: String,
+    pub marker_style: Option<String>,
+    pub marker_failure: Option<String>,
+    pub marker_failure_style: Option<String>,
+    pub marker_normal: Option<String>,
+    pub marker_normal_style: Option<String>,
+    pub continuation_style: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NativeDetectorOutcome {
+    #[default]
+    Unknown,
+    Detected,
+    NotApplicable,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeDetectorSkipReason {
+    NotGitRepository,
+    NotRustProject,
+    NotFlutterProject,
+    NoActiveContext,
+    Disabled,
+    RuleMismatch,
+    NoProjectMarker,
+}
+
+impl NativeDetectorSkipReason {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "NotGitRepository" => Some(Self::NotGitRepository),
+            "NotRustProject" => Some(Self::NotRustProject),
+            "NotFlutterProject" => Some(Self::NotFlutterProject),
+            "NoActiveContext" => Some(Self::NoActiveContext),
+            "Disabled" => Some(Self::Disabled),
+            "RuleMismatch" => Some(Self::RuleMismatch),
+            "NoProjectMarker" => Some(Self::NoProjectMarker),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeDetectorErrorKind {
+    ExecutableMissing,
+    Timeout,
+    PermissionDenied,
+    CommandFailed,
+    InvalidOutput,
+    UnsupportedPlatform,
+    Internal,
+}
+
+impl NativeDetectorErrorKind {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "ExecutableMissing" => Some(Self::ExecutableMissing),
+            "Timeout" => Some(Self::Timeout),
+            "PermissionDenied" => Some(Self::PermissionDenied),
+            "CommandFailed" => Some(Self::CommandFailed),
+            "InvalidOutput" => Some(Self::InvalidOutput),
+            "UnsupportedPlatform" => Some(Self::UnsupportedPlatform),
+            "Internal" => Some(Self::Internal),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeDetectorError {
+    pub kind: NativeDetectorErrorKind,
+    pub message: String,
+    pub detector_id: String,
+    pub command: Option<String>,
+    pub exit_code: Option<i64>,
+    pub retryable: bool,
+    pub source_context: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -92,6 +180,10 @@ pub struct NativePromptTiming {
     pub segments: usize,
     pub cached: bool,
     pub error: Option<String>,
+    pub outcome: NativeDetectorOutcome,
+    pub skip_reason: Option<NativeDetectorSkipReason>,
+    pub diagnostic: Option<NativeDetectorError>,
+    pub backoff: Option<Duration>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -123,12 +215,14 @@ struct Module {
     directories: Vec<String>,
     rules: Vec<DetectorRule>,
     detector: Option<Value>,
+    typed_detector: Option<Value>,
     render: Value,
     cache_ms: u64,
     cache_context: Vec<String>,
     execution: String,
     deadline_ms: u64,
     allowed_environment: Vec<String>,
+    settings: Option<spar::Shared<Record>>,
 }
 
 #[derive(Clone)]
@@ -137,6 +231,59 @@ struct DetectorRule {
     value: String,
     children: Vec<usize>,
     depth: usize,
+}
+
+enum TypedDetectorResult {
+    Detected(Value),
+    NotApplicable(NativeDetectorSkipReason),
+    Failed(NativeDetectorError),
+}
+
+fn parse_typed_detector_result(value: &Value, module_id: &str) -> Result<TypedDetectorResult, String> {
+    let fields = object(value, "detector outcome")?;
+    // `kind` is the struct form; a `DetectorOutcome` enum value carries its variant under `$variant`.
+    let kind = fields.get("kind").or_else(|| fields.get("$variant")).ok_or("missing detector outcome kind")?;
+    match string(kind, "detector outcome kind")? {
+        "Detected" => {
+            let data = required(fields, "data")?;
+            object(data, "detected data")?;
+            Ok(TypedDetectorResult::Detected(data.clone()))
+        }
+        "NotApplicable" => {
+            let reason = string(optional(fields.get("reason")).ok_or("missing skip reason")?, "skip reason")?;
+            let reason = NativeDetectorSkipReason::parse(reason)
+                .ok_or_else(|| format!("module {module_id}: unknown skip reason"))?;
+            Ok(TypedDetectorResult::NotApplicable(reason))
+        }
+        "Failed" => {
+            let error = object(optional(fields.get("error")).ok_or("missing detector error")?, "detector error")?;
+            let kind = string(required(error, "kind")?, "detector error kind")?;
+            let kind = NativeDetectorErrorKind::parse(kind)
+                .ok_or_else(|| format!("module {module_id}: unknown detector error kind"))?;
+            let detector_id = string(required(error, "detectorId")?, "detector ID")?.to_owned();
+            if detector_id != module_id {
+                return Err(format!("module {module_id}: detector error ID mismatch"));
+            }
+            let message = string(required(error, "message")?, "detector message")?.to_owned();
+            let command = optional(error.get("command"))
+                .map(|value| string(value, "detector command").map(str::to_owned))
+                .transpose()?;
+            let exit_code = optional(error.get("exitCode"))
+                .map(|value| integer(value, "detector exit code"))
+                .transpose()?;
+            let retryable = match required(error, "retryable")? {
+                Value::Bool(value) => *value,
+                _ => return Err(format!("module {module_id}: retryable must be bool")),
+            };
+            let source_context = optional(error.get("sourceContext"))
+                .map(|value| string(value, "detector source context").map(str::to_owned))
+                .transpose()?;
+            Ok(TypedDetectorResult::Failed(NativeDetectorError {
+                kind, message, detector_id, command, exit_code, retryable, source_context,
+            }))
+        }
+        _ => Err(format!("module {module_id}: unknown detector outcome")),
+    }
 }
 
 struct Cached {
@@ -160,6 +307,8 @@ struct Cached {
     expires: Instant,
     segments: Vec<NativePromptSegment>,
     matched: bool,
+    outcome: NativeDetectorOutcome,
+    skip_reason: Option<NativeDetectorSkipReason>,
 }
 
 pub struct NativePromptEngine {
@@ -279,7 +428,7 @@ impl NativePromptEngine {
                 ));
             }
             let detector = optional(fields.get("detector"));
-            let (files, directories, rules, callback) = if let Some(detector) = detector {
+            let (files, directories, rules, callback, typed_callback) = if let Some(detector) = detector {
                 let detector = object(detector, "detector")?;
                 let names = |key| -> Result<Vec<String>, String> {
                     list(detector.get(key), key)?
@@ -307,12 +456,16 @@ impl NativePromptEngine {
                     directories,
                     rules,
                     optional(detector.get("callback")).cloned(),
+                    optional(detector.get("outcome")).cloned(),
                 )
             } else {
-                (vec![], vec![], vec![], None)
+                (vec![], vec![], vec![], None, None)
             };
             if callback.as_ref().is_some_and(|value| !callable(value)) {
                 return Err(format!("module {id}: detector callback is not callable"));
+            }
+            if typed_callback.as_ref().is_some_and(|value| !callable(value)) {
+                return Err(format!("module {id}: typed detector outcome is not callable"));
             }
             let render = required(fields, "render")?.clone();
             if !callable(&render) {
@@ -394,12 +547,17 @@ impl NativePromptEngine {
                 files: files.clone(),
                 directories: directories.clone(),
                 rules: rules.len(),
-                callback: callback.is_some(),
+                callback: callback.is_some() || typed_callback.is_some(),
                 cache_ms: cache_ms as u64,
                 execution: execution.clone(),
                 deadline_ms: deadline_ms as u64,
                 allowed_environment: allowed_environment.clone(),
             });
+            let settings = match optional(fields.get("settings")) {
+                Some(Value::Object(settings)) if !settings.is_empty() => Some(settings.clone()),
+                Some(Value::Object(_)) | None => None,
+                Some(_) => return Err(format!("module {id}: settings must be a record")),
+            };
             registry.insert(
                 id.clone(),
                 Module {
@@ -409,12 +567,14 @@ impl NativePromptEngine {
                     directories,
                     rules,
                     detector: callback,
+                    typed_detector: typed_callback,
                     render,
                     cache_ms: cache_ms as u64,
                     cache_context,
                     execution,
                     deadline_ms: deadline_ms as u64,
                     allowed_environment,
+                    settings,
                 },
             );
         }
@@ -465,7 +625,7 @@ impl NativePromptEngine {
             let layout_modules: HashSet<_> = theme
                 .layout
                 .iter()
-                .filter(|node| node.kind == "module" || node.kind == "conditional")
+                .filter(|node| node.kind == "module" || node.kind == "conditional" || node.kind == "slot")
                 .map(|node| node.value.as_str())
                 .collect();
             for id in &layout_modules {
@@ -606,6 +766,11 @@ impl NativePromptEngine {
         resolve_theme_value(&self.theme_config, selected)
     }
 
+    /// Drops a theme chosen with `select_theme`, so the next profile shows with its own theme.
+    pub fn clear_theme_override(&mut self) {
+        self.theme_override = None;
+    }
+
     pub fn select_theme(&mut self, name: &str) -> Result<(), String> {
         let theme = self.resolve_named_theme(name)?;
         let theme = self.active_profile.as_ref()
@@ -662,13 +827,35 @@ impl NativePromptEngine {
         let argument = context_value(context);
         let mut scans = HashMap::new();
         let mut watched_metadata = HashMap::new();
+        enum Entry {
+            Ready(Vec<NativePromptSegment>, NativePromptTiming),
+            Job(usize),
+        }
+        struct Job<'m> {
+            module: &'m Module,
+            start: Instant,
+            phase: NativePromptTiming,
+            watched: Vec<(PathBuf, Option<(SystemTime, u64)>)>,
+            filesystem_rule: bool,
+            scope: PathBuf,
+            trusted: bool,
+            result: Option<Result<Vec<NativePromptSegment>, String>>,
+        }
+        let mut entries: Vec<Entry> = Vec::new();
+        let mut jobs: Vec<Job> = Vec::new();
         for module in &self.modules {
             if self.disabled_modules.contains(&module.id) {
+                entries.push(Entry::Ready(vec![], NativePromptTiming {
+                    module: module.id.clone(),
+                    outcome: NativeDetectorOutcome::NotApplicable,
+                    skip_reason: Some(NativeDetectorSkipReason::Disabled),
+                    ..Default::default()
+                }));
                 continue;
             }
             if !self.theme.layout.is_empty()
                 && !self.theme.layout.iter().any(|node| {
-                    (node.kind == "module" || node.kind == "conditional") && node.value == module.id
+                    (node.kind == "module" || node.kind == "conditional" || node.kind == "slot") && node.value == module.id
                 })
             {
                 continue;
@@ -713,16 +900,17 @@ impl NativePromptEngine {
                     && cached.watched == watched
                     && start < cached.expires
                 {
-                    output.segments.extend(cached.segments.clone());
-                    output.timings.push(NativePromptTiming {
+                    entries.push(Entry::Ready(cached.segments.clone(), NativePromptTiming {
                         module: module.id.clone(),
                         elapsed: start.elapsed(),
                         matched: cached.matched,
                         segments: cached.segments.len(),
                         cached: true,
+                        outcome: cached.outcome,
+                        skip_reason: cached.skip_reason,
                         error: None,
                         ..Default::default()
-                    });
+                    }));
                     continue;
                 }
             }
@@ -730,14 +918,65 @@ impl NativePromptEngine {
                 module: module.id.clone(),
                 ..Default::default()
             };
-            let scope = context.repository_root.as_ref().or(context.project_root.as_ref()).unwrap_or(&context.cwd);
-            if let Some(until) = self.backoff.blocked_until(&module.id, scope, start) {
-                phase.error = Some(format!("backing off after failures for {:?}", until.duration_since(start)));
-                output.timings.push(phase);
+            let scope = context.repository_root.as_ref().or(context.project_root.as_ref()).unwrap_or(&context.cwd).clone();
+            if let Some(until) = self.backoff.blocked_until(&module.id, &scope, start) {
+                phase.outcome = NativeDetectorOutcome::Failed;
+                phase.backoff = Some(until.duration_since(start));
+                entries.push(Entry::Ready(vec![], phase));
                 continue;
             }
-            let result =
-                self.render_module(module, context, argument.clone(), &mut scans, &mut phase);
+            entries.push(Entry::Job(jobs.len()));
+            jobs.push(Job {
+                module,
+                start,
+                phase,
+                watched,
+                filesystem_rule,
+                scope,
+                trusted: false,
+                result: None,
+            });
+        }
+
+        // Detection is cheap and shares directory scans, so it stays sequential. Isolated modules
+        // share one worker process, so they stay sequential too.
+        for job in &mut jobs {
+            if !Self::applicable(job.module, context, &mut scans, &mut job.phase) {
+                job.result = Some(Ok(vec![]));
+            } else if job.module.execution == "isolated" {
+                job.result = Some(self.render_module_isolated(job.module, context, &mut job.phase));
+            } else {
+                job.trusted = true;
+            }
+        }
+        // Trusted detectors mostly wait on child processes, so run them side by side.
+        {
+            let (program, prepared) = (&self.program, &self.prepared);
+            std::thread::scope(|scope| {
+                for job in jobs.iter_mut().filter(|job| job.trusted) {
+                    let argument = argument.clone();
+                    scope.spawn(move || {
+                        job.result = Some(Self::run_trusted(
+                            program, prepared, job.module, context, argument, &mut job.phase,
+                        ));
+                    });
+                }
+            });
+        }
+
+        let mut jobs: Vec<Option<Job>> = jobs.into_iter().map(Some).collect();
+        for entry in entries {
+            let index = match entry {
+                Entry::Ready(segments, timing) => {
+                    output.segments.extend(segments);
+                    output.timings.push(timing);
+                    continue;
+                }
+                Entry::Job(index) => index,
+            };
+            let Job { module, start, mut phase, watched, filesystem_rule, scope, result, .. } =
+                jobs[index].take().expect("each job is finalized once");
+            let result = result.unwrap_or_else(|| Err("prompt module produced no result".into()));
             let (segments, error) = match result {
                 Ok(mut segments) => {
                     for segment in &mut segments {
@@ -745,11 +984,14 @@ impl NativePromptEngine {
                     }
                     (segments, None)
                 }
-                Err(error) => (vec![], Some(error)),
+                Err(error) => {
+                    phase.outcome = NativeDetectorOutcome::Failed;
+                    (vec![], Some(error))
+                },
             };
             match &error {
-                Some(_) => self.backoff.failed(&module.id, scope, Instant::now()),
-                None => self.backoff.succeeded(&module.id, scope),
+                Some(_) => self.backoff.failed(&module.id, &scope, Instant::now()),
+                None => self.backoff.succeeded(&module.id, &scope),
             }
             if let Some(expires) = (error.is_none() && module.cache_ms > 0 && !filesystem_rule)
                 .then(|| start.checked_add(Duration::from_millis(module.cache_ms)))
@@ -778,6 +1020,8 @@ impl NativePromptEngine {
                         expires,
                         segments: segments.clone(),
                         matched: phase.matched,
+                        outcome: phase.outcome,
+                        skip_reason: phase.skip_reason,
                     },
                 );
             } else {
@@ -812,18 +1056,24 @@ impl NativePromptEngine {
             directories: module.directories.clone(),
             rules: module.rules.clone(),
             detector: module.detector.clone(),
+            typed_detector: module.typed_detector.clone(),
             render: module.render.clone(),
             cache_ms: module.cache_ms,
             cache_context: module.cache_context.clone(),
             execution: "trusted".into(),
             deadline_ms: module.deadline_ms,
             allowed_environment: module.allowed_environment.clone(),
+            settings: module.settings.clone(),
         };
-        let mut segments = self.render_module(
+        if !Self::applicable(&trusted, context, &mut scans, &mut timing) {
+            return Ok(vec![]);
+        }
+        let mut segments = Self::run_trusted(
+            &self.program,
+            &self.prepared,
             &trusted,
             context,
             context_value(context),
-            &mut scans,
             &mut timing,
         )?;
         for segment in &mut segments {
@@ -832,14 +1082,13 @@ impl NativePromptEngine {
         Ok(segments)
     }
 
-    fn render_module(
-        &self,
+    /// File/rule detection. Returns false (with `phase` filled in) when the module does not apply.
+    fn applicable(
         module: &Module,
         context: &NativePromptContext,
-        argument: Value,
         scans: &mut HashMap<usize, Vec<PathBuf>>,
         phase: &mut NativePromptTiming,
-    ) -> Result<Vec<NativePromptSegment>, String> {
+    ) -> bool {
         let detection_started = Instant::now();
         if (!module.files.is_empty()
             && !module
@@ -853,39 +1102,101 @@ impl NativePromptEngine {
                     .any(|name| detected_path(&context.cwd, name, true)))
         {
             phase.detection = detection_started.elapsed();
-            return Ok(vec![]);
+            phase.outcome = NativeDetectorOutcome::NotApplicable;
+            phase.skip_reason = Some(match module.id.as_str() {
+                "sparsh-detectors/rust" => NativeDetectorSkipReason::NotRustProject,
+                "sparsh-detectors/flutter" => NativeDetectorSkipReason::NotFlutterProject,
+                _ => NativeDetectorSkipReason::NoProjectMarker,
+            });
+            return false;
         }
         if !module.rules.is_empty() && !evaluate_rules(&module.rules, context, scans) {
             phase.detection = detection_started.elapsed();
-            return Ok(vec![]);
+            phase.outcome = NativeDetectorOutcome::NotApplicable;
+            phase.skip_reason = Some(if module.rules.iter().any(|rule| rule.kind == "git") {
+                NativeDetectorSkipReason::NotGitRepository
+            } else if matches!(module.id.as_str(),
+                "sparsh-detectors/aws" | "sparsh-detectors/docker-context"
+                | "sparsh-detectors/kubernetes-context") {
+                NativeDetectorSkipReason::NoActiveContext
+            } else {
+                NativeDetectorSkipReason::RuleMismatch
+            });
+            return false;
         }
         phase.detection = detection_started.elapsed();
         phase.matched = true;
-        if module.execution == "isolated" {
-            let started = Instant::now();
-            let mut worker = self.worker.borrow_mut();
-            let mut snapshot = context.clone();
-            snapshot.environment.retain(|(name, _)| {
-                module
-                    .allowed_environment
-                    .iter()
-                    .any(|allowed| allowed == name)
-            });
-            let result = crate::prompt_worker::run(
-                &mut worker,
-                &module.id,
-                &snapshot,
-                Duration::from_millis(module.deadline_ms),
-            );
-            phase.callback = started.elapsed();
-            return result;
+        true
+    }
+
+    fn render_module_isolated(
+        &self,
+        module: &Module,
+        context: &NativePromptContext,
+        phase: &mut NativePromptTiming,
+    ) -> Result<Vec<NativePromptSegment>, String> {
+        let started = Instant::now();
+        let mut worker = self.worker.borrow_mut();
+        let mut snapshot = context.clone();
+        snapshot.environment.retain(|(name, _)| {
+            module
+                .allowed_environment
+                .iter()
+                .any(|allowed| allowed == name)
+        });
+        let result = crate::prompt_worker::run(
+            &mut worker,
+            &module.id,
+            &snapshot,
+            Duration::from_millis(module.deadline_ms),
+        );
+        phase.callback = started.elapsed();
+        if result.is_ok() {
+            phase.outcome = NativeDetectorOutcome::Detected;
         }
-        let data = match &module.detector {
+        result
+    }
+
+
+    fn run_trusted(
+        program: &Arc<CompiledProgram>,
+        prepared: &PreparedRuntime,
+        module: &Module,
+        context: &NativePromptContext,
+        argument: Value,
+        phase: &mut NativePromptTiming,
+    ) -> Result<Vec<NativePromptSegment>, String> {
+        let data = if let Some(callback) = &module.typed_detector {
+            let started = Instant::now();
+            let value = call(
+                program, prepared, callback.clone(),
+                vec![argument.clone()], &context.cwd, Some(context),
+            )?;
+            phase.callback = started.elapsed();
+            match parse_typed_detector_result(&value, &module.id)? {
+                TypedDetectorResult::Detected(data) => {
+                    phase.outcome = NativeDetectorOutcome::Detected;
+                    data
+                }
+                TypedDetectorResult::NotApplicable(reason) => {
+                    phase.outcome = NativeDetectorOutcome::NotApplicable;
+                    phase.skip_reason = Some(reason);
+                    phase.matched = false;
+                    return Ok(vec![]);
+                }
+                TypedDetectorResult::Failed(diagnostic) => {
+                    phase.outcome = NativeDetectorOutcome::Failed;
+                    let kind = diagnostic.kind;
+                    phase.diagnostic = Some(diagnostic);
+                    return Err(format!("detector {kind:?}"));
+                }
+            }
+        } else { match &module.detector {
             Some(callback) => {
                 let started = Instant::now();
                 let result = call(
-                    &self.program,
-                    &self.prepared,
+                    program,
+                    prepared,
                     callback.clone(),
                     vec![argument.clone()],
                     &context.cwd,
@@ -894,21 +1205,37 @@ impl NativePromptEngine {
                 phase.callback = started.elapsed();
                 match result? {
                     Value::Result(Ok(ok)) => match *ok.value {
-                        Value::Object(value) => Value::Object(value),
+                        Value::Object(value) => {
+                            phase.outcome = NativeDetectorOutcome::Detected;
+                            Value::Object(value)
+                        },
                         _ => return Err("detector must return an Ok record".into()),
                     },
                     Value::Result(Err(err)) => {
                         return Err(format!("detector error: {:?}", err.value))
                     }
-                    _ => return Err("detector must return ShellResult<Record, str>".into()),
+                    _ => return Err("detector must return ShellResult<Record, string>".into()),
                 }
             }
-            None => Value::Object(Record::new().into()),
+            None => {
+                phase.outcome = NativeDetectorOutcome::Detected;
+                Value::Object(Record::new().into())
+            }
+        }};
+        let data = match (&module.settings, data) {
+            (Some(settings), Value::Object(detected)) => {
+                let mut merged: Record = (**settings).clone();
+                for (key, value) in detected.iter() {
+                    merged.insert(key.clone(), value.clone());
+                }
+                Value::Object(merged.into())
+            }
+            (_, data) => data,
         };
         let render_started = Instant::now();
         let rendered = call(
-            &self.program,
-            &self.prepared,
+            program,
+            prepared,
             module.render.clone(),
             vec![argument, data],
             &context.cwd,
@@ -1397,6 +1724,7 @@ fn parse_styles(value: Option<&Value>) -> Result<HashMap<String, NativePromptSty
             _ => Err(format!("style {name} must be bool")),
         };
         let style = NativePromptStyle {
+            icon: optional_text("icon")?,
             extends: optional_text("extends")?,
             foreground: optional_text("foreground")?,
             background: optional_text("background")?,
@@ -1416,6 +1744,9 @@ fn parse_styles(value: Option<&Value>) -> Result<HashMap<String, NativePromptSty
 }
 
 fn merge_style(base: &mut NativePromptStyle, overlay: NativePromptStyle) {
+    if overlay.icon.is_some() {
+        base.icon = overlay.icon;
+    }
     if overlay.extends.is_some() {
         base.extends = overlay.extends;
     }
@@ -1547,7 +1878,22 @@ fn parse_theme(value: &Value) -> Result<NativePromptTheme, String> {
             _ => return Err("theme multiline must be bool".into()),
         },
         layout: parse_layout(fields.get("layout"))?,
+        left_start: optional_text(fields, "leftStart")?.unwrap_or_default(),
+        left_end: optional_text(fields, "leftEnd")?.unwrap_or_default(),
+        segment_padding: optional_text(fields, "segmentPadding")?.unwrap_or_default(),
+        marker_style: optional_text(fields, "markerStyle")?,
+        marker_failure: optional_text(fields, "markerFailure")?,
+        marker_failure_style: optional_text(fields, "markerFailureStyle")?,
+        marker_normal: optional_text(fields, "markerNormal")?,
+        marker_normal_style: optional_text(fields, "markerNormalStyle")?,
+        continuation_style: optional_text(fields, "continuationStyle")?,
     })
+}
+
+fn optional_text(fields: &Record, name: &str) -> Result<Option<String>, String> {
+    optional(fields.get(name))
+        .map(|value| terminal_text(string(value, name)?, name))
+        .transpose()
 }
 
 fn parse_layout(value: Option<&Value>) -> Result<Vec<NativePromptLayoutNode>, String> {
@@ -1569,6 +1915,7 @@ fn parse_layout(value: Option<&Value>) -> Result<Vec<NativePromptLayoutNode>, St
                 | "right"
                 | "continuation"
                 | "conditional"
+                | "slot"
                 | "fill"
                 | "spacer"
                 | "lineBreak"
@@ -1591,7 +1938,7 @@ fn parse_layout(value: Option<&Value>) -> Result<Vec<NativePromptLayoutNode>, St
             .collect::<Result<Vec<_>, String>>()?;
         if matches!(
             kind,
-            "module" | "text" | "separator" | "spacer" | "lineBreak"
+            "module" | "text" | "separator" | "spacer" | "lineBreak" | "slot"
         ) && !children.is_empty()
         {
             return Err(format!("layout {kind} must not have children"));
@@ -1603,6 +1950,7 @@ fn parse_layout(value: Option<&Value>) -> Result<Vec<NativePromptLayoutNode>, St
             kind: kind.into(),
             value,
             children,
+            style: optional_text(fields, "style")?.unwrap_or_default(),
         });
         if nodes.len() > 256 {
             return Err("layout exceeds 256 nodes".into());
@@ -1726,7 +2074,7 @@ fn layout_module_ids(layout: &[NativePromptLayoutNode], right_modules: &[String]
     let mut seen = HashSet::new();
     let mut ids = Vec::new();
     for node in layout {
-        if matches!(node.kind.as_str(), "module" | "conditional")
+        if matches!(node.kind.as_str(), "module" | "conditional" | "slot")
             && seen.insert(node.value.as_str())
         {
             ids.push(node.value.clone());
@@ -1793,7 +2141,7 @@ fn profile_theme(profile: &NativePromptProfile, mut theme: NativePromptTheme) ->
 
 fn validate_theme_modules(theme: &NativePromptTheme, modules: &[Module]) -> Result<(), String> {
     for id in theme.right_modules.iter().chain(theme.layout.iter()
-        .filter(|node| node.kind == "module" || node.kind == "conditional")
+        .filter(|node| node.kind == "module" || node.kind == "conditional" || node.kind == "slot")
         .map(|node| &node.value)) {
         if !modules.iter().any(|module| &module.id == id) {
             return Err(format!("theme module is not enabled: {id}"));
@@ -1931,7 +2279,7 @@ mod tests {
     #[test]
     fn layout_enables_each_referenced_module_once_in_order() {
         let node = |kind: &str, value: &str| NativePromptLayoutNode {
-            kind: kind.into(), value: value.into(), children: vec![],
+            kind: kind.into(), value: value.into(), children: vec![], style: String::new(),
         };
         let layout = vec![
             node("module", "directory"),
@@ -1950,11 +2298,11 @@ mod tests {
     fn isolated_module_requires_explicit_host_read() {
         let mut session = Engine::default().session();
         session.eval(r#"
-            struct Segment { text: str; };
-            struct Theme { name: str; separator: str; marker: str; continuation: str; };
-            struct Module { id: str; apiVersion: int; render: fn(Record, Record) -> List<Segment>;
-                execution: str; allowHostRead: bool; };
-            struct Prompt { modules: List<Module>; enabled: List<str>; theme: Theme; };
+            struct Segment { text: string; };
+            struct Theme { name: string; separator: string; marker: string; continuation: string; };
+            struct Module { id: string; apiVersion: int; render: fn(Record, Record) -> List<Segment>;
+                execution: string; allowHostRead: bool; };
+            struct Prompt { modules: List<Module>; enabled: List<string>; theme: Theme; };
             fn render(context: Record, data: Record) -> List<Segment> { return [Segment(text: "ok")]; };
             fn promptConfig() -> Prompt {
                 return Prompt(modules: [Module(id: "test", apiVersion: 1, render: render,
@@ -1973,8 +2321,8 @@ mod tests {
     fn named_factory_loads_prompt_without_legacy_entry() {
         let mut session = Engine::default().session();
         session.eval(r#"
-            struct Theme { name: str; separator: str; marker: str; continuation: str; };
-            struct Prompt { theme: Theme; modules: List<Record>; enabled: List<str>; };
+            struct Theme { name: string; separator: string; marker: string; continuation: string; };
+            struct Prompt { theme: Theme; modules: List<Record>; enabled: List<string>; };
             fn shellPromptConfig() -> Prompt {
                 return Prompt(theme: Theme(name: "custom", separator: " ", marker: ">", continuation: ".."), modules: [], enabled: []);
             };
@@ -1989,8 +2337,8 @@ mod tests {
     fn inactive_theme_is_parsed_only_when_selected() {
         let mut session = Engine::default().session();
         session.eval(r#"
-            struct Theme { name: str; separator: str; marker: str; continuation: str; };
-            struct Prompt { theme: Theme; themes: List<Theme>; modules: List<Record>; enabled: List<str>; };
+            struct Theme { name: string; separator: string; marker: string; continuation: string; };
+            struct Prompt { theme: Theme; themes: List<Theme>; modules: List<Record>; enabled: List<string>; };
             fn promptConfig() -> Prompt {
                 return Prompt(
                     theme: Theme(name: "default", separator: " ", marker: ">", continuation: ".."),
@@ -2013,29 +2361,95 @@ mod tests {
     }
 
     #[test]
+    fn slow_trusted_detectors_run_concurrently_and_keep_layout_order() {
+        let mut session = Engine::default().session();
+        session
+            .eval(
+                r#"
+            use pkg std::command::{ run, CommandOutput, CommandError };
+            struct Segment { text: string; };
+            struct Detector { files: List<string> = []; directories: List<string> = []; callback: fn(Record) -> ShellResult<Record, string>; };
+            struct Theme { name: string; separator: string; marker: string; continuation: string; };
+            struct Module {
+                id: string;
+                apiVersion: int;
+                detector: Detector;
+                render: fn(Record, Record) -> List<Segment>;
+                cacheMs: int = 0;
+            };
+            struct Prompt { modules: List<Module>; enabled: List<string>; theme: Theme; };
+            fn slow(context: Record) -> ShellResult<Record, string> {
+                var r: ShellResult<CommandOutput, CommandError> = run(program: "sleep", args: ["1"]);
+                return ok(value: { v: "x"; });
+            };
+            fn one(context: Record, data: Record) -> List<Segment> { return [Segment(text: "one")]; };
+            fn two(context: Record, data: Record) -> List<Segment> { return [Segment(text: "two")]; };
+            fn three(context: Record, data: Record) -> List<Segment> { return [Segment(text: "three")]; };
+            fn promptConfig() -> Prompt {
+                return Prompt(
+                    modules: [
+                        Module(id: "a", apiVersion: 1, detector: Detector(callback: slow), render: one),
+                        Module(id: "b", apiVersion: 1, detector: Detector(callback: slow), render: two),
+                        Module(id: "c", apiVersion: 1, detector: Detector(callback: slow), render: three),
+                    ],
+                    enabled: ["a", "b", "c"],
+                    theme: Theme(name: "test", separator: " ", marker: ">", continuation: ".."),
+                );
+            };
+        "#,
+            )
+            .unwrap();
+        let mut engine = NativePromptEngine::load(&session).unwrap().unwrap();
+        let context = NativePromptContext {
+            cwd: std::env::current_dir().unwrap(),
+            previous_cwd: None,
+            status: 0,
+            duration_ms: 0,
+            width: 80,
+            height: 24,
+            jobs: 0,
+            user: None,
+            hostname: None,
+            editor_mode: "normal".into(),
+            ssh: false,
+            home: None,
+            path: None,
+            repository_root: None,
+            project_root: None,
+            environment: vec![],
+        };
+        let started = Instant::now();
+        let output = engine.render(&context);
+        let elapsed = started.elapsed();
+        let texts: Vec<_> = output.segments.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(texts, ["one", "two", "three"]);
+        assert!(elapsed < Duration::from_millis(2500), "modules ran sequentially: {elapsed:?}");
+    }
+
+    #[test]
     fn compiled_prompt_renders_only_enabled_module() {
         let mut session = Engine::default().session();
         session
             .eval(
                 r#"
-            struct Segment { text: str; };
+            struct Segment { text: string; };
             struct Theme {
-                name: str;
-                separator: str;
-                marker: str;
-                continuation: str;
+                name: string;
+                separator: string;
+                marker: string;
+                continuation: string;
             };
             struct Module {
-                id: str;
+                id: string;
                 apiVersion: int;
                 detector: Option<Record> = none();
                 render: fn(Record, Record) -> List<Segment>;
                 cacheMs: int = 1000;
-                cacheContext: List<str> = ["status", "durationMs", "width", "jobs", "environment"];
+                cacheContext: List<string> = ["status", "durationMs", "width", "jobs", "environment"];
             };
             struct Prompt {
                 modules: List<Module>;
-                enabled: List<str>;
+                enabled: List<string>;
                 theme: Theme;
             };
             fn active(context: Record, data: Record) -> List<Segment> {
@@ -2110,7 +2524,10 @@ mod tests {
         assert!(!engine.render(&context).timings[0].cached);
         engine.set_module_enabled("active", false).unwrap();
         assert!(engine.render(&context).segments.is_empty());
-        assert!(engine.render(&context).timings.is_empty());
+        let disabled = engine.render(&context);
+        assert_eq!(disabled.timings.len(), 1);
+        assert_eq!(disabled.timings[0].skip_reason, Some(NativeDetectorSkipReason::Disabled));
+        assert!(disabled.timings[0].error.is_none());
         assert!(!engine.modules()[0].enabled);
         engine.set_module_enabled("active", true).unwrap();
         assert_eq!(engine.render(&context).segments[0].text, "active");
@@ -2352,6 +2769,33 @@ mod tests {
             vec![Value::Object(fields.into())].into()
         )))
         .is_err());
+    }
+
+    #[test]
+    fn powerline_theme_fields_and_slot_nodes_parse() {
+        let mut fields = Record::new();
+        fields.insert("name", Value::String("pl".into()));
+        fields.insert("separator", Value::String("\u{e0b0}".into()));
+        fields.insert("marker", Value::String("> ".into()));
+        fields.insert("continuation", Value::String(".. ".into()));
+        fields.insert("leftStart", Value::String("\u{e0b6}".into()));
+        fields.insert("leftEnd", Value::String("\u{e0b0} ".into()));
+        fields.insert("segmentPadding", Value::String(" ".into()));
+        fields.insert("markerFailure", Value::Option(Some(Box::new(Value::String("x ".into())))));
+        fields.insert("markerNormalStyle", Value::Option(None));
+        let mut node = Record::new();
+        node.insert("kind", Value::String("slot".into()));
+        node.insert("value", Value::String("m".into()));
+        node.insert("children", Value::List(vec![].into()));
+        node.insert("style", Value::String("s".into()));
+        fields.insert("layout", Value::List(vec![Value::Object(node.into())].into()));
+        let theme = parse_theme(&Value::Object(fields.into())).unwrap();
+        assert_eq!((theme.left_start.as_str(), theme.left_end.as_str()), ("\u{e0b6}", "\u{e0b0} "));
+        assert_eq!(theme.segment_padding, " ");
+        assert_eq!(theme.marker_failure.as_deref(), Some("x "));
+        assert_eq!(theme.marker_normal_style, None);
+        assert_eq!((theme.layout[0].kind.as_str(), theme.layout[0].style.as_str()), ("slot", "s"));
+        assert_eq!(layout_module_ids(&theme.layout, &[]), vec!["m".to_string()]);
     }
 
     #[test]

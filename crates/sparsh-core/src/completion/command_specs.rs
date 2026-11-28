@@ -808,6 +808,17 @@ fn bundled_spec(command: &str, subcommand: Option<&str>) -> Option<Spec> {
             }
             spec.positionals = vec![PositionalDef { choices: Vec::new(), kind: ValueKind::Hosts }];
         }
+        ("systemctl", None) => {
+            spec.subcommands = [
+                "start", "stop", "restart", "reload", "status", "try-restart",
+                "reload-or-restart", "is-active", "is-failed", "show", "cat",
+                "mask", "unmask", "kill", "isolate", "edit", "reset-failed",
+                "enable", "disable", "reenable", "is-enabled", "preset", "link",
+            ]
+            .into_iter()
+            .map(|name| (name.into(), String::new()))
+            .collect();
+        }
         ("systemctl", Some(sub)) => {
             let kind = match sub {
                 "start" | "stop" | "restart" | "reload" | "status" | "try-restart" | "reload-or-restart" | "is-active"
@@ -2167,17 +2178,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(
             dir.path().join("shared.spar"),
-            r##"export var flag: str = "--custom";"##,
+            r##"export var flag: string = "--custom";"##,
         )
         .unwrap();
         let path = dir.path().join("completions.spar");
         fs::write(
             &path,
-            r##"import { flag } from "shared.spar";
-#[emit] var completions: Record = {
+            r##"use mod shared::{ flag };
+var completions: Record = {
     git: { options: [{ name: flag; description: "custom flag"; }]; };
     "git.checkout": { options: [{ name: "--ours"; }]; };
-};"##,
+};
+var sparOutput: Record = { completions: completions; };"##,
         )
         .unwrap();
         let specs = load_spa_user_specs(&path).unwrap();
@@ -2193,7 +2205,7 @@ mod tests {
             &path,
             format!(
                 r##"{}
-#[emit] var completions: Record = {{
+var completions: Record = {{
     mytool: SparshCommandCompletion(
         options: [
             SparshCompletionOption(name: "--target", takesValue: true, kind: SparshValueKind::Command, command: ["mytool", "targets"], commandSkip: 1),
@@ -2202,8 +2214,9 @@ mod tests {
         subcommands: [SparshSubcommand(name: "deploy", description: "Ship it")],
         positionals: [SparshCompletionArgument(kind: SparshValueKind::Files, extensions: [".zip"])],
     );
-}};"##,
-                include_str!("../../../../examples/sparsh-types.spar")
+}};
+var sparOutput: Record = {{ completions: completions; }};"##,
+                include_str!("../../../../examples/sparsh_types.spar")
             ),
         )
         .unwrap();

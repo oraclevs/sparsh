@@ -118,8 +118,8 @@ def main():
     git_home = Path(tempfile.mkdtemp())
     (git_home / ".sparsh/src").mkdir(parents=True)
     (git_home / ".sparsh/src/config.spar").write_text(source)
-    (git_home / ".sparsh/spar.package.spar").write_text(
-        (home / ".sparsh/spar.package.spar").read_text())
+    (git_home / ".sparsh/SparManifest.spar").write_text(
+        (home / ".sparsh/SparManifest.spar").read_text())
     subprocess.run([os.environ.get("SPAR_BIN", "spar"), "install"],
                    cwd=git_home / ".sparsh", check=True, capture_output=True)
     cases = [

@@ -448,6 +448,47 @@ pub(crate) fn terminal_width() -> usize {
         .unwrap_or(80)
 }
 
+/// Treats "unknown prompt profile/theme" as success: a saved choice can outlive the profile it named.
+trait StaleName {
+    fn filter_stale_name(self) -> Self;
+}
+
+impl StaleName for Result<(), String> {
+    fn filter_stale_name(self) -> Self {
+        match self {
+            Err(error) if error.starts_with("unknown prompt profile") || error.starts_with("unknown prompt theme") => Ok(()),
+            other => other,
+        }
+    }
+}
+
+/// Applies what `prompt set`, `prompt theme set` and `prompt module enable/disable` saved: the profile, then the
+/// theme, then the disabled modules. Names that no longer exist are skipped; anything else is returned as a message.
+pub(crate) fn apply_saved_state(engine: &mut sparsh_core::NativePromptEngine, home: &std::path::Path) -> Vec<String> {
+    let mut problems = Vec::new();
+    if let Ok(saved) = std::fs::read_to_string(profile_preference(home)) {
+        if let Err(error) = engine.select_profile(saved.trim()).filter_stale_name() {
+            problems.push(format!("saved profile: {error}"));
+        }
+    }
+    if let Ok(saved) = std::fs::read_to_string(theme_preference(home)) {
+        if let Err(error) = engine.select_theme(saved.trim()).filter_stale_name() {
+            problems.push(format!("saved theme: {error}"));
+        }
+    }
+    if let Ok(saved) = std::fs::read_to_string(disabled_modules_preference(home)) {
+        for id in saved.lines().map(str::trim).filter(|id| !id.is_empty()) {
+            // a module the active profile does not use is simply not part of this prompt
+            let _ = engine.set_module_enabled(id, false);
+        }
+    }
+    problems
+}
+
+pub(crate) fn disabled_modules_preference(home: &std::path::Path) -> std::path::PathBuf {
+    preference_path(home, "prompt-modules-disabled")
+}
+
 fn profile_preference(home: &std::path::Path) -> std::path::PathBuf {
     preference_path(home, "prompt-profile")
 }
@@ -635,18 +676,8 @@ pub fn run_interactive(session: &mut ShellSession, color: ColorPolicy) -> io::Re
                 match session.load_native_prompt() {
                     Ok(Some(mut engine)) => {
                         if let Some(home) = current.home() {
-                            if let Ok(saved) = std::fs::read_to_string(profile_preference(home)) {
-                                let saved = saved.trim();
-                                if let Err(error) = engine.select_profile(saved) {
-                                    writeln!(io::stderr().lock(), "prompt: saved profile: {error}")?;
-                                }
-                            }
-                        }
-                        if let Some(home) = current.home() {
-                            if let Ok(saved) = std::fs::read_to_string(theme_preference(home)) {
-                                if let Err(error) = engine.select_theme(saved.trim()) {
-                                    writeln!(io::stderr().lock(), "prompt: saved theme: {error}")?;
-                                }
+                            for problem in apply_saved_state(&mut engine, home) {
+                                writeln!(io::stderr().lock(), "prompt: {problem}")?;
                             }
                         }
                         native_prompt = Some(engine);
@@ -727,10 +758,10 @@ pub fn run_interactive(session: &mut ShellSession, color: ColorPolicy) -> io::Re
                 let ascii = environment.iter().any(|(key, value)| {
                     (key == "LC_ALL" || key == "LANG") && (value == "C" || value == "POSIX")
                 });
-                match crate::native_prompt::render_output(&output, &theme, terminal_width(), ascii)
+                match crate::native_prompt::render_output_with(&output, &theme, terminal_width(), ascii)
                 {
-                    Ok((rendered, marker)) => {
-                        prompt = Some(crate::SparshPrompt::native(rendered, marker));
+                    Ok((rendered, markers)) => {
+                        prompt = Some(crate::SparshPrompt::native(rendered, markers, session.last_status()));
                         active_backend = "native";
                     }
                     Err(message) if last_native_error.as_deref() != Some(&message) => {
@@ -1101,7 +1132,7 @@ mod tests {
             assert!(message(call(source, &mut engine)).contains("usage"), "{source}");
         }
         // Everything that needs the native engine reports one typed problem when none is loaded.
-        for source in ["prompt profile list", "prompt cache clear", "prompt module disable rust", "prompt theme list", "prompt theme use missing"] {
+        for source in ["prompt profile list", "prompt cache clear", "prompt module disable rust", "prompt theme list", "prompt theme set missing"] {
             assert_eq!(code(call(source, &mut engine)), "prompt.no-configuration", "{source}");
         }
         let unknown = match call("prompt profil list", &mut engine) {
@@ -1110,8 +1141,9 @@ mod tests {
         };
         assert_eq!(unknown.code, "prompt.unknown-command");
         assert_eq!(unknown.suggestion.as_deref(), Some("did you mean `profile`?"));
-        assert_eq!(code(call("prompt profile use", &mut engine)), "prompt.usage");
-        assert_eq!(code(call("prompt theme save", &mut engine)), "prompt.usage");
+        assert_eq!(code(call("prompt profile set", &mut engine)), "prompt.usage");
+        assert_eq!(code(call("prompt theme set", &mut engine)), "prompt.usage");
+        assert_eq!(code(call("prompt theme save x", &mut engine)), "prompt.removed");
         assert_eq!(code(call("prompt module disable", &mut engine)), "prompt.usage");
         assert_eq!(code(call("prompt inspect missing", &mut engine)), "prompt.unknown-module");
         // Status and doctor are records, so they can be queried instead of parsed.

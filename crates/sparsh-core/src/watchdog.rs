@@ -47,14 +47,14 @@ pub fn current_phase() -> (&'static str, &'static str) {
 }
 
 /// Seconds a worker may spend compiling a configuration. `SPARSH_CONFIG_TIMEOUT_SECS` overrides it.
-/// The default is generous: a cold compile of the full SDK takes well under a second in release
-/// builds, so anything near this is a hang, not a slow disk.
+/// The default is generous: a cold compile of the full 30-profile catalog takes about 30 s, and the
+/// result is cached afterwards, so anything near this is a hang, not a slow disk.
 pub fn config_timeout() -> Duration {
     let seconds = std::env::var("SPARSH_CONFIG_TIMEOUT_SECS")
         .ok()
         .and_then(|value| value.parse::<f64>().ok())
         .filter(|value| value.is_finite() && *value > 0.0)
-        .unwrap_or(20.0);
+        .unwrap_or(90.0);
     Duration::from_secs_f64(seconds.min(3600.0))
 }
 
@@ -123,6 +123,24 @@ mod tests {
 
     #[test]
     fn expiry_reports_the_running_phase() {
+        if std::env::var_os("SPARSH_WATCHDOG_TEST_CHILD").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "watchdog::tests::expiry_reports_the_running_phase",
+                    "--test-threads=1",
+                ])
+                .env("SPARSH_WATCHDOG_TEST_CHILD", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "isolated watchdog test failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         let fired = Arc::new(AtomicBool::new(false));
         let seen = Arc::clone(&fired);
         phase("evaluate");

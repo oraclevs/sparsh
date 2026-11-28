@@ -12,7 +12,7 @@ pub struct Abbreviation {
     pub command: Option<String>,
 }
 
-const HEADER: &str = "// Managed by `abbr`. Edit entries here using SPA syntax.\n#[emit]\nvar abbreviations: List<Record> = ";
+const HEADER: &str = "// Managed by `abbr`. Edit entries here using SPA syntax.\nvar abbreviations: List<Record> = ";
 
 pub fn path(home: &Path) -> PathBuf {
     home.join(".sparsh/src/abbreviations.spar")
@@ -100,7 +100,7 @@ fn encode(items: &[Abbreviation]) -> String {
         }
         source.push_str("; }");
     }
-    source.push_str("];\n");
+    source.push_str("];\nvar sparOutput: Record = { abbreviations: abbreviations; };\n");
     source
 }
 
@@ -262,7 +262,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let path = path(home.path());
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, "#[emit]\nvar abbreviations: List<Record> = [];\n").unwrap();
+        fs::write(&path, "var abbreviations: List<Record> = [];\nvar sparOutput: Record = { abbreviations: abbreviations; };\n").unwrap();
         assert!(run(&["add".into(), "x".into(), "xyz".into()], home.path()).is_err());
     }
 }

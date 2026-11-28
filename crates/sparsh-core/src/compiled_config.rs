@@ -368,7 +368,7 @@ pub fn publish(root: &Path, dependencies: &[PathBuf], artifacts: &Artifacts) -> 
     let manifest = Manifest {
         format: FORMAT, compiler: env!("CARGO_PKG_VERSION").into(), bitcode: BITCODE_VERSION.into(), generation,
         seq, created: now(), profile: root_text(root, "prompt-profile"), theme: root_text(root, "prompt-theme"),
-        source, packages: dependency_digest(&inputs, "spar.package.lock.spar"),
+        source, packages: dependency_digest(&inputs, "SparLock.spar"),
         inputs, program: program_hash, session: session_hash, config: config_hash,
     };
     let payload = bitcode::serialize(&manifest).map_err(|error| error.to_string())?;

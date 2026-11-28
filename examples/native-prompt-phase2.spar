@@ -1,12 +1,12 @@
-import pkg {
+use pkg sparsh::{
     SparshConfig,
     SparshPrompt,
     SparshPromptLayoutNode,
     SparshPromptThemeOverrides
-} from "sparsh";
-import pkg { promptMinimal, promptGruvbox, promptCatppuccin, promptMonochrome, promptPowerline } from "sparshThemes";
-import pkg { directoryModule, gitModule, rustModule } from "sparshDetectors";
-import pkg { justModule } from "communityDetector";
+};
+use pkg sparshThemes::{ promptMinimal, promptGruvbox, promptCatppuccin, promptMonochrome, promptPowerline };
+use pkg sparshDetectors::{ directoryModule, gitModule, rustModule };
+use pkg communityDetector::{ justModule };
 
 fn configuration() -> SparshConfig {
     return SparshConfig(prompt: some(value: SparshPrompt(

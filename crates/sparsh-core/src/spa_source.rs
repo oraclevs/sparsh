@@ -9,7 +9,7 @@ pub(crate) fn emit(source: &str, path: &Path) -> Result<serde_json::Value, Strin
         .with_package_command("pkg");
     if let Some(root) = base
         .ancestors()
-        .find(|dir| dir.join("spar.package.spar").is_file())
+        .find(|dir| dir.join("SparManifest.spar").is_file())
     {
         let lock = root.join(spar::package::PACKAGE_LOCK_FILE);
         if lock.is_file() {

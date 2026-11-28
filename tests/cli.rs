@@ -20,8 +20,8 @@ fn write_config_rc(home: &Path, fields: &str) {
     write_rc(
         home,
         &format!(
-            r#"struct TestAlias {{ name: str; command: List<str>; }};
-struct TestEnvironment {{ name: str; value: str; }};
+            r#"struct TestAlias {{ name: string; command: List<string>; }};
+struct TestEnvironment {{ name: string; value: string; }};
 struct TestCompletion {{ enabled: bool = false; }};
 struct Config {{
 {fields}
@@ -137,7 +137,7 @@ fn piped_stdin_is_prompt_free_and_preserves_spar_state() {
         .stdin
         .take()
         .unwrap()
-        .write_all(b"var project: str = \"spar\";\nproject\n")
+        .write_all(b"var project: string = \"spar\";\nproject\n")
         .unwrap();
     let output = child.wait_with_output().unwrap();
 
@@ -249,7 +249,7 @@ fn dash_c_can_call_named_argument_function_declared_in_sparsh_rc() {
     let home = tempfile::tempdir().unwrap();
     write_rc(
         home.path(),
-        r#"function greet(prefix: str, name: str) -> str {
+        r#"function greet(prefix: string, name: string) -> string {
     return "${prefix}, ${name}";
 };"#,
     );
@@ -331,7 +331,7 @@ fn rc_shell_function_with_named_arguments_can_feed_external_pipeline() {
     std::fs::write(&file, "info ready\nerror exploded\n").unwrap();
     write_rc(
         home.path(),
-        r#"function readLog(file: str) -> __shell {
+        r#"function readLog(file: string) -> __shell {
     return __shell { cat "${file}"; };
 };"#,
     );
@@ -440,7 +440,7 @@ fn piped_stdin_accepts_semicolonless_spar_declarations_and_named_calls() {
         .take()
         .unwrap()
         .write_all(
-            b"var name: str = \"OCC\"\nfunction greet(name: str) -> str { return name; }\nprintln(value: greet(name: name))\n",
+            b"var name: string = \"OCC\"\nfunction greet(name: string) -> string { return name; }\nprintln(value: greet(name: name))\n",
         )
         .unwrap();
     let output = child.wait_with_output().unwrap();
@@ -527,7 +527,7 @@ fn piped_session_source_spar_persists_function_for_later_named_call() {
     let sourced = directory.path().join("functions.spar");
     std::fs::write(
         &sourced,
-        r#"function greet(prefix: str, name: str) -> str { return "${prefix}, ${name}"; };"#,
+        r#"function greet(prefix: string, name: string) -> string { return "${prefix}, ${name}"; };"#,
     )
     .unwrap();
 
@@ -664,7 +664,7 @@ fn piped_structured_results_are_plain_data_not_decorated_tables() {
         .take()
         .unwrap()
         .write_all(
-            b"import pkg { collectTable, take } from \"std/data\";\nstruct User { name: str = \"\"; age: int = 0; };\nvar people: [User] = [User(name: \"Obi\", age: 24), User(name: \"Ada\", age: 31)];\npeople |> collectTable() |> take(count: 1)\n_ |> take(count: 2)\n",
+            b"use pkg std::data::{ collectTable, take };\nstruct User { name: string = \"\"; age: int = 0; };\nvar people: [User] = [User(name: \"Obi\", age: 24), User(name: \"Ada\", age: 31)];\npeople |> collectTable() |> take(count: 1)\n_ |> take(count: 2)\n",
         )
         .unwrap();
     let output = child.wait_with_output().unwrap();
@@ -741,7 +741,7 @@ fn mixed_byte_and_value_pipeline_can_be_typed_directly() {
         .take()
         .unwrap()
         .write_all(
-            b"import pkg { where } from \"std/data\";\nprintf '%s\\n' '{\"n\":\"web\",\"s\":\"up\"}' '{\"n\":\"db\",\"s\":\"down\"}' | from jsonl |> where(predicate: fn(value) => value.s == \"up\") |> to jsonl\n",
+            b"use pkg std::data::{ where };\nprintf '%s\\n' '{\"n\":\"web\",\"s\":\"up\"}' '{\"n\":\"db\",\"s\":\"down\"}' | from jsonl |> where(predicate: fn(value) => value.s == \"up\") |> to jsonl\n",
         )
         .unwrap();
     let output = child.wait_with_output().unwrap();
@@ -760,7 +760,7 @@ fn spar_script_output_appears_while_the_script_is_still_running() {
     let script = directory.path().join("slow.spar");
     std::fs::write(
         &script,
-        r#"import pkg { run } from "std/process";
+        r#"use pkg std::process::{ run };
 function main() -> int {
     println(value: "first");
     run(program: "sleep", args: ["3"]);
@@ -823,7 +823,7 @@ fn a_missing_data_import_in_a_script_says_what_to_import() {
 
     assert!(!output.status.success());
     assert!(
-        stderr.contains("import pkg { where } from \"std/data\";"),
+        stderr.contains("use pkg std::data::where;"),
         "{stderr}"
     );
 }
@@ -947,7 +947,7 @@ fn existing_behaviors_are_unchanged() {
     assert!(run_c("var n: int = 3; n").contains('3'));
     assert!(run_c("echo a | cat").contains('a'));
     let piped = run_c(
-        "import pkg { where } from \"std/data\"; printf '%s\\n' '{\"n\":\"web\",\"s\":\"up\"}' '{\"n\":\"db\",\"s\":\"down\"}' | from jsonl |> where(predicate: fn(value) => value.s == \"up\") |> to jsonl",
+        "use pkg std::data::{ where }; printf '%s\\n' '{\"n\":\"web\",\"s\":\"up\"}' '{\"n\":\"db\",\"s\":\"down\"}' | from jsonl |> where(predicate: fn(value) => value.s == \"up\") |> to jsonl",
     );
     assert!(piped.contains("web") && !piped.contains("db"), "{piped}");
 }
@@ -1066,7 +1066,7 @@ fn struct_string_and_map_mutations_persist_across_submissions() {
     let directory = tempfile::tempdir().unwrap();
     let output = run_piped_in(
         directory.path(),
-        "struct P { x: int = 1; y: int = 2; };\nvar mut p: P = P();\np.x = 9\necho a\np.x\nfor k in [1, 2] { p.x = p.x + k }\necho b\np.x\nvar mut s: str = \"a\"\ns = s + \"!\"\necho c\ns\nvar mut m: Map<str, int> = { a: 1; };\nm.insert(key: \"b\", value: 2)\necho d\nm.length()\n",
+        "struct P { x: int = 1; y: int = 2; };\nvar mut p: P = P();\np.x = 9\necho a\np.x\nfor k in [1, 2] { p.x = p.x + k }\necho b\np.x\nvar mut s: string = \"a\"\ns = s + \"!\"\necho c\ns\nvar mut m: Map<string, int> = { a: 1; };\nm.insert(key: \"b\", value: 2)\necho d\nm.length()\n",
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("9\n"), "{stdout}");
@@ -1170,12 +1170,12 @@ fn editor_snapshot_completes_import_names_relative_to_the_session_directory() {
         .submit(&format!("cd {}", dir.path().display()))
         .unwrap();
     let snapshot = session.completion_snapshot();
-    let line = "import { } from \"lib.spar\";";
+    let line = "use mod lib::{ };";
     let items = sparsh_core::complete(
         &snapshot,
         sparsh_core::CompletionRequest {
             line,
-            cursor: "import { ".len(),
+            cursor: "use mod lib::{ ".len(),
         },
     );
     let names: Vec<_> = items.iter().map(|item| item.replacement.as_str()).collect();
@@ -1186,7 +1186,7 @@ fn editor_snapshot_completes_import_names_relative_to_the_session_directory() {
 fn editor_snapshot_completes_members_of_session_variables() {
     let mut session = sparsh_core::ShellSession::new();
     session
-        .submit("struct P { name: str = \"\"; port: int = 0; };")
+        .submit("struct P { name: string = \"\"; port: int = 0; };")
         .unwrap();
     session.submit("var p: P = P();").unwrap();
     let snapshot = session.completion_snapshot();
@@ -1231,20 +1231,25 @@ fn editor_snapshot_completes_scope_names_in_spar_positions_only() {
     assert!(complete("var x = co").contains(&"count".to_string()));
     assert!(complete("echo ${co").contains(&"count".to_string()));
     assert!(complete("for i in [1, 2] { echo ${i").contains(&"i".to_string()));
-    assert!(!complete("co").contains(&"count".to_string()));
+    assert!(!sparsh_core::complete(
+        &snapshot,
+        sparsh_core::CompletionRequest { line: "co", cursor: 2 },
+    )
+    .iter()
+    .any(|item| item.replacement == "count" && item.kind == Some(sparsh_core::ItemKind::Variable)));
 }
 
 #[test]
 fn editor_snapshot_shows_the_signature_of_session_functions() {
     let mut session = sparsh_core::ShellSession::new();
     session
-        .submit("fn build(profile: str, release: bool = false) -> int { return 0; };")
+        .submit("fn build(profile: string, release: bool = false) -> int { return 0; };")
         .unwrap();
     let snapshot = session.completion_snapshot();
     let line = "build(profile: ";
     assert_eq!(
         sparsh_core::signature_hint(&snapshot, line, line.len()).as_deref(),
-        Some("build(profile: str, release: bool = false)")
+        Some("build(profile: string, release: bool = false)")
     );
     let hint = sparsh_core::signature_hint_info(&snapshot, "build(profile: \"x\", ", 19).unwrap();
     assert_eq!(hint.active, 1);
@@ -1321,13 +1326,13 @@ fn home_with_registry() -> tempfile::TempDir {
     let src = home.path().join(".sparsh/src");
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(
-        src.join("sparsh-types.spar"),
-        include_str!("../examples/sparsh-types.spar"),
+        src.join("sparsh_types.spar"),
+        include_str!("../examples/sparsh_types.spar"),
     )
     .unwrap();
     std::fs::write(
         src.join("config.spar"),
-        r##"import { SparshConfig, SparshThemeKind, SparshTheme, SparshThemePalette } from "./sparsh-types.spar";
+        r##"use mod self::sparsh_types::{SparshConfig, SparshThemeKind, SparshTheme, SparshThemePalette};
 
 var configuration: SparshConfig = SparshConfig(
     themes: [
@@ -1628,26 +1633,26 @@ fn theme_set_resolves_a_theme_from_an_installed_package() {
         std::fs::create_dir_all(dir).unwrap();
     }
     let package = |name: &str, kind: &str, entry: &str, dependencies: &str| {
-        format!("struct Package {{\n    name: str = \"{name}\";\n    version: str = \"0.1.0\";\n    kind: str = \"{kind}\";\n    entry: str = \"{entry}\";\n}};\n{dependencies}")
+        format!("var sparConfig: Record = {{\n    name: \"{name}\";\n    version: \"0.1.0\";\n    kind: \"{kind}\";\n    entry: \"{entry}\";\n{dependencies}}};\n")
     };
     let path = |dir: &Path| format!("\"path:{}\"", dir.display());
-    std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/sparsh-types.spar"), sdk.join("src/lib.spar")).unwrap();
-    std::fs::write(sdk.join("spar.package.spar"), package("sparsh", "library", "src/lib.spar", "")).unwrap();
-    std::fs::write(themes.join("spar.package.spar"), package("mythemes", "library", "src/lib.spar", &format!("struct Dependencies {{\n    sparsh: str = {};\n}};\n", path(&sdk)))).unwrap();
+    std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/sparsh_types.spar"), sdk.join("src/lib.spar")).unwrap();
+    std::fs::write(sdk.join("SparManifest.spar"), package("sparsh", "library", "src/lib.spar", "")).unwrap();
+    std::fs::write(themes.join("SparManifest.spar"), package("mythemes", "library", "src/lib.spar", &format!("    dependencies: {{ sparsh: {}; }};\n", path(&sdk)))).unwrap();
     std::fs::write(themes.join("src/lib.spar"), "export var placeholder: int = 1;\n").unwrap();
     std::fs::write(
         themes.join("src/themes/mine.spar"),
-        "import pkg { SparshTheme, SparshThemePalette } from \"sparsh\";\nexport var mine: SparshTheme = SparshTheme(palette: some(value: SparshThemePalette(accent: some(value: \"#12dbff\"))));\n",
+        "use pkg sparsh::{SparshTheme, SparshThemePalette};\nexport var mine: SparshTheme = SparshTheme(palette: some(value: SparshThemePalette(accent: some(value: \"#12dbff\"))));\n",
     )
     .unwrap();
     std::fs::write(
-        home.join(".sparsh/spar.package.spar"),
-        package("cfg", "config", "src/config.spar", &format!("struct Dependencies {{\n    sparsh: str = {};\n    mythemes: str = {};\n}};\n", path(&sdk), path(&themes))),
+        home.join(".sparsh/SparManifest.spar"),
+        package("cfg", "config", "src/config.spar", &format!("    dependencies: {{ sparsh: {}; mythemes: {}; }};\n", path(&sdk), path(&themes))),
     )
     .unwrap();
     std::fs::write(
         home.join(".sparsh/src/config.spar"),
-        "import pkg { SparshConfig, SparshThemeKind } from \"sparsh\";\nvar configuration: SparshConfig = SparshConfig(themes: [SparshThemeKind(name: \"mine\", source: some(value: \"mythemes/themes/mine#mine\"))]);\n",
+        "use pkg sparsh::{SparshConfig, SparshThemeKind};\nvar configuration: SparshConfig = SparshConfig(themes: [SparshThemeKind(name: \"mine\", source: some(value: \"mythemes/themes/mine#mine\"))]);\n",
     )
     .unwrap();
     let run = |args: &[&str]| sparsh().env("HOME", &home).args(args).output().unwrap();

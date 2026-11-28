@@ -17,6 +17,8 @@ pub struct Segment {
     pub visible: bool,
     pub separator: String,
     pub fill: bool,
+    /// Added inside both sides of the text; painted with the segment's own colours.
+    pub pad: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -24,6 +26,17 @@ pub struct Layout {
     pub left: Vec<Vec<Segment>>,
     pub right: Vec<Segment>,
     pub continuation: Vec<Segment>,
+    /// Caps around the first left line: `(text, fallback)` painted with the neighbouring segment background.
+    pub start: String,
+    pub end: String,
+}
+
+/// Painted prompt markers: the ordinary one, the one after a failed command, and the vi normal-mode one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Markers {
+    pub insert: String,
+    pub failure: String,
+    pub normal: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,7 +74,40 @@ pub fn render_output(
     width: usize,
     ascii: bool,
 ) -> Result<(Rendered, String), String> {
+    render_output_with(output, theme, width, ascii).map(|(rendered, markers)| (rendered, markers.insert))
+}
+
+/// Foreground, background and text style of a theme style id, with the theme defaults underneath.
+fn style_parts(
+    prompt_theme: &sparsh_core::NativePromptTheme,
+    id: Option<&String>,
+) -> Result<(Option<ColorSpec>, Option<ColorSpec>, TextStyle), String> {
+    let style = id.and_then(|id| prompt_theme.styles.get(id));
+    let color = |own: Option<&String>, default: Option<&String>| {
+        own.or(default).map(|name| sparsh_core::parse_color(name)).transpose()
+    };
+    Ok((
+        color(style.and_then(|style| style.foreground.as_ref()), prompt_theme.foreground.as_ref())?,
+        color(style.and_then(|style| style.background.as_ref()), None)?,
+        TextStyle {
+            bold: style.and_then(|style| style.bold).unwrap_or(false),
+            dim: style.and_then(|style| style.dim).unwrap_or(false),
+            italic: style.and_then(|style| style.italic).unwrap_or(false),
+            underline: style.and_then(|style| style.underline).unwrap_or(false),
+        },
+    ))
+}
+
+pub fn render_output_with(
+    output: &sparsh_core::NativePromptOutput,
+    theme: &Theme,
+    width: usize,
+    ascii: bool,
+) -> Result<(Rendered, Markers), String> {
     let prompt_theme = &output.theme;
+    // Powerline glyphs need a patched font: plain ASCII output drops the caps and separates with a space.
+    let separator: &str = if ascii { " " } else { &prompt_theme.separator };
+    let (left_start, left_end) = if ascii { ("", "") } else { (prompt_theme.left_start.as_str(), prompt_theme.left_end.as_str()) };
     let mut segments = Vec::new();
     for source in &output.segments {
         let named_style = source
@@ -86,7 +132,11 @@ pub fn render_output(
             source.module.as_str(),
             Segment {
                 text: source.text.clone(),
-                icon: source.icon.clone(),
+                icon: match named_style.and_then(|style| style.icon.as_ref()).filter(|_| !ascii || source.ascii_icon.is_none()) {
+                    Some(icon) if icon.is_empty() || ascii => None,
+                    Some(icon) => Some(icon.clone()),
+                    None => source.icon.clone(),
+                },
                 ascii_icon: source.ascii_icon.clone(),
                 foreground,
                 background,
@@ -103,22 +153,39 @@ pub fn render_output(
                 visible: true,
                 separator: String::new(),
                 fill: false,
+                pad: String::new(),
             },
         ));
     }
-    let marker_color = prompt_theme
-        .foreground
-        .as_ref()
-        .map(|name| sparsh_core::parse_color(name))
-        .transpose()?;
-    let marker = theme.paint_segment(
-        marker_color,
-        None,
-        TextStyle::default(),
-        &prompt_theme.marker,
-    );
+    if !prompt_theme.segment_padding.is_empty() {
+        for (_, segment) in &mut segments {
+            if segment.background.is_some() {
+                segment.pad = prompt_theme.segment_padding.clone();
+            }
+        }
+    }
+    let paint_marker = |text: &str, style: Option<&String>| -> Result<String, String> {
+        let (foreground, background, text_style) = style_parts(prompt_theme, style)?;
+        Ok(theme.paint_segment(foreground, background, text_style, text))
+    };
+    let markers = Markers {
+        insert: paint_marker(&prompt_theme.marker, prompt_theme.marker_style.as_ref())?,
+        failure: paint_marker(
+            prompt_theme.marker_failure.as_ref().unwrap_or(&prompt_theme.marker),
+            prompt_theme.marker_failure_style.as_ref().or(prompt_theme.marker_style.as_ref()),
+        )?,
+        normal: paint_marker(
+            prompt_theme.marker_normal.as_ref().unwrap_or(&prompt_theme.marker),
+            prompt_theme.marker_normal_style.as_ref().or(prompt_theme.marker_style.as_ref()),
+        )?,
+    };
+    let (continuation_foreground, continuation_background, continuation_style) =
+        style_parts(prompt_theme, prompt_theme.continuation_style.as_ref())?;
     let continuation = Segment {
         text: prompt_theme.continuation.clone(),
+        foreground: continuation_foreground.filter(|_| prompt_theme.continuation_style.is_some()),
+        background: continuation_background,
+        style: continuation_style,
         visible: true,
         ..Segment::default()
     };
@@ -132,7 +199,7 @@ pub fn render_output(
                 &mut left
             };
             if !side.is_empty() {
-                segment.separator = prompt_theme.separator.clone();
+                segment.separator = separator.to_owned();
             }
             side.push(segment);
         }
@@ -144,12 +211,16 @@ pub fn render_output(
             },
             right,
             continuation: vec![continuation],
+            start: left_start.to_owned(),
+            end: left_end.to_owned(),
         }
     } else {
-        let mut layout = layout_from_nodes(&prompt_theme.layout, &segments, width, &prompt_theme.separator)?;
+        let mut layout = layout_from_nodes(prompt_theme, &segments, width, separator)?;
         if layout.continuation.is_empty() {
             layout.continuation.push(continuation);
         }
+        layout.start = left_start.to_owned();
+        layout.end = left_end.to_owned();
         layout
     };
     Ok((
@@ -157,19 +228,46 @@ pub fn render_output(
             &layout,
             theme,
             width,
-            display_width(&prompt_theme.marker),
+            display_width(&prompt_theme.marker)
+                .max(prompt_theme.marker_failure.as_deref().map_or(0, display_width))
+                .max(prompt_theme.marker_normal.as_deref().map_or(0, display_width)),
             ascii,
         ),
-        marker,
+        markers,
     ))
 }
 
+/// A segment drawn from a theme style: its colours, text style and (for slots) the empty-slot text.
+fn styled_segment(
+    prompt_theme: &sparsh_core::NativePromptTheme,
+    style: &str,
+    text: String,
+) -> Result<Segment, String> {
+    // A style the active theme does not define draws with the theme defaults, so a theme can be swapped under
+    // any profile: only an unknown id is ignored, never an error.
+    let id = (!style.is_empty() && prompt_theme.styles.contains_key(style)).then(|| style.to_owned());
+    let named = id.as_ref().and_then(|id| prompt_theme.styles.get(id));
+    let (foreground, background, text_style) = style_parts(prompt_theme, id.as_ref())?;
+    let icon = named.and_then(|named| named.icon.clone()).filter(|icon| !icon.is_empty());
+    Ok(Segment {
+        text,
+        icon,
+        foreground,
+        background,
+        style: text_style,
+        visible: true,
+        pad: if background.is_some() { prompt_theme.segment_padding.clone() } else { String::new() },
+        ..Segment::default()
+    })
+}
+
 fn layout_from_nodes(
-    nodes: &[sparsh_core::NativePromptLayoutNode],
+    prompt_theme: &sparsh_core::NativePromptTheme,
     segments: &[(&str, Segment)],
     width: usize,
     separator: &str,
 ) -> Result<Layout, String> {
+    let nodes = &prompt_theme.layout;
     let mut fragments: Vec<Vec<Vec<Segment>>> = Vec::with_capacity(nodes.len());
     for (index, node) in nodes.iter().enumerate() {
         if node.children.iter().any(|child| *child >= index) {
@@ -183,11 +281,30 @@ fn layout_from_nodes(
                     .filter(|(module, _)| *module == node.value)
                     .map(|(_, segment)| segment.clone()),
             ),
+            "text" | "separator" if !node.style.is_empty() => {
+                lines[0].push(styled_segment(prompt_theme, &node.style, node.value.clone())?)
+            }
             "text" | "separator" => lines[0].push(Segment {
                 text: node.value.clone(),
                 visible: true,
                 ..Segment::default()
             }),
+            "slot" => {
+                let found: Vec<Segment> = segments
+                    .iter()
+                    .filter(|(module, _)| *module == node.value)
+                    .map(|(_, segment)| segment.clone())
+                    .collect();
+                if found.is_empty() {
+                    // an empty segment keeps the slot's background so the separators around it still draw
+                    let mut empty = styled_segment(prompt_theme, &node.style, String::new())?;
+                    empty.pad = String::new();
+                    empty.icon = None;
+                    lines[0].push(empty);
+                } else {
+                    lines[0].extend(found);
+                }
+            }
             "spacer" => lines[0].push(Segment {
                 text: " ".repeat(node.value.parse::<usize>().unwrap_or(1).min(width)),
                 visible: true,
@@ -212,7 +329,7 @@ fn layout_from_nodes(
                     } else {
                         let mut child_lines = fragments[*child].clone().into_iter();
                         if let Some(mut first) = child_lines.next() {
-                            if !lines.last().unwrap().is_empty() && node.kind == "row" && nodes[*child].kind == "module" {
+                            if !lines.last().unwrap().is_empty() && node.kind == "row" && matches!(nodes[*child].kind.as_str(), "module" | "slot") {
                                 if let Some(segment) = first.first_mut() {
                                     if segment.separator.is_empty() {
                                         segment.separator = separator.to_owned();
@@ -285,8 +402,37 @@ fn render_with_marker(
         } else {
             width
         };
-        let (rendered, line_width) = render_line(line, theme, line_budget, ascii);
+        let cap_width = if index == 0 && !line.is_empty() {
+            display_width(&layout.start) + display_width(&layout.end)
+        } else {
+            0
+        };
+        // Too narrow: drop whole trailing segments (time, then language, ...) instead of cutting one in half.
+        let mut kept: &[Segment] = line;
+        while kept.len() > 1
+            && !kept.iter().any(|segment| segment.fill)
+            && render_line(kept, theme, 4096, ascii).1 + cap_width > line_budget
+        {
+            kept = &kept[..kept.len() - 1];
+        }
+        let (mut rendered, mut line_width) =
+            render_line(kept, theme, line_budget.saturating_sub(cap_width), ascii);
+        let line = kept;
         if index == 0 {
+            let background = |segment: Option<&Segment>| segment.and_then(|segment| segment.background);
+            let mut visible = line.iter().filter(|segment| segment.visible);
+            let first = visible.next();
+            let last = visible.last().or(first);
+            if !layout.start.is_empty() && first.is_some() {
+                let cap = theme.paint_segment(background(first), None, TextStyle::default(), &layout.start);
+                rendered = format!("{cap}{rendered}");
+                line_width += display_width(&layout.start);
+            }
+            if !layout.end.is_empty() && last.is_some() {
+                let cap = theme.paint_segment(background(last), None, TextStyle::default(), &layout.end);
+                rendered.push_str(&cap);
+                line_width += display_width(&layout.end);
+            }
             first_width = line_width;
         }
         left_lines.push(rendered);
@@ -329,6 +475,11 @@ fn render_line(segments: &[Segment], theme: &Theme, width: usize, ascii: bool) -
             Some(icon) if !segment.text.is_empty() => format!("{icon} {}", segment.text),
             Some(icon) => icon.to_string(),
             None => segment.text.clone(),
+        };
+        let text = if segment.pad.is_empty() || text.is_empty() {
+            text
+        } else {
+            format!("{pad}{text}{pad}", pad = segment.pad)
         };
         let text = if segment.fill {
             // shortcut: first fill consumes remaining width; split width when multiple fills are needed.
@@ -429,21 +580,25 @@ mod tests {
                         kind: "text".into(),
                         value: "A".into(),
                         children: vec![],
+                        style: String::new(),
                     },
                     sparsh_core::NativePromptLayoutNode {
                         kind: "fill".into(),
                         value: ".".into(),
                         children: vec![],
+                        style: String::new(),
                     },
                     sparsh_core::NativePromptLayoutNode {
                         kind: "text".into(),
                         value: "B".into(),
                         children: vec![],
+                        style: String::new(),
                     },
                     sparsh_core::NativePromptLayoutNode {
                         kind: "row".into(),
                         value: String::new(),
                         children: vec![0, 1, 2],
+                        style: String::new(),
                     },
                 ],
                 ..Default::default()
@@ -460,6 +615,7 @@ mod tests {
             left: vec![vec![segment("e\u{301}中")]],
             right: vec![segment("right")],
             continuation: vec![],
+            ..Layout::default()
         };
         let rendered = render(&layout, &Theme::plain(), 4, false);
         assert_eq!(rendered.left, "e\u{301}中");
@@ -544,6 +700,96 @@ mod tests {
         )));
     }
 
+    fn powerline_output() -> sparsh_core::NativePromptOutput {
+        let mut styles = std::collections::HashMap::new();
+        styles.insert(
+            "a".to_string(),
+            sparsh_core::NativePromptStyle {
+                background: Some("red".into()),
+                icon: Some("I".into()),
+                ..Default::default()
+            },
+        );
+        styles.insert(
+            "slot".to_string(),
+            sparsh_core::NativePromptStyle { background: Some("green".into()), icon: Some("S".into()), ..Default::default() },
+        );
+        styles.insert(
+            "bad".to_string(),
+            sparsh_core::NativePromptStyle { foreground: Some("red".into()), ..Default::default() },
+        );
+        let node = |kind: &str, value: &str, style: &str, children: Vec<usize>| sparsh_core::NativePromptLayoutNode {
+            kind: kind.into(),
+            value: value.into(),
+            children,
+            style: style.into(),
+        };
+        sparsh_core::NativePromptOutput {
+            segments: vec![sparsh_core::NativePromptSegment {
+                module: "m1".into(),
+                text: "A".into(),
+                style: Some("a".into()),
+                ..Default::default()
+            }],
+            theme: sparsh_core::NativePromptTheme {
+                styles,
+                separator: "|".into(),
+                marker: ">".into(),
+                marker_failure: Some("x".into()),
+                marker_failure_style: Some("bad".into()),
+                marker_normal: Some("n".into()),
+                left_start: "(".into(),
+                left_end: ")".into(),
+                segment_padding: " ".into(),
+                layout: vec![
+                    node("module", "m1", "", vec![]),
+                    node("slot", "m2", "slot", vec![]),
+                    node("row", "", "", vec![0, 1]),
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn caps_padding_slots_icons_and_markers_follow_the_theme() {
+        let output = powerline_output();
+        let (rendered, markers) = render_output_with(&output, &Theme::plain(), 80, false).unwrap();
+        // start cap, padded icon+text, separator before the empty slot, end cap; the empty slot draws no icon
+        assert_eq!(rendered.left, "( I A |)");
+        assert_eq!((markers.insert.as_str(), markers.failure.as_str(), markers.normal.as_str()), (">", "x", "n"));
+        let colored = Theme::colored();
+        let (rendered, markers) = render_output_with(&output, &colored, 80, false).unwrap();
+        assert!(rendered.left.starts_with(&colored.paint_segment(Some(ColorSpec::Indexed(1)), None, TextStyle::default(), "(")));
+        assert!(rendered.left.ends_with(&colored.paint_segment(Some(ColorSpec::Indexed(2)), None, TextStyle::default(), ")")));
+        assert_eq!(markers.failure, colored.paint_segment(Some(ColorSpec::Indexed(1)), None, TextStyle::default(), "x"));
+    }
+
+    #[test]
+    fn narrow_width_drops_trailing_segments_whole_and_keeps_the_caps() {
+        let mut one = segment("alpha");
+        one.background = Some(ColorSpec::Indexed(1));
+        let mut two = segment("beta");
+        two.background = Some(ColorSpec::Indexed(2));
+        two.separator = "|".into();
+        let layout = Layout {
+            left: vec![vec![one, two]],
+            start: "(".into(),
+            end: ")".into(),
+            ..Layout::default()
+        };
+        // "(alpha|beta)" is 12 wide; with a 2-column marker only 8 fit, so "beta" goes entirely
+        assert_eq!(render_with_marker(&layout, &Theme::plain(), 10, 2, false).left, "(alpha)");
+        assert_eq!(render_with_marker(&layout, &Theme::plain(), 20, 2, false).left, "(alpha|beta)");
+    }
+
+    #[test]
+    fn ascii_mode_drops_caps_style_icons_and_glyph_separators() {
+        let (rendered, _) = render_output_with(&powerline_output(), &Theme::plain(), 80, true).unwrap();
+        assert_eq!(rendered.left, " A  ");
+    }
+
     #[test]
     fn marker_stays_clear_and_multiline_uses_full_first_line() {
         let output = sparsh_core::NativePromptOutput {
@@ -581,6 +827,7 @@ mod tests {
             left: vec![vec![segment("12345678")], vec![]],
             right: vec![segment("R")],
             continuation: vec![],
+            ..Layout::default()
         };
         assert_eq!(
             render_with_marker(&layout, &Theme::plain(), 10, 2, false).right,
@@ -613,6 +860,10 @@ mod tests {
         )));
     }
 
+    fn themed(nodes: &[sparsh_core::NativePromptLayoutNode]) -> sparsh_core::NativePromptTheme {
+        sparsh_core::NativePromptTheme { layout: nodes.to_vec(), ..Default::default() }
+    }
+
     #[test]
     fn nested_layout_routes_sides_and_hides_missing_conditions() {
         use sparsh_core::NativePromptLayoutNode as Node;
@@ -620,6 +871,7 @@ mod tests {
             kind: kind.into(),
             value: value.into(),
             children,
+            style: String::new(),
         };
         let nodes = vec![
             node("module", "cwd", vec![]),
@@ -635,11 +887,11 @@ mod tests {
             node("row", "", vec![7, 9]),
         ];
         let cwd = segment("src");
-        let layout = layout_from_nodes(&nodes, &[("cwd", cwd.clone())], 40, " ").unwrap();
+        let layout = layout_from_nodes(&themed(&nodes), &[("cwd", cwd.clone())], 40, " ").unwrap();
         assert_eq!(render(&layout, &Theme::plain(), 40, false).left, "src\n> ");
         assert_eq!(render(&layout, &Theme::plain(), 40, false).right, "12:00");
         let layout =
-            layout_from_nodes(&nodes, &[("cwd", cwd), ("git", segment("main"))], 40, " ").unwrap();
+            layout_from_nodes(&themed(&nodes), &[("cwd", cwd), ("git", segment("main"))], 40, " ").unwrap();
         assert_eq!(
             render(&layout, &Theme::plain(), 40, false).left,
             "src / main\n> "
@@ -654,21 +906,24 @@ mod tests {
                 kind: "text".into(),
                 value: "optional".into(),
                 children: vec![],
+                style: String::new(),
             },
             Node {
                 kind: "right".into(),
                 value: String::new(),
                 children: vec![0],
+                style: String::new(),
             },
             Node {
                 kind: "conditional".into(),
                 value: "git".into(),
                 children: vec![1],
+                style: String::new(),
             },
         ];
-        let layout = layout_from_nodes(&nodes, &[], 20, " ").unwrap();
+        let layout = layout_from_nodes(&themed(&nodes), &[], 20, " ").unwrap();
         assert!(layout.right.is_empty());
-        let layout = layout_from_nodes(&nodes, &[("git", segment("main"))], 20, " ").unwrap();
+        let layout = layout_from_nodes(&themed(&nodes), &[("git", segment("main"))], 20, " ").unwrap();
         assert_eq!(
             render(&layout, &Theme::plain(), 20, false).right,
             "optional"
@@ -682,21 +937,24 @@ mod tests {
             kind: "row".into(),
             value: String::new(),
             children: vec![0],
+            ..Default::default()
         }];
-        assert!(layout_from_nodes(&invalid, &[], 20, " ").is_err());
+        assert!(layout_from_nodes(&themed(&invalid), &[], 20, " ").is_err());
         let nodes = [
             Node {
                 kind: "lineBreak".into(),
                 value: String::new(),
                 children: vec![],
+                style: String::new(),
             },
             Node {
                 kind: "right".into(),
                 value: String::new(),
                 children: vec![0],
+                style: String::new(),
             },
         ];
-        assert!(layout_from_nodes(&nodes, &[], 20, " ").is_err());
+        assert!(layout_from_nodes(&themed(&nodes), &[], 20, " ").is_err());
     }
 
     #[test]
@@ -736,6 +994,7 @@ mod tests {
             left: vec![vec![rust], vec![segment("❯ ")]],
             right: vec![],
             continuation: vec![segment("... ")],
+            ..Layout::default()
         };
         let rendered = render(&layout, &Theme::plain(), 20, true);
         assert_eq!(rendered.left, "rs 1.98.1\n❯ ");
@@ -928,26 +1187,31 @@ mod preview_tests {
                     kind: "module".into(),
                     value: "custom/git".into(),
                     children: vec![],
+                    ..Default::default()
                 },
                 Node {
                     kind: "left".into(),
                     value: String::new(),
                     children: vec![0],
+                    ..Default::default()
                 },
                 Node {
                     kind: "text".into(),
                     value: "R".into(),
                     children: vec![],
+                    ..Default::default()
                 },
                 Node {
                     kind: "right".into(),
                     value: String::new(),
                     children: vec![2],
+                    ..Default::default()
                 },
                 Node {
                     kind: "row".into(),
                     value: String::new(),
                     children: vec![1, 3],
+                    ..Default::default()
                 },
             ],
             ..Default::default()

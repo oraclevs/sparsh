@@ -239,6 +239,8 @@ impl Emitter {
             Value::List(items) => self.array(items, depth),
             Value::Table(table) => self.array(table.rows(), depth),
             Value::Int(value) => self.scalar(Some(SemanticRole::DataNumber), value.to_string()),
+            Value::UInt(value) => self.scalar(Some(SemanticRole::DataNumber), value.to_string()),
+            Value::Fixed(value) => self.scalar(Some(SemanticRole::DataNumber), value.display()),
             Value::Float(value) if value.is_finite() => {
                 self.scalar(Some(SemanticRole::DataNumber), value.to_string());
             }

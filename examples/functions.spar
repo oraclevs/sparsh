@@ -1,13 +1,13 @@
-fn greet(prefix: str, name: str) -> str {
+fn greet(prefix: string, name: string) -> string {
     return "${prefix}, ${name}";
 };
 
-fn build(profile: str) -> ShellResult<int, str> {
+fn build(profile: string) -> ShellResult<int, string> {
     cargo build --profile "${profile}";
     return ok(value: 0);
 };
 
-fn showFile(file: str) -> ShellResult<int, str> {
+fn showFile(file: string) -> ShellResult<int, string> {
     cat "${file}";
     return ok(value: 0);
 };

@@ -754,7 +754,7 @@ mod tests {
             "echo public-before",
             "stealth on",
             "echo secret-token",
-            "var password: str = \"secret-token\";",
+            "var password: string = \"secret-token\";",
             "stealth status",
             "stealth off",
             "echo public-after",
@@ -784,7 +784,7 @@ mod tests {
         let mut history = SparshHistory::open(path.clone(), 100, false).unwrap();
         history
             .save(HistoryItem::from_command_line(
-                "stealth on\nvar secret: str = \"sensitive\";",
+                "stealth on\nvar secret: string = \"sensitive\";",
             ))
             .unwrap();
         history.stealth_mode = true;
@@ -814,7 +814,7 @@ mod tests {
         history.stealth_mode = true;
         history
             .save(HistoryItem::from_command_line(
-                "var message: str = \"hello\nstealth off\nworld\";",
+                "var message: string = \"hello\nstealth off\nworld\";",
             ))
             .unwrap();
         assert!(history.stealth_mode);

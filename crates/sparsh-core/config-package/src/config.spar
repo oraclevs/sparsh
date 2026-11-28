@@ -1,19 +1,19 @@
 export struct AliasConfig {
-    name: str;
-    command: List<str>;
+    name: string;
+    command: List<string>;
 };
 
 export struct AbbreviationConfig {
-    name: str;
-    expansion: str;
+    name: string;
+    expansion: string;
     anywhere: Option<bool> = none();
 };
 
 export struct EnvironmentConfig {
-    name: str;
-    value: Option<str> = none();
-    prepend: Option<List<str>> = none();
-    append: Option<List<str>> = none();
+    name: string;
+    value: Option<string> = none();
+    prepend: Option<List<string>> = none();
+    append: Option<List<string>> = none();
 };
 
 export struct PromptPathConfig {
@@ -35,11 +35,11 @@ export struct PromptGitConfig {
 
 export struct PromptTimeConfig {
     enabled: Option<bool> = none();
-    format: Option<str> = none();
+    format: Option<string> = none();
 };
 
 export struct PromptConfig {
-    backend: Option<str> = none();
+    backend: Option<string> = none();
     showStatus: Option<bool> = none();
     showDuration: Option<bool> = none();
     durationThresholdMs: Option<int> = none();
@@ -49,7 +49,7 @@ export struct PromptConfig {
 };
 
 export struct HistoryConfig {
-    path: Option<str> = none();
+    path: Option<string> = none();
     maxEntries: Option<int> = none();
     dedupeConsecutive: Option<bool> = none();
 };
@@ -59,13 +59,13 @@ export struct CompletionConfig {
 };
 
 export struct KeybindingConfig {
-    key: str;
-    action: str;
+    key: string;
+    action: string;
 };
 
 export struct PagerKeybindingConfig {
-    key: str;
-    action: str;
+    key: string;
+    action: string;
 };
 
 export struct SparshConfig {

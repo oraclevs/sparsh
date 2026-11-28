@@ -128,7 +128,8 @@ mod tests {
     fn crashes_and_garbage_are_failures_not_retries() {
         assert!(matches!(outcome("exit 0", Duration::from_secs(5)), WorkerOutcome::Failed(m) if m.contains("malformed")));
         assert!(matches!(outcome("echo oops >&2; exit 101", Duration::from_secs(5)), WorkerOutcome::Failed(m) if m.contains("101") && m.contains("oops")));
-        assert!(matches!(outcome("kill -SEGV $$", Duration::from_secs(5)), WorkerOutcome::Failed(m) if m.contains("signal 11")));
+        let crash = outcome("kill -SEGV $$", Duration::from_secs(5));
+        assert!(matches!(&crash, WorkerOutcome::Failed(m) if m.contains("signal 11")), "{crash:?}");
     }
 
     #[test]

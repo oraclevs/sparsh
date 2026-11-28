@@ -36,7 +36,7 @@ fn materialize() -> Result<PathBuf, String> {
     write_if_changed(&root.join("config.spar"), CONFIG_SOURCE)?;
     write_if_changed(
         &root.join("lib.spar"),
-        "// Legacy Sparsh package root. New rc files use local sparsh-types.spar.\n",
+        "// Legacy Sparsh package root. New rc files use local sparsh_types.spar.\n",
     )?;
     Ok(root)
 }
@@ -56,7 +56,7 @@ mod tests {
         let root = super::package_root().unwrap();
         let source = std::fs::read_to_string(root.join("config.spar")).unwrap();
         assert!(source.contains("export type SparshConfig"));
-        assert!(source.contains("command: List<str>"));
+        assert!(source.contains("command: List<string>"));
         assert!(source.contains("keybindings?: List<KeybindingConfig>"));
     }
 }

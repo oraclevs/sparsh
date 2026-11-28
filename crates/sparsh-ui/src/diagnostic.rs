@@ -197,7 +197,7 @@ mod tests {
                 message: "command substitution exited with status 1".into(),
                 span: spar::Span::new(31, 40, 2, 9),
             }],
-            source: "function main() -> int {\n    var x: str = $(false);\n    return 0;\n};\n"
+            source: "function main() -> int {\n    var x: string = $(false);\n    return 0;\n};\n"
                 .into(),
             filename: "/tmp/main.spar".into(),
         };
@@ -205,7 +205,7 @@ mod tests {
         let text = render_error_text(&error, Some("./main.spar"), &Theme::plain());
 
         assert!(text.contains("/tmp/main.spar:2:9"), "{text}");
-        assert!(text.contains("var x: str = $(false);"), "{text}");
+        assert!(text.contains("var x: string = $(false);"), "{text}");
         assert!(!text.contains("<sparsh>:2:9"), "{text}");
     }
 

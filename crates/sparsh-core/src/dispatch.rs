@@ -218,7 +218,7 @@ mod tests {
     #[test]
     fn known_bare_variable_is_a_value_but_unknown_bare_word_is_a_command() {
         let mut session = spar::Engine::default().session();
-        session.eval("var project: str = \"spar\";").unwrap();
+        session.eval("var project: string = \"spar\";").unwrap();
 
         assert_eq!(
             classify("project", &session),
@@ -232,19 +232,19 @@ mod tests {
         let session = spar::Engine::default().session();
 
         for input in [
-            "var project: str = \"spar\";",
+            "var project: string = \"spar\";",
             "function build() -> int { return 0; };",
             "fn build() -> int { return 0; };",
             "private fn hidden() -> int { return 0; };",
             "export fn public() -> int { return 0; };",
             "private function hidden() -> int { return 0; };",
             "functionGroup Rust {}",
-            "struct Human { name: str = \"OCC\"; };",
-            "export struct Human { name: str = \"OCC\"; };",
-            "impl Human { fn greet(self) -> str { return self.name; }; };",
+            "struct Human { name: string = \"OCC\"; };",
+            "export struct Human { name: string = \"OCC\"; };",
+            "impl Human { fn greet(self) -> string { return self.name; }; };",
             "person.greet()",
             "response.json<Record>()",
-            "type Human = { name: str; };",
+            "type Human = { name: string; };",
             "enum Mode { Fast; }",
             "import \"tools.spar\" as tools;",
             "export var public: int = 1;",

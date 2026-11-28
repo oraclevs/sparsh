@@ -57,7 +57,7 @@ fn targets(context: SparshCompletionContext) -> List<SparshCandidate> {
     ];
 };
 
-#[emit] var completions: Record = {
+var completions: Record = {
     mytool: SparshCommandCompletion(
         options: [
             SparshCompletionOption(name: "--target", takesValue: true, kind: SparshValueKind::Callback, callback: SparshCallback(name: "targets", cacheSeconds: 0)),
@@ -67,6 +67,7 @@ fn targets(context: SparshCompletionContext) -> List<SparshCandidate> {
         positionals: [SparshCompletionArgument(kind: SparshValueKind::Files, extensions: [".zip"])],
     );
 };
+var sparOutput: Record = { completions: completions; };
 """
 
 
@@ -75,7 +76,7 @@ def install_fixture_home(home, repo_root):
     ssh = Path(home) / ".ssh"
     ssh.mkdir(exist_ok=True)
     (ssh / "config").write_text("Host prod staging\n  HostName example.invalid\n")
-    types = (repo_root / "examples" / "sparsh-types.spar").read_text()
+    types = (repo_root / "examples" / "sparsh_types.spar").read_text()
     target = Path(home) / ".sparsh" / "src"
     target.mkdir(parents=True, exist_ok=True)
     (target / "completions.spar").write_text(types + "\n" + USER_COMPLETIONS)

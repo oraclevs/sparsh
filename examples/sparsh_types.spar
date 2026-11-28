@@ -1,32 +1,41 @@
 /// Set only the colors that should stay fixed when Sparsh themes change.
 export struct SparshAlias {
-    name: str;
-    command: List<str>;
+    name: string;
+    command: List<string>;
 };
 
 /// Expands `name` into `expansion` in the editor while you type. By default only a command
 /// word expands. `anywhere: true` expands in argument position too; `command: "git"` expands
 /// only as an argument of that command (and implies `anywhere`).
 export struct SparshAbbreviation {
-    name: str;
-    expansion: str;
+    name: string;
+    expansion: string;
     anywhere: Option<bool> = none();
-    command: Option<str> = none();
+    command: Option<string> = none();
 };
 
 /// `abbr(name: "gs", expansion: "git status")`: expands when `gs` is the command word.
-fn abbr(name: str, expansion: str) -> SparshAbbreviation {
+fn abbr(name: string, expansion: string) -> SparshAbbreviation {
     return SparshAbbreviation(name: name, expansion: expansion);
 };
 
 /// Expands in any word position outside quotes.
-fn abbrAnywhere(name: str, expansion: str) -> SparshAbbreviation {
-    return SparshAbbreviation(name: name, expansion: expansion, anywhere: some(value: true));
+fn abbrAnywhere(name: string, expansion: string) -> SparshAbbreviation {
+    return SparshAbbreviation(
+        name: name,
+        expansion: expansion,
+        anywhere: some(value: true),
+    );
 };
 
 /// `abbrAfter(command: "git", name: "co", expansion: "checkout")`: expands `co` only right after `git`.
-fn abbrAfter(command: str, name: str, expansion: str) -> SparshAbbreviation {
-    return SparshAbbreviation(name: name, expansion: expansion, anywhere: some(value: true), command: some(value: command));
+fn abbrAfter(command: string, name: string, expansion: string) -> SparshAbbreviation {
+    return SparshAbbreviation(
+        name: name,
+        expansion: expansion,
+        anywhere: some(value: true),
+        command: some(value: command),
+    );
 };
 
 /// A small, conventional starter set. Use it as `abbreviations: sparshDefaultAbbreviations()`
@@ -39,15 +48,15 @@ fn sparshDefaultAbbreviations() -> List<SparshAbbreviation> {
         abbr(name: "gl", expansion: "git log --oneline"),
         abbr(name: "cb", expansion: "cargo build"),
         abbr(name: "cbr", expansion: "cargo build --release"),
-        abbr(name: "ct", expansion: "cargo test"),
+        abbr(name: "ct", expansion: "cargo test")
     ];
 };
 
 export struct SparshEnvironmentVariable {
-    name: str;
-    value: Option<str> = none();
-    prepend: Option<List<str>> = none();
-    append: Option<List<str>> = none();
+    name: string;
+    value: Option<string> = none();
+    prepend: Option<List<string>> = none();
+    append: Option<List<string>> = none();
 };
 
 export struct SparshPromptPath {
@@ -69,13 +78,13 @@ export struct SparshPromptGit {
 
 export struct SparshPromptTime {
     enabled: Option<bool> = none();
-    format: Option<str> = none();
+    format: Option<string> = none();
 };
 
 export struct SparshPromptSlot {
-    text: str;
-    color: Option<str> = none();
-    style: Option<List<str>> = none();
+    text: string;
+    color: Option<string> = none();
+    style: Option<List<string>> = none();
 };
 
 export struct SparshPromptThreshold {
@@ -95,7 +104,7 @@ export struct SparshPromptRight {
     slot1: Option<SparshPromptSlot> = none();
     slot2: Option<SparshPromptSlot> = none();
     slot3: Option<SparshPromptSlot> = none();
-    separator: Option<str> = none();
+    separator: Option<string> = none();
     glyphWidth: Option<int> = none();
     thresholds: Option<SparshPromptThresholds> = none();
 };
@@ -111,26 +120,40 @@ export struct SparshPromptSettings {
 };
 
 export struct SparshHistory {
-    path: Option<str> = none();
+    path: Option<string> = none();
     maxEntries: int = 10000;
     dedupeConsecutive: bool = true;
 };
 
 /// How typed text is compared with completion candidates. Smart is recommended.
-export enum SparshMatchMode { Exact, Prefix, Fuzzy, Smart };
+export enum SparshMatchMode {
+    Exact,
+    Prefix,
+    Fuzzy,
+    Smart
+};
 
 export struct SparshCompletion {
     enabled: bool = true;
     matchMode: SparshMatchMode = SparshMatchMode::Smart;
 };
 
-export enum SparshValueKind { Unknown, Nothing, Files, Directory, Executable, RemotePath, Command, Callback };
+export enum SparshValueKind {
+    Unknown,
+    Nothing,
+    Files,
+    Directory,
+    Executable,
+    RemotePath,
+    Command,
+    Callback
+};
 
 /// A completion function from your completions.spar. It runs in a separate worker process with
 /// a deadline, so a slow or broken callback never blocks typing.
 export struct SparshCallback {
     /// Name of a function `fn name(context: SparshCompletionContext) -> List<SparshCandidate>`.
-    name: str;
+    name: string;
     timeoutMs: int = 800;
     /// How long identical requests reuse the last answer.
     cacheSeconds: int = 2;
@@ -138,32 +161,42 @@ export struct SparshCallback {
     limit: int = 200;
 };
 
-export enum SparshCandidateKind { Value, File, Directory, Command, Option, Branch, Device, Package, Host };
+export enum SparshCandidateKind {
+    Value,
+    File,
+    Directory,
+    Command,
+    Option,
+    Branch,
+    Device,
+    Package,
+    Host
+};
 
 /// What a callback is told. No environment variables are passed; read what you need yourself.
 export struct SparshCompletionContext {
-    input: str;
+    input: string;
     cursor: int;
-    command: str;
-    subcommand: str;
+    command: string;
+    subcommand: string;
     /// The option whose value is being completed, or "".
-    option: str;
+    option: string;
     /// Index of the positional argument (after the subcommand).
     position: int;
-    token: str;
+    token: string;
     /// Text of the token before the cursor.
-    prefix: str;
-    cwd: str;
-    home: str;
+    prefix: string;
+    cwd: string;
+    home: string;
     /// Words already typed after the command.
-    words: List<str>;
+    words: List<string>;
 };
 
 /// One completion candidate. The shell filters and ranks by `text`.
 export struct SparshCandidate {
-    text: str;
-    label: str = "";
-    description: str = "";
+    text: string;
+    label: string = "";
+    description: string = "";
     category: SparshCandidateKind = SparshCandidateKind::Value;
     /// Byte range of the input to replace; -1 means the token being completed.
     replaceStart: int = -1;
@@ -172,15 +205,15 @@ export struct SparshCandidate {
 
 /// One flag of a command. `kind` says what its value is; leave it Unknown when you do not know.
 export struct SparshCompletionOption {
-    name: str;
-    description: str = "";
+    name: string;
+    description: string = "";
     takesValue: bool = false;
-    choices: List<str> = [];
+    choices: List<string> = [];
     kind: SparshValueKind = SparshValueKind::Unknown;
     /// For Files: only these extensions (directories stay for navigation).
-    extensions: List<str> = [];
+    extensions: List<string> = [];
     /// For Command: program and arguments whose output lines are the candidates.
-    command: List<str> = [];
+    command: List<string> = [];
     /// Header lines of that output to skip.
     commandSkip: int = 0;
     /// For Callback: the function that produces candidates.
@@ -189,17 +222,17 @@ export struct SparshCompletionOption {
 
 /// One positional argument, by position.
 export struct SparshCompletionArgument {
-    choices: List<str> = [];
+    choices: List<string> = [];
     kind: SparshValueKind = SparshValueKind::Unknown;
-    extensions: List<str> = [];
-    command: List<str> = [];
+    extensions: List<string> = [];
+    command: List<string> = [];
     commandSkip: int = 0;
     callback: SparshCallback = SparshCallback(name: "");
 };
 
 export struct SparshSubcommand {
-    name: str;
-    description: str = "";
+    name: string;
+    description: string = "";
 };
 
 /// Register as `completions: { git: SparshCommandCompletion(...); "git.checkout": SparshCommandCompletion(...); }`.
@@ -210,13 +243,13 @@ export struct SparshCommandCompletion {
 };
 
 export struct SparshKeybinding {
-    key: str;
-    action: str;
+    key: string;
+    action: string;
 };
 
 export struct SparshPagerKeybinding {
-    key: str;
-    action: str;
+    key: string;
+    action: string;
 };
 
 export struct SparshConfig {
@@ -233,8 +266,8 @@ export struct SparshConfig {
 };
 
 export struct SparshThemeStyle {
-    foreground: Option<str> = none();
-    background: Option<str> = none();
+    foreground: Option<string> = none();
+    background: Option<string> = none();
     bold: Option<bool> = none();
     dim: Option<bool> = none();
     italic: Option<bool> = none();
@@ -242,15 +275,15 @@ export struct SparshThemeStyle {
 };
 
 export struct SparshThemePalette {
-    accent: Option<str> = none();
-    text: Option<str> = none();
-    muted: Option<str> = none();
-    success: Option<str> = none();
-    warning: Option<str> = none();
-    error: Option<str> = none();
-    info: Option<str> = none();
-    selectionFg: Option<str> = none();
-    selectionBg: Option<str> = none();
+    accent: Option<string> = none();
+    text: Option<string> = none();
+    muted: Option<string> = none();
+    success: Option<string> = none();
+    warning: Option<string> = none();
+    error: Option<string> = none();
+    info: Option<string> = none();
+    selectionFg: Option<string> = none();
+    selectionBg: Option<string> = none();
 };
 
 export struct SparshThemePrompt {
@@ -372,16 +405,16 @@ export struct SparshTheme {
 };
 
 export struct SparshThemeKind {
-    name: str = "";
-    description: Option<str> = none();
+    name: string = "";
+    description: Option<string> = none();
     theme: SparshTheme = SparshTheme();
-    source: Option<str> = none();
+    source: Option<string> = none();
 };
 
 export struct SparshThemeSource {
-    kind: str = "registered";
-    name: Option<str> = none();
-    origin: Option<str> = none();
+    kind: string = "registered";
+    name: Option<string> = none();
+    origin: Option<string> = none();
 };
 
 export struct SparshThemeState {
@@ -392,34 +425,52 @@ export struct SparshThemeState {
 /// Experimental prompt extension API, version 1. Configure with a
 /// A native prompt module used directly by `SparshConfig.prompt`.
 export struct SparshPromptContext {
-    cwd: str;
-    previousCwd: Option<str> = none();
+    cwd: string;
+    previousCwd: Option<string> = none();
     status: int;
     success: bool = true;
     durationMs: int;
     width: int;
     height: int = 0;
     jobs: int;
-    user: Option<str> = none();
-    hostname: Option<str> = none();
-    editorMode: str = "normal";
+    user: Option<string> = none();
+    hostname: Option<string> = none();
+    editorMode: string = "normal";
     interactive: bool = true;
     ssh: bool = false;
-    home: Option<str> = none();
-    path: Option<str> = none();
-    os: str = "";
-    arch: str = "";
-    repositoryRoot: Option<str> = none();
-    projectRoot: Option<str> = none();
+    home: Option<string> = none();
+    path: Option<string> = none();
+    os: string = "";
+    arch: string = "";
+    repositoryRoot: Option<string> = none();
+    projectRoot: Option<string> = none();
+};
+
+/// Closed format choices for native prompt clocks and dates.
+export enum ClockFormat { Hour12, Hour24 };
+export enum TimeZoneKind { SystemLocal, Utc, Iana };
+export struct TimeZone {
+    kind: TimeZoneKind = TimeZoneKind::SystemLocal;
+    name: string = "";
+};
+export enum DateFormat { Iso, Locale, Short, Long };
+export enum DurationFormat { Human, Milliseconds, Seconds, Compact, Precise };
+export enum DurationRounding { Down, Nearest, Up };
+export struct DurationOptions {
+    format: DurationFormat = DurationFormat::Human;
+    minDurationMs: int = 1000;
+    precision: int = 1;
+    rounding: DurationRounding = DurationRounding::Nearest;
+    days: bool = true;
 };
 
 export struct SparshPromptSegment {
-    text: str;
-    style: Option<str> = none();
-    icon: Option<str> = none();
-    asciiIcon: Option<str> = none();
-    foreground: Option<str> = none();
-    background: Option<str> = none();
+    text: string;
+    style: Option<string> = none();
+    icon: Option<string> = none();
+    asciiIcon: Option<string> = none();
+    foreground: Option<string> = none();
+    background: Option<string> = none();
     bold: bool = false;
     dim: bool = false;
     italic: bool = false;
@@ -428,8 +479,8 @@ export struct SparshPromptSegment {
 
 /// Flat postorder rule tree. Child indexes must refer to earlier rules.
 export struct SparshPromptRule {
-    kind: str;
-    value: str = "";
+    kind: string;
+    value: string = "";
     children: List<int> = [];
     depth: int = 0;
 };
@@ -439,66 +490,141 @@ export struct SparshPromptRules {
     nodes: List<SparshPromptRule>;
 };
 
-fn ruleLeaf(kind: str, value: str) -> SparshPromptRules {
-    return SparshPromptRules(nodes: [SparshPromptRule(kind: kind, value: value)]);
+fn ruleLeaf(kind: string, value: string) -> SparshPromptRules {
+    return SparshPromptRules(nodes: [
+        SparshPromptRule(kind: kind, value: value)
+    ]);
 };
 
-fn extensionRule(value: str) -> SparshPromptRules { return ruleLeaf(kind: "extension", value: value); };
-fn fileRule(path: str) -> SparshPromptRules { return ruleLeaf(kind: "file", value: path); };
-fn directoryRule(path: str) -> SparshPromptRules { return ruleLeaf(kind: "directory", value: path); };
-fn environmentRule(name: str) -> SparshPromptRules { return ruleLeaf(kind: "env", value: name); };
-fn commandRule(name: str) -> SparshPromptRules { return ruleLeaf(kind: "executable", value: name); };
-fn gitRule() -> SparshPromptRules { return ruleLeaf(kind: "gitRepository", value: ""); };
+fn extensionRule(value: string) -> SparshPromptRules {
+    return ruleLeaf(kind: "extension", value: value);
+};
 
-fn ruleGroup(kind: str, parts: List<SparshPromptRules>) -> SparshPromptRules {
+fn fileRule(path: string) -> SparshPromptRules {
+    return ruleLeaf(kind: "file", value: path);
+};
+
+fn directoryRule(path: string) -> SparshPromptRules {
+    return ruleLeaf(kind: "directory", value: path);
+};
+
+fn environmentRule(name: string) -> SparshPromptRules {
+    return ruleLeaf(kind: "env", value: name);
+};
+
+fn commandRule(name: string) -> SparshPromptRules {
+    return ruleLeaf(kind: "executable", value: name);
+};
+
+fn gitRule() -> SparshPromptRules {
+    return ruleLeaf(kind: "gitRepository", value: "");
+};
+
+fn ruleGroup(kind: string, parts: List<SparshPromptRules>) -> SparshPromptRules {
     var mut nodes: List<SparshPromptRule> = [];
     var mut roots: List<int> = [];
     for part in parts {
         var offset: int = nodes.length();
         for node in part.nodes {
             var mut children: List<int> = [];
-            for child in node.children { children.append(value: child + offset); }
+            for child in node.children {
+                children.append(value: child + offset);
+            }
             nodes.append(value: SparshPromptRule(
-                kind: node.kind, value: node.value, children: children, depth: node.depth,
+                kind: node.kind,
+                value: node.value,
+                children: children,
+                depth: node.depth,
             ));
         }
-        if part.nodes.length() > 0 { roots.append(value: nodes.length() - 1); }
+        if part.nodes.length() > 0 {
+            roots.append(value: nodes.length() - 1);
+        }
     }
     nodes.append(value: SparshPromptRule(kind: kind, children: roots));
     return SparshPromptRules(nodes: nodes);
 };
 
-fn allRules(rules: List<SparshPromptRules>) -> SparshPromptRules { return ruleGroup(kind: "all", parts: rules); };
-fn anyRules(rules: List<SparshPromptRules>) -> SparshPromptRules { return ruleGroup(kind: "any", parts: rules); };
-fn notRule(rule: SparshPromptRules) -> SparshPromptRules { return ruleGroup(kind: "not", parts: [rule]); };
-fn ruleNodes(rule: SparshPromptRules) -> List<SparshPromptRule> { return rule.nodes; };
+fn allRules(rules: List<SparshPromptRules>) -> SparshPromptRules {
+    return ruleGroup(kind: "all", parts: rules);
+};
+
+fn anyRules(rules: List<SparshPromptRules>) -> SparshPromptRules {
+    return ruleGroup(kind: "any", parts: rules);
+};
+
+fn notRule(rule: SparshPromptRules) -> SparshPromptRules {
+    return ruleGroup(kind: "not", parts: [rule]);
+};
+
+fn ruleNodes(rule: SparshPromptRules) -> List<SparshPromptRule> {
+    return rule.nodes;
+};
+
+/// Typed detector contract. Legacy callback remains during migration.
+export enum SparshDetectorOutcomeKind { Detected, NotApplicable, Failed };
+export enum SparshDetectorSkipReason {
+    NotGitRepository, NotRustProject, NotFlutterProject, NoActiveContext,
+    Disabled, RuleMismatch, NoProjectMarker
+};
+export enum SparshDetectorErrorKind {
+    ExecutableMissing, Timeout, PermissionDenied, CommandFailed,
+    InvalidOutput, UnsupportedPlatform, Internal
+};
+export struct SparshDetectorError {
+    kind: SparshDetectorErrorKind;
+    message: string;
+    detectorId: string;
+    command: Option<string> = none();
+    exitCode: Option<int> = none();
+    retryable: bool = false;
+    sourceContext: Option<string> = none();
+};
+export struct SparshDetectorOutcome {
+    kind: SparshDetectorOutcomeKind;
+    data: Record = {};
+    reason: Option<SparshDetectorSkipReason> = none();
+    error: Option<SparshDetectorError> = none();
+};
 
 export struct SparshPromptDetector {
-    files: List<str> = [];
-    directories: List<str> = [];
+    files: List<string> = [];
+    directories: List<string> = [];
     rules: List<SparshPromptRule> = [];
-    callback: Option<fn(context: SparshPromptContext) -> ShellResult<Record, str>> = none();
+    callback: Option<fn(context: SparshPromptContext) -> ShellResult<Record, string>> = none();
+    outcome: Option<fn(context: SparshPromptContext) -> SparshDetectorOutcome> = none();
 };
 
 export struct SparshPromptModule {
-    id: str;
+    id: string;
     enabled: bool = true;
     apiVersion: int = 1;
     detector: SparshPromptDetector = SparshPromptDetector();
     render: fn(context: SparshPromptContext, data: Record) -> List<SparshPromptSegment>;
     cacheMs: int = 1000;
-    cacheContext: List<str> = ["status", "durationMs", "width", "jobs", "environment"];
-    execution: str = "trusted";
+    cacheContext: List<string> = [
+        "status",
+        "durationMs",
+        "width",
+        "jobs",
+        "environment"
+    ];
+    execution: string = "trusted";
     deadlineMs: int = 1500;
-    allowedEnvironment: List<str> = [];
+    allowedEnvironment: List<string> = [];
     allowHostRead: bool = false;
+    /// Static options merged into the `data` record passed to `render` (detector fields win on a clash).
+    /// Plain data, so a configured module stays cacheable, unlike a closure.
+    settings: Record = {};
 };
 
 /// Flat postorder layout tree. Child indexes refer to earlier nodes.
 export struct SparshPromptLayoutNode {
-    kind: str;
-    value: str = "";
+    kind: string;
+    value: string = "";
     children: List<int> = [];
+    /// Theme style id for `text` and `slot` nodes.
+    style: string = "";
 };
 
 /// A layout fragment. Use promptNodes to pass it to an existing theme or profile.
@@ -507,26 +633,53 @@ export struct SparshPromptLayout {
 };
 
 fn promptModule(module: SparshPromptModule) -> SparshPromptLayout {
-    return SparshPromptLayout(nodes: [SparshPromptLayoutNode(kind: "module", value: module.id)]);
+    return SparshPromptLayout(nodes: [
+        SparshPromptLayoutNode(kind: "module", value: module.id)
+    ]);
 };
 
-fn promptText(value: str) -> SparshPromptLayout {
-    return SparshPromptLayout(nodes: [SparshPromptLayoutNode(kind: "text", value: value)]);
+fn promptText(value: string) -> SparshPromptLayout {
+    return SparshPromptLayout(nodes: [
+        SparshPromptLayoutNode(kind: "text", value: value)
+    ]);
 };
 
-fn promptSeparator(value: str) -> SparshPromptLayout {
-    return SparshPromptLayout(nodes: [SparshPromptLayoutNode(kind: "separator", value: value)]);
+/// Text drawn with a theme style (colours, bold, ...), for example a fixed glyph between segments.
+fn promptStyledText(value: string, style: string) -> SparshPromptLayout {
+    return SparshPromptLayout(nodes: [
+        SparshPromptLayoutNode(kind: "text", value: value, style: style)
+    ]);
+};
+
+/// A module whose place is always kept: when it has no segments, an empty segment with `style` keeps the
+/// background and the separators around it, the way Starship's powerline presets draw empty modules.
+fn promptSlot(module: SparshPromptModule, style: string) -> SparshPromptLayout {
+    return SparshPromptLayout(nodes: [
+        SparshPromptLayoutNode(kind: "slot", value: module.id, style: style)
+    ]);
+};
+
+fn promptSeparator(value: string) -> SparshPromptLayout {
+    return SparshPromptLayout(nodes: [
+        SparshPromptLayoutNode(kind: "separator", value: value)
+    ]);
 };
 
 fn promptSpacer(width: int) -> SparshPromptLayout {
-    return SparshPromptLayout(nodes: [SparshPromptLayoutNode(kind: "spacer", value: "${width}")]);
+    return SparshPromptLayout(nodes: [
+        SparshPromptLayoutNode(kind: "spacer", value: "${width}")
+    ]);
 };
 
 fn promptFill() -> SparshPromptLayout {
     return SparshPromptLayout(nodes: [SparshPromptLayoutNode(kind: "fill")]);
 };
 
-fn promptGroup(kind: str, value: str, parts: List<SparshPromptLayout>) -> SparshPromptLayout {
+fn promptGroup(
+    kind: string,
+    value: string,
+    parts: List<SparshPromptLayout>,
+) -> SparshPromptLayout {
     var mut nodes: List<SparshPromptLayoutNode> = [];
     var mut roots: List<int> = [];
     for part in parts {
@@ -540,12 +693,19 @@ fn promptGroup(kind: str, value: str, parts: List<SparshPromptLayout>) -> Sparsh
                 children.append(value: child + offset);
             }
             nodes.append(value: SparshPromptLayoutNode(
-                kind: node.kind, value: node.value, children: children,
+                kind: node.kind,
+                value: node.value,
+                children: children,
+                style: node.style,
             ));
         }
         roots.append(value: nodes.length() - 1);
     }
-    nodes.append(value: SparshPromptLayoutNode(kind: kind, value: value, children: roots));
+    nodes.append(value: SparshPromptLayoutNode(
+        kind: kind,
+        value: value,
+        children: roots,
+    ));
     return SparshPromptLayout(nodes: nodes);
 };
 
@@ -557,7 +717,10 @@ fn promptColumn(parts: List<SparshPromptLayout>) -> SparshPromptLayout {
     return promptGroup(kind: "column", value: "", parts: parts);
 };
 
-fn promptConditional(module: SparshPromptModule, part: SparshPromptLayout) -> SparshPromptLayout {
+fn promptConditional(
+    module: SparshPromptModule,
+    part: SparshPromptLayout,
+) -> SparshPromptLayout {
     return promptGroup(kind: "conditional", value: module.id, parts: [part]);
 };
 
@@ -575,16 +738,18 @@ fn promptNodes(layout: SparshPromptLayout) -> List<SparshPromptLayoutNode> {
 
 /// Named palette entry. Colors use the same syntax as prompt segment colors.
 export struct SparshPromptPaletteColor {
-    name: str;
-    color: str;
+    name: string;
+    color: string;
 };
 
 /// Semantic style. A color may reference a palette entry as "$name".
 export struct SparshPromptStyle {
-    id: str;
-    extends: Option<str> = none();
-    foreground: Option<str> = none();
-    background: Option<str> = none();
+    id: string;
+    /// Replaces the icon the module gave its segment; an empty string removes it.
+    icon: Option<string> = none();
+    extends: Option<string> = none();
+    foreground: Option<string> = none();
+    background: Option<string> = none();
     bold: Option<bool> = none();
     dim: Option<bool> = none();
     italic: Option<bool> = none();
@@ -594,51 +759,64 @@ export struct SparshPromptStyle {
 export struct SparshPromptThemeOverrides {
     palette: Option<List<SparshPromptPaletteColor>> = none();
     styles: Option<List<SparshPromptStyle>> = none();
-    foreground: Option<str> = none();
-    background: Option<str> = none();
-    separator: Option<str> = none();
-    marker: Option<str> = none();
-    continuation: Option<str> = none();
-    rightModules: Option<List<str>> = none();
+    foreground: Option<string> = none();
+    background: Option<string> = none();
+    separator: Option<string> = none();
+    marker: Option<string> = none();
+    continuation: Option<string> = none();
+    rightModules: Option<List<string>> = none();
     multiline: Option<bool> = none();
     layout: Option<List<SparshPromptLayoutNode>> = none();
 };
 
 export struct SparshPromptTheme {
-    name: str;
+    name: string;
     palette: List<SparshPromptPaletteColor> = [];
     styles: List<SparshPromptStyle> = [];
-    foreground: Option<str> = none();
-    background: Option<str> = none();
-    separator: str = " ";
-    marker: str = "❯ ";
-    continuation: str = "... ";
-    rightModules: List<str> = [];
+    foreground: Option<string> = none();
+    background: Option<string> = none();
+    separator: string = " ";
+    marker: string = "❯ ";
+    continuation: string = "... ";
+    rightModules: List<string> = [];
     multiline: bool = false;
     layout: List<SparshPromptLayoutNode> = [];
-    extends: Option<str> = none();
+    extends: Option<string> = none();
     overrides: SparshPromptThemeOverrides = SparshPromptThemeOverrides();
+    /// Cap before the first left segment; drawn with that segment's background as its foreground.
+    leftStart: string = "";
+    /// Cap after the last left segment; drawn with that segment's background as its foreground.
+    leftEnd: string = "";
+    /// Text added inside both sides of every segment that has a background.
+    segmentPadding: string = "";
+    /// Style ids for the prompt marker: normal, after a failed command, vi normal mode.
+    markerStyle: Option<string> = none();
+    markerFailure: Option<string> = none();
+    markerFailureStyle: Option<string> = none();
+    markerNormal: Option<string> = none();
+    markerNormalStyle: Option<string> = none();
+    continuationStyle: Option<string> = none();
 };
 
 /// Selects modules and layout independently of the visual theme.
 export struct SparshPromptProfile {
-    name: str;
-    source: str = "user";
-    enabled: List<str> = [];
-    theme: str;
+    name: string;
+    source: string = "user";
+    enabled: List<string> = [];
+    theme: string;
     layout: Option<List<SparshPromptLayoutNode>> = none();
-    marker: Option<str> = none();
+    marker: Option<string> = none();
     multiline: Option<bool> = none();
-    rightModules: Option<List<str>> = none();
+    rightModules: Option<List<string>> = none();
 };
 
 export struct SparshPrompt {
     settings: SparshPromptSettings = SparshPromptSettings();
-    activeTheme: Option<str> = none();
+    activeTheme: Option<string> = none();
     profiles: List<SparshPromptProfile> = [];
-    activeProfile: Option<str> = none();
+    activeProfile: Option<string> = none();
     modules: List<SparshPromptModule> = [];
-    enabled: List<str> = [];
+    enabled: List<string> = [];
     theme: SparshPromptTheme = SparshPromptTheme(name: "default");
     themes: List<SparshPromptTheme> = [];
     themeOverrides: SparshPromptThemeOverrides = SparshPromptThemeOverrides();

@@ -1,10 +1,10 @@
-import pkg {
+use pkg sparsh::{
     SparshPromptContext,
     SparshPromptDetector,
     SparshPromptModule,
     SparshPromptRule,
     SparshPromptSegment
-} from "sparsh";
+};
 
 fn renderJust(context: SparshPromptContext, data: Record) -> List<SparshPromptSegment> {
     return [SparshPromptSegment(text: "just", icon: some(value: ""), asciiIcon: some(value: "task"))];

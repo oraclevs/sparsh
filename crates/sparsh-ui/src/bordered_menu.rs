@@ -361,7 +361,7 @@ impl BorderedMenu {
         let inner = ColumnarMenu::default()
             .with_name(name)
             // The completer needs the text after the cursor too
-            // (`import { | } from "x"`).
+            // (`use mod x::{ | };`).
             .with_input_mode(InputMode::FullBuffer)
             .with_text_style(styles.text_style)
             .with_selected_text_style(styles.selected_text_style)

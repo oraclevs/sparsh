@@ -267,7 +267,7 @@ mod tests {
     #[test]
     fn noninteractive_loop_keeps_one_session_and_renders_a_value() {
         let mut session = ShellSession::new();
-        let input = Cursor::new(b"var project: str = \"spar\";\nproject\n");
+        let input = Cursor::new(b"var project: string = \"spar\";\nproject\n");
         let mut output = Vec::new();
         let mut errors = Vec::new();
 

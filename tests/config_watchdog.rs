@@ -122,7 +122,13 @@ fn reload_that_hangs_leaves_the_running_shell_alone() {
 #[test]
 fn a_crashing_worker_is_contained() {
     let home = Home::new(VALID);
-    let run = home.sh("echo alive", &[FAST, ("SPARSH_TEST_CRASH", "evaluate")]);
+    let run = home.sh(
+        "echo alive",
+        &[
+            ("SPARSH_CONFIG_TIMEOUT_SECS", "5"),
+            ("SPARSH_TEST_CRASH", "evaluate"),
+        ],
+    );
     assert_eq!(run.out, "alive\n");
     assert!(run.err.contains("signal 6"), "{}", run.err);
 }

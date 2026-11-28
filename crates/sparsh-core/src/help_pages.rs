@@ -90,10 +90,10 @@ pub fn help_page(name: &str, registry: &BuiltinRegistry) -> Option<HelpPage> {
 
 pub(crate) fn written(name: &str) -> Option<HelpPage> {
     Some(match name {
-        "prompt" => page("prompt", "Manage the native prompt", "Profiles control layout and modules. Themes control colors and styling.", &["prompt profile list|current|preview NAME|use NAME|save NAME", "prompt theme list|current|preview NAME|use NAME|save NAME", "prompt module list|inspect ID|enable ID|disable ID", "prompt status|doctor|timings|reload|cache clear"], &[], &[("prompt profile list", "show installed profiles"), ("prompt profile save powerline", "use a profile in new sessions"), ("prompt module list", "show active modules")], &["reload"]),
-        "prompt profile" => page("prompt profile", "Select a prompt layout", "A profile chooses layout and modules. `use` changes this session; `save` also restores the choice in new sessions.", &["prompt profile list", "prompt profile current", "prompt profile preview NAME [THEME]", "prompt profile use NAME", "prompt profile save NAME"], &[], &[("prompt profile list", "show available profiles"), ("prompt profile preview minimal", "render without changing the current profile"), ("prompt profile save powerline", "save a profile for new sessions")], &["prompt theme", "prompt module"]),
-        "prompt theme" => page("prompt theme", "Select prompt styling", "A theme changes colors and styling while the profile keeps its layout and modules.", &["prompt theme list", "prompt theme current", "prompt theme preview NAME", "prompt theme use NAME", "prompt theme save NAME"], &[], &[("prompt theme list", "show available themes"), ("prompt theme use gruvbox", "change styling for this session")], &["prompt profile"]),
-        "prompt module" => page("prompt module", "Inspect prompt modules", "Modules supply segments and optional detectors. Disabled modules do not run.", &["prompt module list", "prompt module inspect ID", "prompt module enable ID", "prompt module disable ID"], &[], &[("prompt module list", "show registered modules"), ("prompt module inspect sparsh-detectors/git", "show detector and cache settings")], &["prompt profile"]),
+        "prompt" => page("prompt", "Manage the native prompt", "Profiles control layout and modules. Themes control colors and styling.", &["prompt set NAME", "prompt profile list|current|preview NAME|set NAME", "prompt theme list|current|preview NAME|set NAME|reset", "prompt module list|inspect ID|enable ID|disable ID", "prompt status|doctor|timings|reload|cache clear"], &[], &[("prompt profile list", "show installed profiles"), ("prompt set powerline", "switch to a profile now and keep it for new shells"), ("prompt module list", "show active modules")], &["reload"]),
+        "prompt profile" => page("prompt profile", "Select a prompt layout", "A profile chooses layout and modules. `set` changes the prompt immediately and keeps the choice for new shells; `preview` only shows a sample.", &["prompt profile list", "prompt profile current", "prompt profile preview NAME [THEME]", "prompt profile set NAME"], &[], &[("prompt profile list", "show available profiles"), ("prompt profile preview minimal", "render without changing the current profile"), ("prompt profile set powerline", "switch now and keep it for new shells")], &["prompt theme", "prompt module"]),
+        "prompt theme" => page("prompt theme", "Select prompt styling", "A theme changes colors and styling while the profile keeps its layout and modules; switching profiles never changes the theme. `set` changes it immediately and keeps it for new shells; `reset` goes back to the shell theme; `preview` only shows a sample.", &["prompt theme list", "prompt theme current", "prompt theme preview NAME", "prompt theme set NAME", "prompt theme reset"], &[], &[("prompt theme list", "show available themes"), ("prompt theme set gruvbox", "change styling now and keep it for new shells")], &["prompt profile"]),
+        "prompt module" => page("prompt module", "Inspect prompt modules", "Modules supply segments and optional detectors. Disabled modules do not run; enable and disable apply at once and are kept for new shells.", &["prompt module list", "prompt module inspect ID", "prompt module enable ID", "prompt module disable ID"], &[], &[("prompt module list", "show registered modules"), ("prompt module inspect sparsh-detectors/git", "show detector and cache settings")], &["prompt profile"]),
         "cd" => page(
             "cd",
             "Change the current directory",
@@ -246,7 +246,7 @@ pub(crate) fn written(name: &str) -> Option<HelpPage> {
             &[
                 ("repl", "open the session as a file"),
                 ("repl --editor", "open it in nvim, code --wait, or whatever EDITOR is"),
-                ("delete an `import { x } from \"lib.spar\";` line, save", "drop an import whose function no longer exists"),
+                ("delete an `use mod lib::{ x };` line, save", "drop an import whose function no longer exists"),
                 ("change `var port: int = 80;` to 8080, save", "re-declare a variable with a new value"),
             ],
             &["srepl", "source", "reload"],
@@ -257,7 +257,7 @@ pub(crate) fn written(name: &str) -> Option<HelpPage> {
             "Type Spar over several lines; an empty line runs the block. While it is open, stealth is on: nothing you type is saved to history and no directories are remembered. When you leave with Ctrl-D, everything you declared inside is discarded and stealth returns to what it was, so the session is exactly as before.",
             &["srepl"],
             &[("empty line", "run the block you typed"), ("Ctrl-D", "leave and discard everything declared here")],
-            &[("srepl", "start a private scratch session"), ("var token: str = \"...\";", "declared only inside the private REPL, gone after Ctrl-D")],
+            &[("srepl", "start a private scratch session"), ("var token: string = \"...\";", "declared only inside the private REPL, gone after Ctrl-D")],
             &["repl", "stealth", "history"],
         ),
         "reload" => page("reload", "Reload your config", "Re-reads ~/.sparsh/src/config.spar. If it has an error nothing changes and you keep the working config.", &["reload"], &[], &[("reload", "apply edits to config.spar without restarting")], &["source", "pkg"]),

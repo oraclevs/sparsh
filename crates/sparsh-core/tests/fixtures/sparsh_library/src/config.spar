@@ -1,0 +1,30 @@
+use mod self::theme::{Theme};
+use mod self::module::{Module, Profile};
+use mod self::lib::{SparshAlias, SparshAbbreviation, SparshEnvironmentVariable, SparshHistory, SparshCompletion, SparshKeybinding, SparshPagerKeybinding, SparshPromptSettings};
+
+export struct PromptConfig {
+    settings: SparshPromptSettings = SparshPromptSettings();
+    modules: [Module] = [];
+    /// Module ids shown when no profile is active.
+    enabled: [string] = [];
+    profiles: [Profile] = [];
+    activeProfile: Option<string> = none();
+    /// A theme used for the prompt only. Leave unset to share the shell's theme.
+    theme: Option<Theme> = none();
+};
+
+/// Everything a Sparsh configuration can set. Return `compile(config: ...)` from `configuration()`.
+export struct SparshConfig {
+    aliases: [SparshAlias] = [];
+    abbreviations: [SparshAbbreviation] = [];
+    environment: [SparshEnvironmentVariable] = [];
+    history: SparshHistory = SparshHistory();
+    completion: SparshCompletion = SparshCompletion();
+    keybindings: [SparshKeybinding] = [];
+    pagerKeybindings: [SparshPagerKeybinding] = [];
+    /// The theme for the whole shell, prompt included.
+    theme: Theme = Theme(name: "default");
+    /// Themes you can switch to with `theme use`.
+    themes: [Theme] = [];
+    prompt: Option<PromptConfig> = none();
+};

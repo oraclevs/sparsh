@@ -112,8 +112,8 @@ mod tests {
         let tools = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tools.path().join("src")).unwrap();
         std::fs::write(
-            tools.path().join("spar.package.spar"),
-            "struct Package {\n    name: str = \"my-tools\";\n    version: str = \"1.0.0\";\n    kind: str = \"library\";\n};\n",
+            tools.path().join("SparManifest.spar"),
+            "var sparConfig: Record = { name: \"my-tools\"; version: \"1.0.0\"; kind: \"library\"; };\n",
         )
         .unwrap();
         std::fs::write(
@@ -141,7 +141,7 @@ mod tests {
         let outcome = run_ok(&root, &store, &["add", "myTools", &request]);
         assert!(outcome.changed);
         assert!(outcome.text.contains("myTools"), "{}", outcome.text);
-        let manifest = std::fs::read_to_string(root.join("spar.package.spar")).unwrap();
+        let manifest = std::fs::read_to_string(root.join("SparManifest.spar")).unwrap();
         assert!(manifest.contains("myTools"), "{manifest}");
         let tree = run_ok(&root, &store, &["tree"]);
         assert!(!tree.changed);
@@ -183,7 +183,7 @@ mod tests {
     fn add_with_a_bad_request_changes_nothing() {
         let (home, _tools, store) = fixture();
         let root = home.path().join(".sparsh");
-        let before = std::fs::read_to_string(root.join("spar.package.spar")).unwrap();
+        let before = std::fs::read_to_string(root.join("SparManifest.spar")).unwrap();
         let error = run(
             &args(&["add", "x", "not-a-request"]),
             &root,
@@ -194,7 +194,7 @@ mod tests {
         .expect("bad request must fail");
         assert_eq!(error.status, 1);
         assert_eq!(
-            std::fs::read_to_string(root.join("spar.package.spar")).unwrap(),
+            std::fs::read_to_string(root.join("SparManifest.spar")).unwrap(),
             before
         );
     }

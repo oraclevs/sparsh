@@ -25,12 +25,12 @@ def fixture(body, deadline, probe=None):
     home = Path(tempfile.mkdtemp())
     package = home / ".sparsh"
     (package / "src").mkdir(parents=True)
-    (package / "spar.package.spar").write_text(
-        'struct Package { name: str = "worker-test"; version: str = "0.1.0"; '
-        'kind: str = "config"; entry: str = "src/config.spar"; };\n'
-        f'struct Dependencies {{ sparsh: str = "path:{SDK}"; }};\n'
+    (package / "SparManifest.spar").write_text(
+        'var sparConfig: Record = { name: "worker-test"; version: "0.1.0"; '
+        'kind: "config"; entry: "src/config.spar";\n'
+        f'dependencies: {{ sparsh: "path:{SDK}"; }}; }};\n'
     )
-    command_import = 'import pkg { run, CommandOutput, CommandError } from "std/command";\n' if probe else ""
+    command_import = 'use pkg std::command::{run, CommandOutput, CommandError};\n' if probe else ""
     if probe:
         body = (
             'var ignored: ShellResult<CommandOutput, CommandError> = run('

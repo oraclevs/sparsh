@@ -184,6 +184,7 @@ impl PromptState {
             left: first_line,
             right: String::new(),
             indicator: prompt_indicator(theme),
+            indicator_normal: None,
             continuation: "· ".into(),
         }
     }
@@ -438,6 +439,8 @@ pub struct SparshPrompt {
     left: String,
     right: String,
     indicator: String,
+    /// Shown instead of `indicator` in vi normal mode, when the theme defines one.
+    indicator_normal: Option<String>,
     continuation: String,
 }
 
@@ -447,6 +450,7 @@ impl From<crate::native_prompt::Rendered> for SparshPrompt {
             left: value.left,
             right: value.right,
             indicator: String::new(),
+            indicator_normal: None,
             continuation: value.continuation,
         }
     }
@@ -466,15 +470,21 @@ impl SparshPrompt {
             left: format!("sparsh[{label}] {shown}{marker}"),
             right: String::new(),
             indicator: " $ ".into(),
+            indicator_normal: None,
             continuation: "> ".into(),
         }
     }
 
-    pub(crate) fn native(value: crate::native_prompt::Rendered, indicator: String) -> Self {
+    pub(crate) fn native(
+        value: crate::native_prompt::Rendered,
+        markers: crate::native_prompt::Markers,
+        previous_status: i32,
+    ) -> Self {
         Self {
             left: value.left,
             right: value.right,
-            indicator,
+            indicator: if previous_status == 0 { markers.insert } else { markers.failure },
+            indicator_normal: Some(markers.normal),
             continuation: value.continuation,
         }
     }
@@ -489,8 +499,11 @@ impl Prompt for SparshPrompt {
         Cow::Borrowed(&self.right)
     }
 
-    fn render_prompt_indicator(&self, _prompt_mode: PromptEditMode) -> Cow<'_, str> {
-        Cow::Borrowed(&self.indicator)
+    fn render_prompt_indicator(&self, prompt_mode: PromptEditMode) -> Cow<'_, str> {
+        match (&prompt_mode, &self.indicator_normal) {
+            (PromptEditMode::Vi(reedline::PromptViMode::Normal), Some(normal)) => Cow::Borrowed(normal),
+            _ => Cow::Borrowed(&self.indicator),
+        }
     }
 
     fn render_prompt_multiline_indicator(&self) -> Cow<'_, str> {

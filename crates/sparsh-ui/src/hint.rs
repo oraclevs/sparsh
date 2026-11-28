@@ -33,7 +33,7 @@ impl SparshHinter {
     }
 }
 
-/// `  build(profile: str, release: bool = false)` with the active parameter in
+/// `  build(profile: string, release: bool = false)` with the active parameter in
 /// bold when colors are on.
 pub fn render_signature_hint(hint: &SignatureHint, theme: &Theme) -> String {
     if !theme.enabled() {
@@ -129,7 +129,7 @@ mod tests {
     fn snapshot() -> Arc<RwLock<CompletionSnapshot>> {
         Arc::new(RwLock::new(CompletionSnapshot::for_session(
             std::env::temp_dir(),
-            "fn build(profile: str, release: bool = false) -> int { return 0; };",
+            "fn build(profile: string, release: bool = false) -> int { return 0; };",
             &[("build", &["profile", "release"])],
         )))
     }
@@ -140,7 +140,7 @@ mod tests {
         let mut hinter = SparshHinter::new(snapshot(), Theme::plain());
         let line = "build(profile: ";
         let hint = hinter.handle(line, line.len(), &history, false, ".");
-        assert_eq!(hint, "  build(profile: str, release: bool = false)");
+        assert_eq!(hint, "  build(profile: string, release: bool = false)");
         assert_eq!(hinter.complete_hint(), "");
         assert_eq!(hinter.next_hint_token(), "");
     }
@@ -167,14 +167,14 @@ mod tests {
     #[test]
     fn the_active_parameter_is_bold_when_colors_are_on() {
         let hint = SignatureHint {
-            text: "f(a: int, b: str)".into(),
+            text: "f(a: int, b: string)".into(),
             active: 1,
-            active_range: 10..16,
+            active_range: 10..19,
         };
         let plain = render_signature_hint(&hint, &Theme::plain());
-        assert_eq!(plain, "  f(a: int, b: str)");
+        assert_eq!(plain, "  f(a: int, b: string)");
         let colored = render_signature_hint(&hint, &Theme::colored());
         assert!(colored.contains("\u{1b}["), "{colored:?}");
-        assert!(colored.contains("b: str"));
+        assert!(colored.contains("b: string"));
     }
 }

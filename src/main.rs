@@ -113,8 +113,9 @@ fn run_one_command(startup: StartupMode, input: String, safe: bool) -> i32 {
     let stdout = io::stdout();
     let stderr = io::stderr();
     let mut out = stdout.lock();
+    // load with an unlocked handle: the config watchdog writes to stderr from another thread
+    load_config_or_report(&mut session, &mut io::stderr());
     let mut err = stderr.lock();
-    load_config_or_report(&mut session, &mut err);
     session.finish_startup();
     if let Some(status) = sparsh_ui::run_prompt_command(&mut session, &input, &mut out, &mut err) {
         return status;
@@ -173,7 +174,7 @@ fn run_theme_cli(args: Vec<String>, safe: bool) -> i32 {
     };
     session.set_safe_mode(safe);
     supervise(&mut session);
-    load_config_or_report(&mut session, &mut io::stderr().lock());
+    load_config_or_report(&mut session, &mut io::stderr());
     session.finish_startup();
     match session.run_theme_command(&args) {
         Ok(output) => {
@@ -211,7 +212,7 @@ fn run_stream(startup: StartupMode, safe: bool) -> i32 {
     };
     session.set_safe_mode(safe);
     supervise(&mut session);
-    load_config_or_report(&mut session, &mut stderr.lock());
+    load_config_or_report(&mut session, &mut io::stderr());
     if !interactive {
         session.finish_startup();
     }

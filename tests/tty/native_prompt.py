@@ -40,13 +40,13 @@ def fixture(extra_packages=None):
         (ROOT / "examples/native-prompt.spar").read_text()
     )
     dependencies = "\n".join(
-        f'    {alias}: str = "path:{path}";'
+        f'    {alias}: "path:{path}";'
         for alias, path in {**PACKAGES, **(extra_packages or {})}.items()
     )
-    (package / "spar.package.spar").write_text(
-        'struct Package { name: str = "prompt-pty"; version: str = "0.1.0"; '
-        'kind: str = "config"; entry: str = "src/config.spar"; };\n'
-        f"struct Dependencies {{\n{dependencies}\n}};\n"
+    (package / "SparManifest.spar").write_text(
+        'var sparConfig: Record = { name: "prompt-pty"; version: "0.1.0"; '
+        'kind: "config"; entry: "src/config.spar";\n'
+        f"dependencies: {{\n{dependencies}\n}}; }};\n"
     )
     subprocess.run([SPAR, "install"], cwd=package, check=True, capture_output=True)
     project = Path(tempfile.mkdtemp())
@@ -189,10 +189,10 @@ def main():
     community = Path(tempfile.mkdtemp())
     (community / "src").mkdir()
     shutil.copy(ROOT / "examples/community-detector/src/lib.spar", community / "src/lib.spar")
-    (community / "spar.package.spar").write_text(
-        'struct Package { name: str = "community-example"; version: str = "0.1.0"; '
-        'kind: str = "library"; entry: str = "src/lib.spar"; };\n'
-        f'struct Dependencies {{ sparsh: str = "path:{PACKAGES["sparsh"]}"; }};\n'
+    (community / "SparManifest.spar").write_text(
+        'var sparConfig: Record = { name: "community-example"; version: "0.1.0"; '
+        'kind: "library"; entry: "src/lib.spar";\n'
+        f'dependencies: {{ sparsh: "path:{PACKAGES["sparsh"]}"; }}; }};\n'
     )
     subprocess.run([SPAR, "install"], cwd=community, check=True, capture_output=True)
     community_home, community_project, community_binary_dir = fixture({"communityDetector": community})

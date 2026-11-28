@@ -4,6 +4,8 @@ pub fn render_value(value: &spar::ConfigValue) -> String {
     match value {
         spar::ConfigValue::Str(value) => quote(value),
         spar::ConfigValue::Int(value) => value.to_string(),
+        spar::ConfigValue::UInt(value) => format!("{value}u64"),
+        spar::ConfigValue::Fixed(value) => format!("{}{}", value.display(), value.kind().name()),
         spar::ConfigValue::Float(value) => value.to_string(),
         spar::ConfigValue::Bool(value) => value.to_string(),
         spar::ConfigValue::Map(_) | spar::ConfigValue::Option(_) | spar::ConfigValue::Result(_) => {
@@ -170,6 +172,8 @@ mod tests {
             r#""a\n\"b""#
         );
         assert_eq!(super::render_value(&ConfigValue::Int(42)), "42");
+        assert_eq!(super::render_value(&ConfigValue::UInt(u64::MAX)), "18446744073709551615u64");
+        assert_eq!(super::render_value(&ConfigValue::Fixed(spar::numeric::FixedValue::U8(255))), "255u8");
         assert_eq!(super::render_value(&ConfigValue::Float(2.5)), "2.5");
         assert_eq!(super::render_value(&ConfigValue::Bool(true)), "true");
     }

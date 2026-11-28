@@ -70,10 +70,24 @@ fn missing_native_configuration_is_one_diagnostic_on_stderr_and_a_failure_status
 
 #[test]
 fn terminal_only_operations_say_so_instead_of_doing_nothing() {
-    for line in ["prompt profile preview x", "prompt theme preview x", "prompt use x", "prompt theme use x", "prompt module disable git"] {
+    for line in ["prompt profile preview x", "prompt theme preview x"] {
         let (out, err, code) = sh(line);
         assert_eq!((out.as_str(), code), ("", 2), "{line}: {err}");
         assert!(err.contains("interactive shell"), "{line}: {err}");
+    }
+}
+
+#[test]
+fn set_changes_and_keeps_the_prompt_so_it_works_without_a_terminal_and_save_is_gone() {
+    for line in ["prompt set x", "prompt use x", "prompt theme set x", "prompt module disable git"] {
+        let (_, err, code) = sh(line);
+        assert_eq!(code, 1, "{line}: {err}");
+        assert!(err.contains("no native prompt configuration"), "{line}: {err}");
+    }
+    for line in ["prompt save x", "prompt theme save x"] {
+        let (_, err, code) = sh(line);
+        assert_eq!(code, 1, "{line}: {err}");
+        assert!(err.contains("`save` no longer exists"), "{line}: {err}");
     }
 }
 

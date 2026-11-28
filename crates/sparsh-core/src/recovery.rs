@@ -15,7 +15,7 @@ const KEEP_FAILED: usize = 8;
 /// Inputs every compiled generation must still match to be activated: the package lock. (The
 /// Spar runtime that wrote it is checked separately, through the artifact's compatibility id.)
 pub(crate) fn required_inputs(root: &Path) -> Vec<PathBuf> {
-    let lock = root.join("spar.package.lock.spar");
+    let lock = root.join("SparLock.spar");
     if lock.is_file() { vec![lock] } else { Vec::new() }
 }
 
@@ -188,7 +188,7 @@ pub fn doctor_checks(root: &Path, entry: &Path, path_dirs: &[PathBuf]) -> Vec<Ch
         if is_disabled(root) { "disabled; run `config enable`" } else { "enabled" },
     ));
     checks.push(check("config source", entry.is_file(), entry.display().to_string()));
-    let lock = root.join("spar.package.lock.spar");
+    let lock = root.join("SparLock.spar");
     checks.push(check("package lock", lock.is_file(), lock.display().to_string()));
     match compiled_config::generations(root, &required_inputs(root)) {
         Ok(generations) => {

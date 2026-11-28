@@ -80,6 +80,8 @@ fn leaf(value: &Value) -> Option<Line> {
     Some(match value {
         Value::Void => Line::of(null, "null"),
         Value::Int(value) => Line::of(number, value.to_string()),
+        Value::UInt(value) => Line::of(number, value.to_string()),
+        Value::Fixed(value) => Line::of(number, value.display()),
         Value::Float(value) => Line::of(number, value.to_string()),
         Value::Bool(value) => Line::of(Some(SemanticRole::DataBool), value.to_string()),
         Value::String(value) if value.contains('\n') => return None,

@@ -178,14 +178,14 @@ fn load_registered_theme(locator: &str, config_dir: &Path) -> Result<ThemeLayer,
         return Err(format!("invalid theme source `{locator}`"));
     };
     if module.split('/').any(|part| part.is_empty() || part == "." || part == ".." ||
-        !part.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'))
+        !part.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'))
         || symbol.is_empty()
         || !symbol.bytes().next().is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
         || !symbol.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
     {
         return Err(format!("invalid theme source `{locator}`"));
     }
-    let source = format!("import pkg {{ {symbol} as selectedTheme }} from \"{module}\";");
+    let source = format!("use pkg {}::{{{symbol} as selectedTheme}};", module.replace('/', "::"));
     // Registered themes live in packages (`sparshThemes/...`): resolve them with the same lockfile
     // and store the configuration itself uses.
     let mut engine = spar::Engine::default().with_base_dir(config_dir).with_package_command("pkg");

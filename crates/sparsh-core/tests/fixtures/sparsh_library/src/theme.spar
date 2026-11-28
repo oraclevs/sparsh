@@ -1,0 +1,146 @@
+use pkg std::{err, ok};
+use mod self::color::{Color};
+use mod self::scheme::{ColorScheme};
+use mod self::style::{TextStyle, ShellStyles};
+use mod self::role::{Role, RoleStyle, roleId};
+use mod self::merge::{mergeTextStyle, mergeShellStyles};
+
+const maxBaseDepth: int = 16;
+
+/// A style for a `Role::Custom(name)` segment.
+export struct CustomStyle {
+    name: string;
+    style: TextStyle;
+};
+
+/// How the native prompt is drawn. Unset fields keep the renderer's defaults.
+export struct PromptStyles {
+    separator: Option<string> = none();
+    marker: Option<string> = none();
+    continuation: Option<string> = none();
+    /// Cap before the first left segment; drawn with that segment's background as its foreground.
+    leftStart: Option<string> = none();
+    /// Cap after the last left segment.
+    leftEnd: Option<string> = none();
+    /// Text added inside both sides of every segment that has a background.
+    segmentPadding: Option<string> = none();
+    foreground: Option<Color> = none();
+    background: Option<Color> = none();
+    markerStyle: Option<TextStyle> = none();
+    markerFailure: Option<string> = none();
+    markerFailureStyle: Option<TextStyle> = none();
+    markerNormal: Option<string> = none();
+    markerNormalStyle: Option<TextStyle> = none();
+    continuationStyle: Option<TextStyle> = none();
+    /// Styles for individual roles; anything not listed is derived from the color scheme.
+    roles: [RoleStyle] = [];
+};
+
+/// One theme for the whole shell. Set what you want to change; everything else comes from `base`
+/// and then from the color scheme.
+export struct Theme {
+    name: string;
+    base: Option<Theme> = none();
+    scheme: Option<ColorScheme> = none();
+    shell: Option<ShellStyles> = none();
+    prompt: Option<PromptStyles> = none();
+    custom: [CustomStyle] = [];
+};
+
+export struct ResolvedTheme {
+    name: string;
+    scheme: ColorScheme;
+    shell: Option<ShellStyles>;
+    prompt: PromptStyles;
+    custom: [CustomStyle];
+};
+
+fn pick<T>(child: Option<T>, base: Option<T>) -> Option<T> {
+    if child.isSome() { return child; }
+    return base;
+};
+
+fn mergeRoles(child: [RoleStyle], base: [RoleStyle]) -> [RoleStyle] {
+    var childIds: [string] = for entry in child { roleId(role: entry.role) };
+    var mut kept: [RoleStyle] = [];
+    for entry in base {
+        if !childIds.contains(value: roleId(role: entry.role)) {
+            kept.append(value: entry);
+        }
+    }
+    for entry in child {
+        kept.append(value: entry);
+    }
+    return kept;
+};
+
+fn mergePrompt(child: Option<PromptStyles>, base: PromptStyles) -> PromptStyles {
+    if child.isNone() { return base; }
+    var c: PromptStyles = child.unwrap();
+    return PromptStyles(
+        separator: pick(child: c.separator, base: base.separator),
+        marker: pick(child: c.marker, base: base.marker),
+        continuation: pick(child: c.continuation, base: base.continuation),
+        leftStart: pick(child: c.leftStart, base: base.leftStart),
+        leftEnd: pick(child: c.leftEnd, base: base.leftEnd),
+        segmentPadding: pick(child: c.segmentPadding, base: base.segmentPadding),
+        foreground: pick(child: c.foreground, base: base.foreground),
+        background: pick(child: c.background, base: base.background),
+        markerStyle: mergeTextStyle(child: c.markerStyle, base: base.markerStyle),
+        markerFailure: pick(child: c.markerFailure, base: base.markerFailure),
+        markerFailureStyle: mergeTextStyle(child: c.markerFailureStyle, base: base.markerFailureStyle),
+        markerNormal: pick(child: c.markerNormal, base: base.markerNormal),
+        markerNormalStyle: mergeTextStyle(child: c.markerNormalStyle, base: base.markerNormalStyle),
+        continuationStyle: mergeTextStyle(child: c.continuationStyle, base: base.continuationStyle),
+        roles: mergeRoles(child: c.roles, base: base.roles),
+    );
+};
+
+fn mergeCustom(child: [CustomStyle], base: [CustomStyle]) -> [CustomStyle] {
+    var names: [string] = for entry in child { entry.name };
+    var mut kept: [CustomStyle] = [];
+    for entry in base {
+        if !names.contains(value: entry.name) {
+            kept.append(value: entry);
+        }
+    }
+    for entry in child {
+        kept.append(value: entry);
+    }
+    return kept;
+};
+
+fn resolveAt(theme: Theme, depth: int) -> ShellResult<ResolvedTheme, string> {
+    if depth > maxBaseDepth {
+        return err(error: "theme '" + theme.name + "' has a base chain deeper than "
+            + maxBaseDepth.toString());
+    }
+    var mut parent: ResolvedTheme = ResolvedTheme(name: "", scheme: ColorScheme(), shell: none<ShellStyles>(),
+        prompt: PromptStyles(), custom: []);
+    if theme.base.isSome() {
+        var resolved: ShellResult<ResolvedTheme, string> = resolveAt(theme: theme.base.unwrap(), depth: depth + 1);
+        if resolved.isErr() { return resolved; }
+        parent = resolved.unwrap();
+    }
+    var mut scheme: ColorScheme = parent.scheme;
+    if theme.scheme.isSome() { scheme = theme.scheme.unwrap(); }
+    return ok(value: ResolvedTheme(
+        name: theme.name,
+        scheme: scheme,
+        shell: mergeShellStyles(child: theme.shell, base: parent.shell),
+        prompt: mergePrompt(child: theme.prompt, base: parent.prompt),
+        custom: mergeCustom(child: theme.custom, base: parent.custom),
+    ));
+};
+
+/// Applies `base`, then this theme's own settings. Fails on a base chain deeper than 16.
+fn tryResolve(theme: Theme) -> ShellResult<ResolvedTheme, string> {
+    return resolveAt(theme: theme, depth: 0);
+};
+
+/// Like `tryResolve`, but stops config loading with the message on failure.
+fn resolve(theme: Theme) -> ResolvedTheme {
+    var result: ShellResult<ResolvedTheme, string> = tryResolve(theme: theme);
+    if result.isErr() { panic(message: result.unwrapErr()); }
+    return result.unwrap();
+};

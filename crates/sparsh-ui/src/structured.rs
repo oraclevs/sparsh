@@ -167,6 +167,8 @@ pub(crate) fn plain_text(value: &Value) -> String {
         Value::Args(_) => value.render_display(),
         Value::Void => "void".into(),
         Value::Int(value) => value.to_string(),
+        Value::UInt(value) => value.to_string(),
+        Value::Fixed(value) => value.display(),
         Value::Float(value) => value.to_string(),
         Value::Bool(value) => value.to_string(),
         Value::String(value) => value.clone(),

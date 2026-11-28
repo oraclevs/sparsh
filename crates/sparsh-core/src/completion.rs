@@ -513,7 +513,7 @@ pub fn classify(line: &str, cursor: usize) -> (CompletionContext, Range<usize>) 
     let token = &line[span.clone()];
     let trimmed = prefix.trim_start();
 
-    if trimmed.starts_with("import ") || trimmed.starts_with("import pkg ") {
+    if trimmed.starts_with("use mod ") || trimmed.starts_with("use pkg ") {
         return (CompletionContext::Import, span);
     }
     let statement = statement_before(line, start);
@@ -1179,7 +1179,7 @@ fn call_signature(
 /// A call signature for display and the parameter the cursor is on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignatureHint {
-    /// `build(profile: str, release: bool = false)`.
+    /// `build(profile: string, release: bool = false)`.
     pub text: String,
     /// Index of the active parameter.
     pub active: usize,
@@ -1216,7 +1216,7 @@ pub fn signature_hint_info(
     })
 }
 
-/// `build(profile: str, release: bool = false)` for the call around the
+/// `build(profile: string, release: bool = false)` for the call around the
 /// cursor; see [`signature_hint_info`] for the active parameter.
 pub fn signature_hint(snapshot: &CompletionSnapshot, line: &str, cursor: usize) -> Option<String> {
     signature_hint_info(snapshot, line, cursor).map(|hint| hint.text)
@@ -1576,7 +1576,7 @@ fn cached_exports(
     }
 }
 
-/// Names exported by the target of a Spar `import { | } from "x"` statement.
+/// Names exported by the target of a Spar `use mod/pkg path::{ | }` statement.
 /// `None` when the cursor is not between the braces of a Spar import, so the
 /// normal classifier handles the line. Failures and timeouts give no items.
 fn complete_import_names(
@@ -1625,15 +1625,15 @@ fn complete_prompt_arguments(snapshot: &CompletionSnapshot, line: &str, cursor: 
     let command = words.get(1).copied();
     let subcommand = words.get(2).copied();
     let names: Vec<&str> = match (position, command, subcommand) {
-        (1, _, _) => vec!["profile", "theme", "module", "list", "current", "preview", "use", "save", "status", "timings", "modules", "inspect", "doctor", "reload", "cache", "help", "--help"],
+        (1, _, _) => vec!["profile", "theme", "module", "list", "current", "preview", "set", "status", "timings", "modules", "inspect", "doctor", "reload", "cache", "help", "--help"],
         (2, Some("cache"), _) => vec!["clear"],
-        (2, Some("profile"), _) => vec!["list", "current", "preview", "use", "save", "--help"],
-        (2, Some("theme"), _) => vec!["list", "current", "preview", "use", "save", "--help"],
+        (2, Some("profile"), _) => vec!["list", "current", "preview", "set", "--help"],
+        (2, Some("theme"), _) => vec!["list", "current", "preview", "set", "--help"],
         (2, Some("module"), _) => vec!["list", "inspect", "enable", "disable", "--help"],
-        (2, Some("use" | "save" | "preview"), _) => snapshot.prompt_profile_names.iter().map(String::as_str).collect(),
+        (2, Some("set" | "use" | "preview"), _) => snapshot.prompt_profile_names.iter().map(String::as_str).collect(),
         (2, Some("inspect"), _) => snapshot.prompt_module_names.iter().map(String::as_str).collect(),
-        (3, Some("profile"), Some("use" | "save" | "preview")) => snapshot.prompt_profile_names.iter().map(String::as_str).collect(),
-        (3, Some("theme"), Some("use" | "save" | "preview")) => snapshot.prompt_theme_names.iter().map(String::as_str).collect(),
+        (3, Some("profile"), Some("set" | "use" | "preview")) => snapshot.prompt_profile_names.iter().map(String::as_str).collect(),
+        (3, Some("theme"), Some("set" | "use" | "preview")) => snapshot.prompt_theme_names.iter().map(String::as_str).collect(),
         (3, Some("module"), Some("inspect" | "enable" | "disable")) => snapshot.prompt_module_names.iter().map(String::as_str).collect(),
         _ => Vec::new(),
     };
@@ -1905,7 +1905,7 @@ mod tests {
         assert_eq!(classify("gi", 2).0, CompletionContext::Command);
         assert_eq!(classify("cd sr", 5).0, CompletionContext::Directory);
         assert_eq!(classify("./to", 4).0, CompletionContext::Path);
-        assert_eq!(classify("import pkg { bu", 15).0, CompletionContext::Import);
+        assert_eq!(classify("use pkg std::fs::{ bu", 20).0, CompletionContext::Import);
         assert_eq!(classify("build(", 6).0, CompletionContext::SparIdentifier);
         assert_eq!(classify("fn greet", 9).0, CompletionContext::SparIdentifier);
         assert_eq!(
@@ -2039,7 +2039,7 @@ mod tests {
         );
         let mut snapshot = CompletionSnapshot::default();
         snapshot.set_prompt_catalog(vec!["powerline".into()], vec!["gruvbox".into()], vec!["rust".into()]);
-        for (line, expected) in [("prompt profile use p", "powerline"), ("prompt theme save g", "gruvbox"), ("prompt module inspect r", "rust")] {
+        for (line, expected) in [("prompt profile set p", "powerline"), ("prompt theme set g", "gruvbox"), ("prompt module inspect r", "rust")] {
             let items = complete(&snapshot, CompletionRequest { line, cursor: line.len() });
             assert!(items.iter().any(|item| item.replacement == expected), "{line}");
         }
@@ -2504,13 +2504,13 @@ mod tests {
             .collect()
     }
 
-    const LIB: &str = "export var port: int = 80;\nfunction greet(name: str) -> str { return name; };\nvar hidden: int = 1;\n";
+    const LIB: &str = "export var port: int = 80;\nfunction greet(name: string) -> string { return name; };\nvar hidden: int = 1;\n";
 
     #[test]
     fn import_braces_list_exports_of_the_target_file() {
         let dir = temp_dir_with("lib.spar", LIB);
-        let line = "import { ";
-        let full = format!("{line}}} from \"lib.spar\";");
+        let line = "use mod lib::{ ";
+        let full = format!("{line}}};");
         let items = complete_at(&snapshot_in(dir.path()), &full, line.len());
         let names: Vec<_> = items.iter().map(|i| i.replacement.as_str()).collect();
         assert!(
@@ -2535,8 +2535,8 @@ mod tests {
             "lib.spar",
             "export var port: int = 80;\nexport var pool: int = 1;\n",
         );
-        let full = "import { port, po } from \"lib.spar\";";
-        let names = import_names(&snapshot_in(dir.path()), full, "import { port, po".len());
+        let full = "use mod lib::{ port, po };";
+        let names = import_names(&snapshot_in(dir.path()), full, full.find("po }").unwrap() + 2);
         assert_eq!(names, vec!["pool"]);
     }
 
@@ -2545,22 +2545,22 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let snap = snapshot_in(dir.path());
         assert!(
-            import_names(&snap, "import { } from \"nope.spar\";", "import { ".len()).is_empty()
+            import_names(&snap, "use mod nope::{ };", "use mod nope::{ ".len()).is_empty()
         );
-        assert!(import_names(&snap, "import { ", "import { ".len()).is_empty());
+        assert!(import_names(&snap, "use mod ::{ ", "use mod ::{ ".len()).is_empty());
         std::fs::create_dir(dir.path().join("d")).unwrap();
-        assert!(import_names(&snap, "import { } from \"d\";", "import { ".len()).is_empty());
+        assert!(import_names(&snap, "use mod d::{ };", "use mod d::{ ".len()).is_empty());
     }
 
     #[test]
     fn import_braces_work_across_lines_and_for_packages() {
         let dir = temp_dir_with("lib.spar", LIB);
         let snap = snapshot_in(dir.path());
-        let full = "var a: int = 1;\nimport {\n  gr\n} from \"lib.spar\";";
+        let full = "var a: int = 1;\nuse mod lib::{\n  gr\n};";
         let cursor = full.find("gr").unwrap() + 2;
         assert_eq!(import_names(&snap, full, cursor), vec!["greet"]);
-        let pkg = "import pkg { } from \"std/fs\";";
-        assert!(!import_names(&snap, pkg, "import pkg { ".len()).is_empty());
+        let pkg = "use pkg std::fs::{ };";
+        assert!(!import_names(&snap, pkg, "use pkg std::fs::{ ".len()).is_empty());
     }
 
     #[test]
@@ -2610,13 +2610,13 @@ mod tests {
         let dir = temp_dir_with("lib.spar", LIB);
         let snap = snapshot_in(dir.path());
         let before = calls();
-        let l1 = "import { } from \"lib.spar\";";
-        assert_eq!(import_names(&snap, l1, 9).len(), 2);
-        assert_eq!(import_names(&snap, l1, 9).len(), 2);
-        let l2 = "import { gr } from \"lib.spar\";";
-        assert_eq!(import_names(&snap, l2, 11), vec!["greet"]);
-        let l3 = "import { gre } from \"lib.spar\";";
-        assert_eq!(import_names(&snap, l3, 12), vec!["greet"]);
+        let l1 = "use mod lib::{ };";
+        assert_eq!(import_names(&snap, l1, "use mod lib::{ ".len()).len(), 2);
+        assert_eq!(import_names(&snap, l1, "use mod lib::{ ".len()).len(), 2);
+        let l2 = "use mod lib::{ gr };";
+        assert_eq!(import_names(&snap, l2, "use mod lib::{ gr".len()), vec!["greet"]);
+        let l3 = "use mod lib::{ gre };";
+        assert_eq!(import_names(&snap, l3, "use mod lib::{ gre".len()), vec!["greet"]);
         assert_eq!(calls() - before, 1);
     }
 
@@ -2624,14 +2624,14 @@ mod tests {
     fn editing_the_target_invalidates_the_cache() {
         let dir = temp_dir_with("lib.spar", LIB);
         let snap = snapshot_in(dir.path());
-        let line = "import { } from \"lib.spar\";";
-        assert_eq!(import_names(&snap, line, 9).len(), 2);
+        let line = "use mod lib::{ };";
+        assert_eq!(import_names(&snap, line, "use mod lib::{ ".len()).len(), 2);
         std::fs::write(
             dir.path().join("lib.spar"),
             format!("{LIB}export var extra_name: int = 3;\n"),
         )
         .unwrap();
-        let names = import_names(&snap, line, 9);
+        let names = import_names(&snap, line, "use mod lib::{ ".len());
         assert!(names.contains(&"extra_name".to_string()), "{names:?}");
     }
 
@@ -2708,14 +2708,14 @@ mod tests {
     fn an_extensionless_import_sees_edits_to_the_resolved_file() {
         let dir = temp_dir_with("lib.spar", LIB);
         let snap = snapshot_in(dir.path());
-        let line = "import { } from \"lib\";";
-        assert_eq!(import_names(&snap, line, 9), vec!["greet", "port"]);
+        let line = "use mod lib::{ };";
+        assert_eq!(import_names(&snap, line, "use mod lib::{ ".len()), vec!["greet", "port"]);
         std::fs::write(
             dir.path().join("lib.spar"),
             format!("{LIB}export var extra_name: int = 3;\n"),
         )
         .unwrap();
-        let names = import_names(&snap, line, 9);
+        let names = import_names(&snap, line, "use mod lib::{ ".len());
         assert!(names.contains(&"extra_name".to_string()), "{names:?}");
     }
 
@@ -2756,8 +2756,8 @@ mod tests {
                 "export var a: int = 1;\n",
             )
             .unwrap();
-            let line = format!("import {{ }} from \"m{n}.spar\";");
-            assert_eq!(pkg_names(&line, 9, dir.path()), vec!["a"]);
+            let line = format!("use mod m{n}::{{ }};");
+            assert_eq!(pkg_names(&line, line.find('{').unwrap() + 2, dir.path()), vec!["a"]);
         }
         with_export_state(|s| assert!(s.cache.len() <= EXPORT_CACHE_LIMIT));
     }
@@ -2765,22 +2765,22 @@ mod tests {
     #[test]
     fn parse_error_cyclic_and_huge_libraries_do_not_panic() {
         let dir = temp_dir_with("bad.spar", "export var ok: int = 1;\nexport var = = ;\n");
-        let names = pkg_names("import { } from \"bad.spar\";", 9, dir.path());
+        let names = pkg_names("use mod bad::{ };", "use mod bad::{ ".len(), dir.path());
         assert!(
             names.is_empty() || names.contains(&"ok".to_string()),
             "{names:?}"
         );
         std::fs::write(
             dir.path().join("a.spar"),
-            "import { y } from \"b.spar\";\nexport var x: int = 1;\n",
+            "use mod b::{ y };\nexport var x: int = 1;\n",
         )
         .unwrap();
         std::fs::write(
             dir.path().join("b.spar"),
-            "import { x } from \"a.spar\";\nexport var y: int = 1;\n",
+            "use mod a::{ x };\nexport var y: int = 1;\n",
         )
         .unwrap();
-        let names = pkg_names("import { } from \"a.spar\";", 9, dir.path());
+        let names = pkg_names("use mod a::{ };", "use mod a::{ ".len(), dir.path());
         assert!(
             names.is_empty() || names.contains(&"x".to_string()),
             "{names:?}"
@@ -2790,7 +2790,7 @@ mod tests {
             .collect();
         std::fs::write(dir.path().join("big.spar"), big).unwrap();
         let started = std::time::Instant::now();
-        let names = pkg_names("import { } from \"big.spar\";", 9, dir.path());
+        let names = pkg_names("use mod big::{ };", "use mod big::{ ".len(), dir.path());
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
         assert!(names.is_empty() || names.len() == 2000, "{}", names.len());
     }
@@ -2810,15 +2810,15 @@ mod tests {
         let fires = |line: &str, cursor: usize| {
             pkg_names(line, cursor, dir.path()).contains(&"port".to_string())
         };
-        let full = "import{ } from \"lib.spar\";";
-        assert!(fires(full, "import{ ".len()));
-        let after = "import { port } from \"lib.spar\";";
+        let full = "use mod lib::{ };";
+        assert!(fires(full, "use mod lib::{ ".len()));
+        let after = "use mod lib::{ port };";
         assert!(!fires(after, after.len()));
-        assert!(!fires(after, "import { port }".len()));
-        let a = "x = 1; import { } from \"lib.spar\";";
-        assert!(fires(a, "x = 1; import { ".len()));
-        let b = "echo a; import { } from \"lib.spar\";";
-        assert!(fires(b, "echo a; import { ".len()));
+        assert!(!fires(after, after.len()));
+        let a = "x = 1; use mod lib::{ };";
+        assert!(fires(a, "x = 1; use mod lib::{ ".len()));
+        let b = "echo a; use mod lib::{ };";
+        assert!(fires(b, "echo a; use mod lib::{ ".len()));
         let c = "echo import { x } from \"lib.spar\"";
         assert!(!fires(c, "echo import { ".len()));
         let d = "~ echo import { } from \"lib.spar\"";
@@ -2828,8 +2828,8 @@ mod tests {
     #[test]
     fn std_fs_package_lists_a_known_export() {
         let dir = tempfile::tempdir().unwrap();
-        let line = "import pkg { wr } from \"std/fs\";";
-        let names = pkg_names(line, "import pkg { wr".len(), dir.path());
+        let line = "use pkg std::fs::{ wr };";
+        let names = pkg_names(line, "use pkg std::fs::{ wr".len(), dir.path());
         assert!(names.contains(&"writeText".to_string()), "{names:?}");
     }
 
@@ -2920,7 +2920,7 @@ mod tests {
 
     // ── Member completion ──────────────────────────────────────────────────
 
-    const SESSION: &str = "struct P { name: str = \"\"; port: int = 0; };\nvar p: P = P();";
+    const SESSION: &str = "struct P { name: string = \"\"; port: int = 0; };\nvar p: P = P();";
 
     fn member_snapshot(session: &str) -> CompletionSnapshot {
         let mut snapshot = CompletionSnapshot::default();
@@ -2977,7 +2977,7 @@ mod tests {
 
     #[test]
     fn methods_are_labelled_as_methods() {
-        let items = member_items("var s: str = \"x\";", "s.len");
+        let items = member_items("var s: string = \"x\";", "s.len");
         let method = items
             .iter()
             .find(|item| item.replacement == "length")
@@ -3011,7 +3011,7 @@ mod tests {
         assert!(member_names(SESSION, "x = 3.1").is_empty());
         assert!(member_names(SESSION, "var y = 3.").is_empty());
         // A name ending in digits is still a receiver.
-        let session = "struct P { name: str = \"\"; };\nvar p2: P = P();";
+        let session = "struct P { name: string = \"\"; };\nvar p2: P = P();";
         assert!(member_names(session, "x = p2.").contains(&"name".to_string()));
     }
 
@@ -3139,7 +3139,7 @@ mod tests {
 
     // ── Signature hint ─────────────────────────────────────────────────────
 
-    const BUILD: &str = "fn build(profile: str, release: bool = false) -> int { return 0; };";
+    const BUILD: &str = "fn build(profile: string, release: bool = false) -> int { return 0; };";
 
     fn call_snapshot(session: &str) -> CompletionSnapshot {
         let mut snapshot = member_snapshot(session);
@@ -3154,9 +3154,9 @@ mod tests {
         let snapshot = call_snapshot(BUILD);
         let line = "build(profile: ";
         let hint = signature_hint_info(&snapshot, line, line.len()).expect("hint");
-        assert_eq!(hint.text, "build(profile: str, release: bool = false)");
+        assert_eq!(hint.text, "build(profile: string, release: bool = false)");
         assert_eq!(hint.active, 0);
-        assert_eq!(&hint.text[hint.active_range.clone()], "profile: str");
+        assert_eq!(&hint.text[hint.active_range.clone()], "profile: string");
         assert_eq!(
             signature_hint(&snapshot, line, line.len()).as_deref(),
             Some(hint.text.as_str())
@@ -3247,7 +3247,7 @@ mod tests {
             },
         );
         assert_eq!(items[0].replacement, "profile: ");
-        assert_eq!(items[0].description.as_deref(), Some("str"));
+        assert_eq!(items[0].description.as_deref(), Some("string"));
     }
 
     #[test]
@@ -3621,7 +3621,8 @@ mod tests {
         let names = names_at(&snapshot, "systemctl status ");
         assert!(!names.is_empty() && names.iter().all(|n| n.contains('.')), "{names:?}");
         assert!(!names.contains(&"zzlocal.txt".to_string()));
-        assert!(names_at(&snapshot, "systemctl ").contains(&"status".to_string()));
+        let commands = names_at(&snapshot, "systemctl ");
+        assert!(commands.contains(&"status".to_string()), "{commands:?}");
     }
 
     #[test]

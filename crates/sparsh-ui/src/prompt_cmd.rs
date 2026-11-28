@@ -67,6 +67,10 @@ fn timings_table(timings: &[NativePromptTiming]) -> Result<Value, String> {
                     ("module", text(&timing.module)),
                     ("ms", ms(timing.elapsed)),
                     ("cached", Value::Bool(timing.cached)),
+                    ("outcome", text(format!("{:?}", timing.outcome))),
+                    ("skipReason", timing.skip_reason.map_or(Value::Void, |reason| text(format!("{reason:?}")))),
+                    ("retryMs", timing.backoff.map_or(Value::Void, ms)),
+                    ("errorKind", timing.diagnostic.as_ref().map_or(Value::Void, |error| text(format!("{:?}", error.kind)))),
                     ("matched", Value::Bool(timing.matched)),
                     ("detectMs", ms(timing.detection)),
                     ("callbackMs", ms(timing.callback)),
@@ -76,7 +80,7 @@ fn timings_table(timings: &[NativePromptTiming]) -> Result<Value, String> {
                 ]
             })
             .collect(),
-        &["module", "ms", "cached", "matched", "detectMs", "callbackMs", "renderMs", "segments", "error"],
+        &["module", "ms", "cached", "outcome", "skipReason", "retryMs", "errorKind", "matched", "detectMs", "callbackMs", "renderMs", "segments", "error"],
     )
 }
 
@@ -138,16 +142,11 @@ pub fn run_noninteractive(
     let needs_terminal = |what: &str| {
         Diagnostic::new("prompt.terminal-required", format!("`{what}` needs a running interactive shell"))
             .command(trimmed)
-            .suggest("use `save` to keep a choice for future shells, or run this at the prompt")
+            .suggest("`prompt set NAME` changes and keeps the prompt without a terminal; preview needs one")
             .status(2)
     };
     if words.contains(&"preview") {
         return Some(fail(err, needs_terminal("preview"), trimmed, &theme));
-    }
-    if matches!(words.as_slice(), ["prompt", "use", ..] | ["prompt", "profile", "use", ..] | ["prompt", "theme", "use", ..])
-        || matches!(words.as_slice(), ["prompt", "module", "enable" | "disable", ..])
-    {
-        return Some(fail(err, needs_terminal("use/enable/disable"), trimmed, &theme));
     }
     let home = session.environment_snapshot().into_iter().find(|(k, _)| k == "HOME").map(|(_, v)| PathBuf::from(v));
     let mut engine = if session.config_bypass_reason().is_some() || session.prompt_config().backend != PromptBackend::Native {
@@ -162,12 +161,7 @@ pub fn run_noninteractive(
         }
     };
     if let (Some(engine), Some(home)) = (engine.as_mut(), home.as_deref()) {
-        if let Ok(saved) = std::fs::read_to_string(preference_path(home, "prompt-profile")) {
-            let _ = engine.select_profile(saved.trim());
-        }
-        if let Ok(saved) = std::fs::read_to_string(preference_path(home, "prompt-theme")) {
-            let _ = engine.select_theme(saved.trim());
-        }
+        let _ = crate::editor::apply_saved_state(engine, home);
     }
     let backend = session.prompt_config().backend;
     let cache_status = session.compiled_config_status();
@@ -214,6 +208,33 @@ pub fn run_noninteractive(
             }
         },
     })
+}
+
+fn save_choice(home: &std::path::Path, file: &str, name: &str) -> std::io::Result<()> {
+    crate::editor::save_selection(&preference_path(home, file), name)
+}
+
+fn remove_choice(home: &std::path::Path, file: &str) -> std::io::Result<()> {
+    match std::fs::remove_file(preference_path(home, file)) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// Adds or removes one module id in the list of modules kept disabled across shells.
+fn keep_module_state(home: &std::path::Path, id: &str, enabled: bool) -> std::io::Result<()> {
+    let path = crate::editor::disabled_modules_preference(home);
+    let mut ids: Vec<String> = std::fs::read_to_string(&path)
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && *line != id)
+        .map(str::to_owned)
+        .collect();
+    if !enabled {
+        ids.push(id.to_owned());
+    }
+    crate::editor::save_selection(&path, &ids.join("\n"))
 }
 
 /// Runs one `prompt ...` line. `None` means the line is not a prompt command.
@@ -296,22 +317,31 @@ pub(crate) fn run(
             Some(engine) => PromptReply::Message(format!("{}\n", engine.active_profile().unwrap_or("none"))),
             None => no_engine(source),
         },
-        ["prompt", "use", name] | ["prompt", "save", name] => match engine {
-            Some(engine) => match engine.select_profile(name) {
-                Ok(()) if words[1] == "save" => match home {
-                    Some(home) => match crate::editor::save_selection(&preference_path(home, "prompt-profile"), name) {
-                        Ok(()) => PromptReply::Message(format!("prompt: profile {name} saved\n")),
-                        Err(error) => PromptReply::Error(
-                            Diagnostic::new("prompt.save", "cannot save the profile").command(source.trim()).cause(error),
-                        ),
+        ["prompt", "set", name] | ["prompt", "use", name] => match engine {
+            Some(engine) => {
+                // a profile chooses modules and layout only: the theme chosen earlier stays
+                match engine.select_profile(name) {
+                    Ok(()) => match home {
+                        Some(home) => match save_choice(home, "prompt-profile", name) {
+                            Ok(()) => PromptReply::Message(format!("prompt: profile {name} is active and kept for new shells\n")),
+                            Err(error) => PromptReply::Error(
+                                Diagnostic::new("prompt.save", "the profile changed but could not be kept for new shells")
+                                    .command(source.trim())
+                                    .cause(error),
+                            ),
+                        },
+                        None => PromptReply::Message(format!("prompt: profile {name} is active (HOME is unavailable, so it is not kept)\n")),
                     },
-                    None => fail("prompt.home", "HOME is unavailable", source),
-                },
-                Ok(()) => PromptReply::Message(format!("prompt: profile {name} selected until reload\n")),
-                Err(error) => engine_error("prompt.unknown-profile", error, source),
-            },
+                    Err(error) => engine_error("prompt.unknown-profile", error, source),
+                }
+            }
             None => no_engine(source),
         },
+        ["prompt", "save", ..] | ["prompt", "theme", "save", ..] => PromptReply::Error(
+            Diagnostic::new("prompt.removed", "`save` no longer exists: `set` changes the prompt now and keeps it")
+                .command(source.trim())
+                .suggest("use `prompt set NAME` or `prompt theme set NAME`; `prompt preview NAME` only shows a sample"),
+        ),
         ["prompt", "status"] => {
             let mut report = Report::new("prompt status");
             report.field("backend", backend_name(context.backend)).field("active backend", context.active_backend);
@@ -348,36 +378,58 @@ pub(crate) fn run(
             Some(engine) => PromptReply::Message(format!("{}\n", engine.theme().name)),
             None => no_engine(source),
         },
-        ["prompt", "theme", "use", name] => match engine {
-            Some(engine) => match engine.select_theme(name) {
-                Ok(()) => PromptReply::Message(format!("prompt: theme {} selected until reload\n", engine.theme().name)),
-                Err(error) => engine_error("prompt.unknown-theme", error, source),
-            },
+        ["prompt", "theme", "reset"] => match engine {
+            Some(engine) => {
+                // back to the theme the configuration (and `theme set`) chose for the shell
+                engine.clear_theme_override();
+                let reselected = match engine.active_profile().map(str::to_owned) {
+                    Some(profile) => engine.select_profile(&profile),
+                    None => Ok(()),
+                };
+                match reselected {
+                    Ok(()) => {
+                        if let Some(home) = home {
+                            let _ = remove_choice(home, "prompt-theme");
+                        }
+                        PromptReply::Message("prompt: theme follows the shell theme again\n".into())
+                    }
+                    Err(error) => engine_error("prompt.unknown-profile", error, source),
+                }
+            }
             None => no_engine(source),
         },
-        ["prompt", "theme", "save", name] => match engine {
+        ["prompt", "theme", "set", name] | ["prompt", "theme", "use", name] => match engine {
             Some(engine) => match engine.select_theme(name) {
                 Ok(()) => match home {
-                    Some(home) => match crate::editor::save_selection(&preference_path(home, "prompt-theme"), name) {
-                        Ok(()) => PromptReply::Message(format!("prompt: theme {name} saved\n")),
+                    Some(home) => match save_choice(home, "prompt-theme", name) {
+                        Ok(()) => PromptReply::Message(format!("prompt: theme {name} is active and kept for new shells\n")),
                         Err(error) => PromptReply::Error(
-                            Diagnostic::new("prompt.save", "cannot save the theme").command(source.trim()).cause(error),
+                            Diagnostic::new("prompt.save", "the theme changed but could not be kept for new shells")
+                                .command(source.trim())
+                                .cause(error),
                         ),
                     },
-                    None => fail("prompt.home", "HOME is unavailable", source),
+                    None => PromptReply::Message(format!("prompt: theme {name} is active (HOME is unavailable, so it is not kept)\n")),
                 },
                 Err(error) => engine_error("prompt.unknown-theme", error, source),
             },
             None => no_engine(source),
         },
         ["prompt", "module", "enable", id] | ["prompt", "module", "disable", id] => match engine {
-            Some(engine) => match engine.set_module_enabled(id, words[2] == "enable") {
-                Ok(()) => PromptReply::Message(format!(
-                    "prompt: module {id} {} for this session\n",
-                    if words[2] == "enable" { "enabled" } else { "disabled" }
-                )),
-                Err(error) => engine_error("prompt.unknown-module", error, source),
-            },
+            Some(engine) => {
+                let enable = words[2] == "enable";
+                match engine.set_module_enabled(id, enable) {
+                    Ok(()) => {
+                        let full = engine.resolve_module_id(id).map(str::to_owned).unwrap_or_else(|_| (*id).to_owned());
+                        let kept = home.map(|home| keep_module_state(home, &full, enable));
+                        PromptReply::Message(match kept {
+                            Some(Ok(())) => format!("prompt: module {id} {} and kept for new shells\n", if enable { "enabled" } else { "disabled" }),
+                            _ => format!("prompt: module {id} {} for this shell only\n", if enable { "enabled" } else { "disabled" }),
+                        })
+                    }
+                    Err(error) => engine_error("prompt.unknown-module", error, source),
+                }
+            }
             None => no_engine(source),
         },
         ["prompt", "modules"] => match engine {
@@ -485,9 +537,19 @@ pub(crate) fn run(
                 report.field("last error", error);
             }
             for timing in context.timings.iter().filter(|timing| timing.error.is_some()) {
-                report.note(format!("{}: {}", timing.module, timing.error.as_deref().unwrap_or_default()));
+                let kind = timing.diagnostic.as_ref()
+                    .map(|error| format!("{:?}", error.kind))
+                    .unwrap_or_else(|| "Internal".into());
+                report.note(format!("{}: {kind}", timing.module));
             }
-            PromptReply::Value(report.to_value())
+            let mut value = report.to_value();
+            if let (Ok(modules), Value::Object(fields)) = (timings_table(context.timings), &value) {
+                let mut merged: indexmap::IndexMap<String, Value> =
+                    fields.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
+                merged.insert("modules".to_string(), modules);
+                value = Value::Object(merged.into());
+            }
+            PromptReply::Value(value)
         }
         ["prompt", "cache", "clear"] => match engine {
             Some(engine) => {
@@ -496,10 +558,10 @@ pub(crate) fn run(
             }
             None => no_engine(source),
         },
-        ["prompt", "use" | "save" | "preview"] => PromptReply::Error(
+        ["prompt", "set" | "use" | "save" | "preview"] => PromptReply::Error(
             Diagnostic::new("prompt.usage", "expected a profile name").command(source.trim()).suggest("run `help prompt profile`"),
         ),
-        ["prompt", "theme", "use" | "save" | "preview"] => PromptReply::Error(
+        ["prompt", "theme", "set" | "use" | "save" | "preview"] => PromptReply::Error(
             Diagnostic::new("prompt.usage", "expected a theme name").command(source.trim()).suggest("run `help prompt theme`"),
         ),
         ["prompt", "module", "enable" | "disable" | "inspect"] | ["prompt", "inspect"] => PromptReply::Error(
@@ -518,4 +580,88 @@ pub(crate) fn run(
         ),
     };
     Some(reply)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two profiles (different layouts and modules) and two themes (different markers).
+    fn engine() -> Option<NativePromptEngine> {
+        let mut session = spar::Engine::default().session();
+        session.eval(r#"
+            struct Segment { text: string; };
+            struct Theme { name: string; separator: string; marker: string; continuation: string; };
+            struct Module { id: string; apiVersion: int; render: fn(Record, Record) -> List<Segment>; };
+            struct Profile { name: string; enabled: List<string>; theme: string; };
+            struct Prompt { modules: List<Module>; enabled: List<string>; theme: Theme; themes: List<Theme>;
+                profiles: List<Profile>; activeProfile: Option<string>; };
+            fn one(context: Record, data: Record) -> List<Segment> { return [Segment(text: "one")]; };
+            fn two(context: Record, data: Record) -> List<Segment> { return [Segment(text: "two")]; };
+            fn promptConfig() -> Prompt {
+                var dark: Theme = Theme(name: "dark", separator: " ", marker: "D> ", continuation: "..");
+                var light: Theme = Theme(name: "light", separator: " ", marker: "L> ", continuation: "..");
+                return Prompt(
+                    modules: [Module(id: "one", apiVersion: 1, render: one), Module(id: "two", apiVersion: 1, render: two)],
+                    enabled: ["one"], theme: dark, themes: [dark, light],
+                    profiles: [Profile(name: "a", enabled: ["one"], theme: "dark"),
+                               Profile(name: "b", enabled: ["two"], theme: "dark")],
+                    activeProfile: some(value: "a"),
+                );
+            };
+        "#).unwrap();
+        NativePromptEngine::load(&session).unwrap()
+    }
+
+    fn context<'a>(home: &'a Path) -> PromptContext<'a> {
+        PromptContext {
+            backend: PromptBackend::Native,
+            active_backend: "native",
+            cache_status: "",
+            timings: &[],
+            last_error: None,
+            home: Some(home),
+        }
+    }
+
+    #[test]
+    fn switching_profile_keeps_the_chosen_theme() {
+        let home = tempfile::tempdir().unwrap();
+        let mut engine = engine();
+        run("prompt theme set light", &mut engine, &context(home.path())).unwrap();
+        assert_eq!(engine.as_ref().unwrap().theme().marker, "L> ");
+        run("prompt set b", &mut engine, &context(home.path())).unwrap();
+        let engine_ref = engine.as_ref().unwrap();
+        assert_eq!(engine_ref.active_profile(), Some("b"));
+        assert_eq!(engine_ref.theme().marker, "L> ", "profile switch must not reset the theme");
+        assert!(preference_path(home.path(), "prompt-theme").exists());
+    }
+
+    #[test]
+    fn switching_theme_keeps_the_profile() {
+        let home = tempfile::tempdir().unwrap();
+        let mut engine = engine();
+        run("prompt set b", &mut engine, &context(home.path())).unwrap();
+        run("prompt theme set light", &mut engine, &context(home.path())).unwrap();
+        assert_eq!(engine.as_ref().unwrap().active_profile(), Some("b"));
+        assert!(!preference_path(home.path(), "prompt-profile").to_string_lossy().is_empty());
+    }
+
+    #[test]
+    fn theme_reset_follows_the_configured_theme_again() {
+        let home = tempfile::tempdir().unwrap();
+        let mut engine = engine();
+        run("prompt theme set light", &mut engine, &context(home.path())).unwrap();
+        run("prompt theme reset", &mut engine, &context(home.path())).unwrap();
+        assert_eq!(engine.as_ref().unwrap().theme().marker, "D> ");
+        assert!(!preference_path(home.path(), "prompt-theme").exists());
+    }
+
+    #[test]
+    fn unknown_theme_names_are_an_error() {
+        let home = tempfile::tempdir().unwrap();
+        let mut engine = engine();
+        let reply = run("prompt theme set nope", &mut engine, &context(home.path())).unwrap();
+        assert!(matches!(reply, PromptReply::Error(_)));
+    }
 }

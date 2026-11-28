@@ -1,6 +1,6 @@
-// Copy config.spar, sparsh-types.spar, and theme.spar together into ~/.sparsh/src/.
-import { SparshAlias, SparshAbbreviation, SparshEnvironmentVariable, SparshPromptPath, SparshPromptGit, SparshPromptTime, SparshPromptSlot, SparshPromptThreshold, SparshPromptThresholds, SparshPromptRight, SparshPromptSettings, SparshPrompt, SparshHistory, SparshCompletion, SparshKeybinding, SparshPagerKeybinding, SparshConfig } from "./sparsh-types";
-import { shellTheme } from "./theme.spar";
+// Copy config.spar, sparsh_types.spar, and theme.spar together into ~/.sparsh/src/.
+use mod self::sparsh_types::{SparshAlias, SparshAbbreviation, SparshEnvironmentVariable, SparshPromptPath, SparshPromptGit, SparshPromptTime, SparshPromptSlot, SparshPromptThreshold, SparshPromptThresholds, SparshPromptRight, SparshPromptSettings, SparshPrompt, SparshHistory, SparshCompletion, SparshKeybinding, SparshPagerKeybinding, SparshConfig};
+use mod theme::{ shellTheme };
 
 var configuration: SparshConfig = SparshConfig(
     aliases: [SparshAlias(name: "gs", command: ["git", "status"]), SparshAlias(name: "ll", command: ["eza", "-la", "--icons", "--git"])],
@@ -14,7 +14,7 @@ var configuration: SparshConfig = SparshConfig(
     theme: some(value: shellTheme),
 );
 
-fn startup() -> ShellResult<int, str> {
+fn startup() -> ShellResult<int, string> {
     path append $(npm prefix -g)/bin;
     nitch;
     return ok(value: 0);

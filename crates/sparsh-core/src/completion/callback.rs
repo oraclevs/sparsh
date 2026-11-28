@@ -355,7 +355,7 @@ impl WorkerRuntime {
         let source = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let base = path.parent().ok_or("completions.spar has no parent directory")?;
         let mut engine = spar::Engine::default().with_base_dir(base).with_package_command("pkg");
-        if let Some(root) = base.ancestors().find(|dir| dir.join("spar.package.spar").is_file()) {
+        if let Some(root) = base.ancestors().find(|dir| dir.join("SparManifest.spar").is_file()) {
             let lock = root.join(spar::package::PACKAGE_LOCK_FILE);
             if lock.is_file() {
                 let lockfile = spar::package::Lockfile::read(&lock).map_err(|e| format!("{}: {e}", lock.display()))?;

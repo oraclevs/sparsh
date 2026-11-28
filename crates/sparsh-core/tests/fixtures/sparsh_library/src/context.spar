@@ -1,0 +1,68 @@
+// What a prompt module is told about the shell when it runs.
+export struct PromptContext {
+    cwd: string;
+    previousCwd: Option<string> = none();
+    status: int;
+    success: bool = true;
+    durationMs: int;
+    width: int;
+    height: int = 0;
+    jobs: int;
+    user: Option<string> = none();
+    hostname: Option<string> = none();
+    editorMode: string = "normal";
+    interactive: bool = true;
+    ssh: bool = false;
+    home: Option<string> = none();
+    path: Option<string> = none();
+    os: string = "";
+    arch: string = "";
+    repositoryRoot: Option<string> = none();
+    projectRoot: Option<string> = none();
+};
+
+/// Closed format choices for native prompt clocks and dates.
+export enum ClockFormat {
+    Hour12,
+    Hour24
+};
+
+export enum TimeZoneKind {
+    SystemLocal,
+    Utc,
+    Iana
+};
+
+export struct TimeZone {
+    kind: TimeZoneKind = TimeZoneKind::SystemLocal;
+    name: string = "";
+};
+
+export enum DateFormat {
+    Iso,
+    Locale,
+    Short,
+    Long
+};
+
+export enum DurationFormat {
+    Human,
+    Milliseconds,
+    Seconds,
+    Compact,
+    Precise
+};
+
+export enum DurationRounding {
+    Down,
+    Nearest,
+    Up
+};
+
+export struct DurationOptions {
+    format: DurationFormat = DurationFormat::Human;
+    minDurationMs: int = 1000;
+    precision: int = 1;
+    rounding: DurationRounding = DurationRounding::Nearest;
+    days: bool = true;
+};

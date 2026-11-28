@@ -915,7 +915,7 @@ mod tests {
     #[test]
     fn recognizes_basic_spar_declaration_syntax() {
         let snapshot = ShellSession::new().ui_snapshot();
-        let spans = scan("var project: str = \"spar\";", &snapshot);
+        let spans = scan("var project: string = \"spar\";", &snapshot);
 
         assert!(spans
             .iter()
@@ -953,7 +953,7 @@ mod tests {
     fn valid_spar_function_call_and_named_parameter_have_semantic_roles() {
         let mut session = ShellSession::new();
         session
-            .submit("function create(name: str) -> str { return name; };")
+            .submit("function create(name: string) -> string { return name; };")
             .unwrap();
         let snapshot = session.ui_snapshot();
         let spans = scan("create(name: \"OCC\")", &snapshot);
@@ -1062,7 +1062,7 @@ mod tests {
     fn await_is_a_keyword_and_the_awaited_call_is_a_function() {
         let mut session = ShellSession::try_new_interactive().unwrap();
         session
-            .submit("async function fetch(url: str) -> int { return 1; };")
+            .submit("async function fetch(url: string) -> int { return 1; };")
             .unwrap();
         let snapshot = session.ui_snapshot();
         let source = "await fetch(url: \"x\")";
@@ -1097,7 +1097,7 @@ mod tests {
     fn mixed_pipeline_bridge_and_structured_stage_are_not_unknown_commands() {
         let mut session = ShellSession::new();
         session
-            .submit_spar(r#"import pkg { where } from "std/data";"#)
+            .submit_spar("use pkg std::data::{where};")
             .unwrap();
         let snapshot = session.ui_snapshot();
         let source =
@@ -1292,7 +1292,7 @@ mod tests {
     #[test]
     fn string_interpolation_highlights_the_expression_inside() {
         let snapshot = ShellSession::new().ui_snapshot();
-        let input = "var s: str = \"n=${1 + 2}!\";";
+        let input = "var s: string = \"n=${1 + 2}!\";";
         assert_eq!(
             word_role(input, &snapshot, "1"),
             Some(SemanticRole::DataNumber)
@@ -1337,7 +1337,7 @@ mod tests {
     #[test]
     fn half_typed_spar_falls_back_without_losing_highlighting() {
         let snapshot = ShellSession::new().ui_snapshot();
-        let input = "var s: str = \"abc";
+        let input = "var s: string = \"abc";
         let spans = scan(input, &snapshot);
         assert!(!spans.is_empty());
         assert_eq!(
@@ -1350,14 +1350,14 @@ mod tests {
     fn spar_highlighting_never_panics_or_overlaps_on_awkward_input() {
         let snapshot = ShellSession::new().ui_snapshot();
         let inputs = [
-            "var s: str = \"é ${ \"",
-            "var s: str = \"${1 + ${2}}\" // end",
-            "var s: str = \"unterminated ${",
+            "var s: string = \"é ${ \"",
+            "var s: string = \"${1 + ${2}}\" // end",
+            "var s: string = \"unterminated ${",
             "fn f(a: int) -> int { return a; }; // ünï",
             "if x { var y: int = 1 } else {",
             "var 🙂: int = 1;",
             "// only a comment",
-            "var s: str = \"\\\"quoted\\\"\";",
+            "var s: string = \"\\\"quoted\\\"\";",
             "const N: int = 4 % 3; while N < 9 { loop { break; } }",
             "var t: (int, str) = (1, \"a\"); t",
             "f(a: \"${g(b: 1)}\")",

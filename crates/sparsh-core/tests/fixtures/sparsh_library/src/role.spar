@@ -1,0 +1,149 @@
+use mod self::color::{Color};
+use mod self::scheme::{ColorScheme};
+use mod self::style::{TextStyle};
+
+/// What a prompt segment is, so a theme can style it. Modules declare the roles they use
+/// (`Module.roles`); a theme styles any role by listing it in `PromptStyles.roles`.
+export enum Role {
+    Directory,
+    DirectoryAnchor,
+    DirectoryHome,
+    User,
+    Hostname,
+    Os,
+    Jobs,
+    EditorMode,
+    Time,
+    Duration,
+    StatusSuccess,
+    StatusError,
+    Git,
+    GitBranch,
+    GitDirty,
+    GitClean,
+    GitStaged,
+    GitModified,
+    GitUntracked,
+    GitConflicted,
+    GitAhead,
+    GitBehind,
+    GitStash,
+    Package,
+    PackageLabel,
+    PackageMark,
+    Extra,
+    Marker,
+    MarkerFailure,
+    MarkerNormal,
+    Continuation,
+    Language(name: string),
+    LanguageMark(name: string),
+    LanguageLabel,
+    /// The base look every language shares; per-language roles are derived from it.
+    LanguageDefault,
+    Cloud(name: string),
+    Infrastructure(name: string),
+    Custom(name: string)
+};
+
+export struct RoleStyle {
+    role: Role;
+    style: TextStyle;
+};
+
+/// The id the shell's prompt renderer knows this role by.
+fn roleId(role: Role) -> string {
+    return match role {
+        Role::Directory => "directory",
+        Role::DirectoryAnchor => "directory.anchor",
+        Role::DirectoryHome => "directory.home",
+        Role::User => "user",
+        Role::Hostname => "hostname",
+        Role::Os => "os",
+        Role::Jobs => "jobs",
+        Role::EditorMode => "editor.mode",
+        Role::Time => "time",
+        Role::Duration => "duration",
+        Role::StatusSuccess => "status.success",
+        Role::StatusError => "status.error",
+        Role::Git => "git",
+        Role::GitBranch => "git.branch",
+        Role::GitDirty => "git.dirty",
+        Role::GitClean => "git.clean",
+        Role::GitStaged => "git.staged",
+        Role::GitModified => "git.modified",
+        Role::GitUntracked => "git.untracked",
+        Role::GitConflicted => "git.conflicted",
+        Role::GitAhead => "git.ahead",
+        Role::GitBehind => "git.behind",
+        Role::GitStash => "git.stash",
+        Role::Package => "package",
+        Role::PackageLabel => "package.label",
+        Role::PackageMark => "package.mark",
+        Role::Extra => "extra",
+        Role::Marker => "marker",
+        Role::MarkerFailure => "marker.failure",
+        Role::MarkerNormal => "marker.normal",
+        Role::Continuation => "continuation",
+        Role::Language(name) => "language." + name,
+        Role::LanguageMark(name) => "language." + name + ".mark",
+        Role::LanguageLabel => "language.label",
+        Role::LanguageDefault => "language",
+        Role::Cloud(name) => "cloud." + name,
+        Role::Infrastructure(name) => "infrastructure." + name,
+        Role::Custom(name) => "custom." + name,
+    };
+};
+
+fn fg(color: Color) -> TextStyle {
+    return TextStyle(fg: some(value: color));
+};
+
+/// What a role looks like when the theme does not style it: a fixed mapping from the color scheme.
+fn defaultRoleStyle(role: Role, scheme: ColorScheme) -> TextStyle {
+    return match role {
+        Role::Directory => fg(color: scheme.primary),
+        Role::DirectoryAnchor => TextStyle(fg: some(value: scheme.primary), bold: some(value: true)),
+        Role::DirectoryHome => fg(color: scheme.accent),
+        Role::User => fg(color: scheme.text),
+        Role::Hostname => fg(color: scheme.text),
+        Role::Os => fg(color: scheme.muted),
+        Role::Jobs => fg(color: scheme.info),
+        Role::EditorMode => fg(color: scheme.accent),
+        Role::Time => fg(color: scheme.muted),
+        Role::Duration => fg(color: scheme.warning),
+        Role::StatusSuccess => fg(color: scheme.success),
+        Role::StatusError => TextStyle(fg: some(value: scheme.error), bold: some(value: true)),
+        Role::Git => fg(color: scheme.primary),
+        Role::GitBranch => fg(color: scheme.primary),
+        Role::GitDirty => TextStyle(fg: some(value: scheme.error), bold: some(value: true)),
+        Role::GitClean => fg(color: scheme.success),
+        Role::GitStaged => fg(color: scheme.success),
+        Role::GitModified => fg(color: scheme.warning),
+        Role::GitUntracked => fg(color: scheme.info),
+        Role::GitConflicted => TextStyle(fg: some(value: scheme.error), bold: some(value: true)),
+        Role::GitAhead => fg(color: scheme.success),
+        Role::GitBehind => fg(color: scheme.warning),
+        Role::GitStash => fg(color: scheme.info),
+        Role::Package => fg(color: scheme.warning),
+        Role::PackageLabel => fg(color: scheme.muted),
+        Role::PackageMark => fg(color: scheme.warning),
+        Role::Extra => fg(color: scheme.muted),
+        Role::Marker => fg(color: scheme.success),
+        Role::MarkerFailure => fg(color: scheme.error),
+        Role::MarkerNormal => fg(color: scheme.accent),
+        Role::Continuation => fg(color: scheme.muted),
+        Role::Language(name) => fg(color: scheme.success),
+        Role::LanguageMark(name) => fg(color: scheme.success),
+        Role::LanguageLabel => fg(color: scheme.muted),
+        Role::LanguageDefault => fg(color: scheme.success),
+        Role::Cloud(name) => fg(color: scheme.info),
+        Role::Infrastructure(name) => fg(color: scheme.info),
+        Role::Custom(name) => fg(color: scheme.text),
+    };
+};
+
+/// Roles every prompt can use without declaring them (all roles that take no name).
+fn builtinRoles() -> [Role] {
+    return [Role::Directory, Role::DirectoryAnchor, Role::DirectoryHome, Role::User, Role::Hostname, Role::Os, Role::Jobs, Role::EditorMode, Role::Time, Role::Duration, Role::StatusSuccess, Role::StatusError, Role::Git, Role::GitBranch, Role::GitDirty, Role::GitClean, Role::GitStaged, Role::GitModified, Role::GitUntracked, Role::GitConflicted, Role::GitAhead, Role::GitBehind, Role::GitStash, Role::Package, Role::PackageLabel, Role::PackageMark, Role::LanguageLabel, Role::LanguageDefault, Role::Extra, Role::Marker, Role::MarkerFailure, Role::MarkerNormal, Role::Continuation];
+};

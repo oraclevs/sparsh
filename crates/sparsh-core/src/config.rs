@@ -307,7 +307,7 @@ pub(crate) fn read_source(path: &Path) -> Result<String, ConfigLoadError> {
 /// Evaluates the single Sparsh rc file into `session`. The file is ordinary
 /// Spar source: it may declare variables/functions/imports. The entry point is
 /// `var configuration: SparshConfig = SparshConfig(...)`; a typed
-/// `struct Config { ... };` is still accepted when `configuration` is absent. Public config types can live in `~/.sparsh/src/sparsh-types.spar`; Sparsh
+/// `struct Config { ... };` is still accepted when `configuration` is absent. Public config types can live in `~/.sparsh/src/sparsh_types.spar`; Sparsh
 /// validates the resulting section independently. Absence of `Config` means defaults.
 pub(crate) fn evaluate_source_in_session(
     session: &mut spar::Session,
@@ -392,7 +392,7 @@ fn config_from_value(value: &ConfigValue) -> Result<SparshConfig, String> {
     let root = expect_section(&value, "config")?;
     if root.contains_key("startup") {
         return Err(
-            "config.startup has been removed; define `function startup() -> ShellResult<int, str> { ... };` instead"
+            "config.startup has been removed; define `function startup() -> ShellResult<int, string> { ... };` instead"
                 .into(),
         );
     }
@@ -649,11 +649,11 @@ fn option_fields_preserve_absent_environment_values_and_nested_prompt_settings()
     let mut session = spar::Engine::default().session();
     let config = evaluate_source_in_session(&mut session, r#"
         struct Entry {
-            name: str = "";
-            value: Option<str> = none();
-            prepend: Option<List<str>> = none();
+            name: string = "";
+            value: Option<string> = none();
+            prepend: Option<List<string>> = none();
         };
-        struct Slot { text: str = ""; color: Option<str> = none(); };
+        struct Slot { text: string = ""; color: Option<string> = none(); };
         struct Right { slot1: Option<Slot> = none(); };
         struct Prompt { right: Option<Right> = none(); };
         struct Config {
@@ -763,7 +763,7 @@ mod tests {
     fn wrapped_config(body: &str) -> String {
         format!(
             "{}\nstruct Config {{\n{body}\n}};\n",
-            include_str!("../../../examples/sparsh-types.spar")
+            include_str!("../../../examples/sparsh_types.spar")
         )
     }
 
@@ -828,24 +828,116 @@ mod tests {
         }
     }
 
-    #[test]
-    fn types_fixture_matches_the_sparlibs_package_when_present() {
-        let package = std::path::Path::new("/home/occ/Projects/Spar/SparLibs/sparsh/src/lib.spar");
-        let Ok(published) = fs::read_to_string(package) else {
-            return;
-        };
-        assert_eq!(
-            published,
-            include_str!("../../../examples/sparsh-types.spar"),
-            "copy examples/sparsh-types.spar to SparLibs/sparsh/src/lib.spar (or the reverse)"
-        );
-    }
-
     fn configuration_source(body: &str) -> String {
         format!(
             "{}\nvar configuration: SparshConfig = SparshConfig(\n{body}\n);\n",
-            include_str!("../../../examples/sparsh-types.spar")
+            include_str!("../../../examples/sparsh_types.spar")
         )
+    }
+
+    /// The typed `sparsh` API compiles to exactly what the shell's loaders accept: a config built
+    /// with `Theme`, `ColorScheme`, `Rule`, `Layout` and friends loads through both the static
+    /// config parser and the native prompt engine.
+    #[test]
+    fn compiled_typed_config_loads_through_the_shell_parsers() {
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/sparsh_library/src");
+        let dir = tempdir().unwrap();
+        let sources = dir.path().join("sparsh");
+        fs::create_dir(&sources).unwrap();
+        for entry in fs::read_dir(&library).unwrap() {
+            let path = entry.unwrap().path();
+            fs::copy(&path, sources.join(path.file_name().unwrap())).unwrap();
+        }
+        let file = dir.path().join("config.spar");
+        fs::write(&file, r##"
+use mod sparsh::color::{ Color, Ansi };
+use mod sparsh::context::{ PromptContext };
+use mod sparsh::scheme::{ ColorScheme };
+use mod sparsh::role::{ Role };
+use mod sparsh::layout::{ Layout };
+use mod sparsh::rule::{ Rule };
+use mod sparsh::outcome::{ DetectorOutcome, SkipReason, DetectorError, ErrorKind };
+use mod sparsh::theme::{ Theme, PromptStyles };
+use mod sparsh::module::{ Module, Profile, Segment, Detector, segment };
+use mod sparsh::config::{ PromptConfig, SparshConfig };
+use mod sparsh::compile::{ compile };
+
+fn detect(context: PromptContext) -> DetectorOutcome {
+    return DetectorOutcome::Detected(data: { version: "1.2.3"; });
+};
+
+fn render(context: PromptContext, data: Record) -> [Segment] {
+    return [segment(text: data.version.asStr(), role: some<Role>(value: Role::Language(name: "demo")))];
+};
+
+fn configuration() -> Record {
+    var gruvbox: Theme = Theme(name: "gruvbox",
+        scheme: some<ColorScheme>(value: ColorScheme(
+            accent: Color.hex(value: "#8ab4f8"), primary: Color.hex(value: "#fabd2f"),
+            error: Color.ansi(color: Ansi::BrightRed))),
+        prompt: some<PromptStyles>(value: PromptStyles(marker: some<string>(value: "» "))));
+    return compile(config: SparshConfig(
+        theme: gruvbox,
+        themes: [gruvbox, Theme(name: "plain")],
+        prompt: some<PromptConfig>(value: PromptConfig(
+            modules: [Module(id: "demo",
+                detector: Detector(rules: Rule::File(name: "Cargo.toml"),
+                    run: some<fn(context: PromptContext) -> DetectorOutcome>(value: detect)),
+                render: render, roles: [Role::Language(name: "demo")])],
+            enabled: ["demo"],
+            profiles: [Profile(name: "main", enabled: ["demo"],
+                layout: some<Layout>(value: Layout::Row(children: [Layout::Module(id: "demo")])))],
+            activeProfile: some<string>(value: "main"),
+        )),
+    ));
+};
+"##).unwrap();
+        // the evaluated value stays cacheable even though compile wraps module functions in closures
+        let mut cache_session = spar::Engine::default().with_base_dir(dir.path()).session();
+        evaluate_source_in_session(&mut cache_session, &fs::read_to_string(&file).unwrap()).unwrap();
+        let program = cache_session.compile_committed().unwrap();
+        let value = configuration_runtime_value(&program).unwrap();
+        let bytes = value.to_cache_bytes().unwrap_or_else(|error| panic!("config value is not cacheable: {error:?}"));
+        spar::Value::from_cache_bytes(&bytes).unwrap();
+        // static config parser
+        let config = load_candidate(&file).unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(config.themes.len(), 2);
+        // native prompt engine
+        let mut session = spar::Engine::default().with_base_dir(dir.path()).session();
+        evaluate_source_in_session(&mut session, &fs::read_to_string(&file).unwrap()).unwrap();
+        let engine = crate::NativePromptEngine::load_from_configuration(&session)
+            .unwrap_or_else(|error| panic!("{error}"))
+            .expect("prompt section");
+        let theme = engine.theme();
+        assert_eq!(theme.name, "gruvbox");
+        assert_eq!(theme.marker, "» ");
+        assert_eq!(theme.styles["git.branch"].foreground.as_deref(), Some("#fabd2f"));
+        assert_eq!(theme.styles["status.error"].foreground.as_deref(), Some("lightred"));
+        assert!(theme.styles.contains_key("language.demo"));
+        // the wrapped detector and render closures run
+        fs::write(dir.path().join("Cargo.toml"), "[package]").unwrap();
+        let mut engine = engine;
+        let output = engine.render(&crate::NativePromptContext {
+            cwd: dir.path().to_path_buf(),
+            previous_cwd: None,
+            status: 0,
+            duration_ms: 0,
+            width: 80,
+            height: 24,
+            jobs: 0,
+            user: None,
+            hostname: None,
+            editor_mode: "normal".into(),
+            ssh: false,
+            home: None,
+            path: None,
+            repository_root: None,
+            project_root: None,
+            environment: vec![],
+        });
+        let texts: Vec<_> = output.segments.iter().map(|segment| segment.text.as_str()).collect();
+        assert_eq!(texts, ["1.2.3"], "{:?}", output.timings);
     }
 
     #[test]
@@ -927,7 +1019,7 @@ fn configuration() -> Record {
     fn neither_configuration_nor_config_yields_defaults() {
         let dir = tempdir().unwrap();
         let file = dir.path().join("config.spar");
-        fs::write(&file, include_str!("../../../examples/sparsh-types.spar")).unwrap();
+        fs::write(&file, include_str!("../../../examples/sparsh_types.spar")).unwrap();
         let config = load_candidate(&file).unwrap();
         assert_eq!(
             config.history.max_entries,
@@ -1091,7 +1183,7 @@ fn configuration() -> Record {
         let path = dir.path().join("sparsh.spar");
         fs::write(
             &path,
-            r#"function greet(name: str) -> str { return "Hello ${name}"; };"#,
+            r#"function greet(name: string) -> string { return "Hello ${name}"; };"#,
         )
         .unwrap();
 
@@ -1217,10 +1309,10 @@ fn configuration() -> Record {
     fn canonical_local_types_config_loads_without_bundled_package_types() {
         let dir = tempdir().unwrap();
         fs::write(
-            dir.path().join("sparsh-types.spar"),
+            dir.path().join("sparsh_types.spar"),
             r#"export struct SparshAlias {
-    name: str;
-    command: List<str>;
+    name: string;
+    command: List<string>;
 };
 export struct SparshPromptPath {
     enabled: Option<bool> = none();
@@ -1239,7 +1331,7 @@ export struct SparshConfig {
         let path = dir.path().join("sparsh.spar");
         fs::write(
             &path,
-            r#"import { SparshAlias, SparshPromptPath, SparshPrompt, SparshConfig } from "./sparsh-types";
+            r#"use mod self::sparsh_types::{SparshAlias, SparshPromptPath, SparshPrompt, SparshConfig};
 struct Config {
     aliases: Option<List<SparshAlias>> = some(value: [SparshAlias(name: "ll", command: ["eza", "--icons"])]);
     prompt: Option<SparshPrompt> = some(value: SparshPrompt(showDuration: some(value: false), path: some(value: SparshPromptPath(enabled: some(value: true)))));

@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use sparsh_core::{complete, CompletionRequest, CompletionSnapshot};
 
-const SDK: &str = include_str!("../examples/sparsh-types.spar");
+const SDK: &str = include_str!("../examples/sparsh_types.spar");
 
 const USER: &str = r##"
 fn targets(context: SparshCompletionContext) -> List<SparshCandidate> {
@@ -26,7 +26,7 @@ fn broken(context: SparshCompletionContext) -> List<SparshCandidate> {
     return [SparshCandidate(text: "x")];
 };
 
-#[emit] var completions: Record = {
+var completions: Record = {
     mytool: SparshCommandCompletion(
         options: [
             SparshCompletionOption(name: "--target", takesValue: true, kind: SparshValueKind::Callback, callback: SparshCallback(name: "targets", cacheSeconds: 0)),
@@ -37,6 +37,7 @@ fn broken(context: SparshCompletionContext) -> List<SparshCandidate> {
         positionals: [SparshCompletionArgument(kind: SparshValueKind::Callback, callback: SparshCallback(name: "targets", cacheSeconds: 0))],
     );
 };
+var sparOutput: Record = { completions: completions; };
 "##;
 
 fn names(snapshot: &CompletionSnapshot, line: &str) -> Vec<String> {

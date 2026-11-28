@@ -315,11 +315,11 @@ def theme_menu_check(cwd):
     with tempfile.TemporaryDirectory() as home:
         src = os.path.join(home, ".sparsh", "src")
         os.makedirs(src)
-        schema = os.path.join(os.path.dirname(__file__), "..", "..", "examples", "sparsh-types.spar")
-        with open(schema) as source, open(os.path.join(src, "sparsh-types.spar"), "w") as target:
+        schema = os.path.join(os.path.dirname(__file__), "..", "..", "examples", "sparsh_types.spar")
+        with open(schema) as source, open(os.path.join(src, "sparsh_types.spar"), "w") as target:
             target.write(source.read())
         with open(os.path.join(src, "config.spar"), "w") as target:
-            target.write('''import { SparshConfig, SparshThemeKind, SparshTheme } from "./sparsh-types.spar";
+            target.write('''import { SparshConfig, SparshThemeKind, SparshTheme } from "./sparsh_types.spar";
 var configuration: SparshConfig = SparshConfig(
     themes: [
         SparshThemeKind(name: "gruvbox", theme: SparshTheme()),
