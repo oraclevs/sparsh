@@ -29,6 +29,11 @@ impl Validator for SparshValidator {
                 InputCompleteness::Complete => ValidationResult::Incomplete,
             };
         }
+        if sparsh_core::input_completeness(line) == InputCompleteness::Incomplete
+            && (line.contains("<<") || line.trim_end().ends_with('\\'))
+        {
+            return ValidationResult::Incomplete;
+        }
         if !looks_like_spar_input(line) {
             return ValidationResult::Complete;
         }
@@ -46,10 +51,14 @@ fn looks_like_spar_input(line: &str) -> bool {
     }
     const PREFIXES: &[&str] = &[
         "var",
+        "const",
+        "fn",
         "function",
+        "private fn",
         "private function",
         "functionGroup",
         "struct",
+        "impl",
         "type",
         "enum",
         "import",
@@ -58,7 +67,9 @@ fn looks_like_spar_input(line: &str) -> bool {
         "async",
         "if",
         "for",
-        "shell",
+        "while",
+        "loop",
+        "__shell",
         "exec",
     ];
     PREFIXES.iter().any(|prefix| {
@@ -106,10 +117,19 @@ mod tests {
         let mode = Arc::new(RwLock::new(EditorMode::Normal));
         let validator = SparshValidator::new(mode);
         assert_complete(validator.validate("git status"));
+        assert_incomplete(validator.validate("cat <<EOF"));
+        assert_incomplete(validator.validate("cat <<EOF\nhello\n"));
+        assert_complete(validator.validate("cat <<EOF\nhello\nEOF"));
+        assert_incomplete(validator.validate("echo hello\\"));
+        assert_complete(validator.validate("echo hello\\\nworld"));
         assert_complete(validator.validate("echo foo(bar)"));
         assert_complete(validator.validate("build()"));
         assert_incomplete(validator.validate("function build() -> int {"));
-        assert_incomplete(validator.validate("shell {"));
+        assert_incomplete(validator.validate("__shell {"));
+        assert_incomplete(validator.validate("while i < 3 {"));
+        assert_incomplete(validator.validate("loop {"));
+        assert_incomplete(validator.validate("for item in items {"));
+        assert_complete(validator.validate("const LIMIT: int = 10 % 4;"));
         assert_incomplete(validator.validate("build("));
     }
 

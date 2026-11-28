@@ -6,6 +6,12 @@ use reedline::{Prompt, PromptEditMode, PromptHistorySearch};
 use sparsh_core::{PromptConfig, SlotConfig, SlotSpec, TextStyle, WidgetKind};
 
 use crate::project::ProjectKind;
+
+/// The prompt's input marker, also shown by the completion popup (reedline
+/// swaps the prompt marker for the menu's while a menu is open).
+pub(crate) fn prompt_indicator(theme: &Theme) -> String {
+    theme.paint(SemanticRole::PromptMarker, "❯ ")
+}
 use crate::sampler::SystemSnapshot;
 use crate::theme::{SemanticRole, Theme};
 use crate::widgets::{render_slot, Level, LocalTime, RenderedSlot, WidgetInputs};
@@ -28,6 +34,7 @@ pub struct PromptData {
     pub git: Option<GitState>,
     pub projects: Vec<ProjectKind>,
     pub python_environment: Option<String>,
+    pub stealth: bool,
     pub previous_status: i32,
     pub previous_duration: Option<Duration>,
     pub terminal_width: usize,
@@ -165,10 +172,20 @@ impl PromptState {
         }
 
         first_line.push_str("\n╰─ ");
+        if data.stealth {
+            let label = if width >= 20 {
+                "🔒 stealth "
+            } else {
+                "🔒 "
+            };
+            first_line.push_str(&theme.paint(SemanticRole::Warning, label));
+        }
         SparshPrompt {
             left: first_line,
             right: String::new(),
-            indicator: theme.paint(SemanticRole::PromptMarker, "❯ "),
+            indicator: prompt_indicator(theme),
+            indicator_normal: None,
+            continuation: "· ".into(),
         }
     }
 
@@ -422,6 +439,55 @@ pub struct SparshPrompt {
     left: String,
     right: String,
     indicator: String,
+    /// Shown instead of `indicator` in vi normal mode, when the theme defines one.
+    indicator_normal: Option<String>,
+    continuation: String,
+}
+
+impl From<crate::native_prompt::Rendered> for SparshPrompt {
+    fn from(value: crate::native_prompt::Rendered) -> Self {
+        Self {
+            left: value.left,
+            right: value.right,
+            indicator: String::new(),
+            indicator_normal: None,
+            continuation: value.continuation,
+        }
+    }
+}
+
+impl SparshPrompt {
+    /// The prompt for safe mode and bypassed configuration: no config, no
+    /// callbacks, no git or detector probing, just where you are and the last status.
+    pub(crate) fn minimal(label: &str, cwd: &std::path::Path, home: Option<&std::path::Path>, status: i32) -> Self {
+        let shown = match home.and_then(|home| cwd.strip_prefix(home).ok()) {
+            Some(rest) if rest.as_os_str().is_empty() => "~".to_string(),
+            Some(rest) => format!("~/{}", rest.display()),
+            None => cwd.display().to_string(),
+        };
+        let marker = if status == 0 { String::new() } else { format!(" [{status}]") };
+        Self {
+            left: format!("sparsh[{label}] {shown}{marker}"),
+            right: String::new(),
+            indicator: " $ ".into(),
+            indicator_normal: None,
+            continuation: "> ".into(),
+        }
+    }
+
+    pub(crate) fn native(
+        value: crate::native_prompt::Rendered,
+        markers: crate::native_prompt::Markers,
+        previous_status: i32,
+    ) -> Self {
+        Self {
+            left: value.left,
+            right: value.right,
+            indicator: if previous_status == 0 { markers.insert } else { markers.failure },
+            indicator_normal: Some(markers.normal),
+            continuation: value.continuation,
+        }
+    }
 }
 
 impl Prompt for SparshPrompt {
@@ -433,12 +499,15 @@ impl Prompt for SparshPrompt {
         Cow::Borrowed(&self.right)
     }
 
-    fn render_prompt_indicator(&self, _prompt_mode: PromptEditMode) -> Cow<'_, str> {
-        Cow::Borrowed(&self.indicator)
+    fn render_prompt_indicator(&self, prompt_mode: PromptEditMode) -> Cow<'_, str> {
+        match (&prompt_mode, &self.indicator_normal) {
+            (PromptEditMode::Vi(reedline::PromptViMode::Normal), Some(normal)) => Cow::Borrowed(normal),
+            _ => Cow::Borrowed(&self.indicator),
+        }
     }
 
     fn render_prompt_multiline_indicator(&self) -> Cow<'_, str> {
-        Cow::Borrowed("· ")
+        Cow::Borrowed(&self.continuation)
     }
 
     fn render_prompt_history_search_indicator(
@@ -500,6 +569,7 @@ mod tests {
             }),
             projects: vec![ProjectKind::Rust],
             python_environment: None,
+            stealth: false,
             previous_status: 7,
             previous_duration: Some(Duration::from_secs(3)),
             terminal_width: width,
@@ -526,6 +596,18 @@ mod tests {
         for token in ["+1", "~2", "?3", "!1", "↑4", "↓5", "✕ 7", "3s", "05:31:46"] {
             assert!(first.contains(token), "missing {token} in {first}");
         }
+    }
+
+    #[test]
+    fn stealth_indicator_is_visible_only_while_enabled() {
+        let state = PromptState::new(Duration::from_secs(2));
+        let mut data = data(80);
+        let normal = state.prompt(&data, &PromptConfig::default(), &Theme::plain());
+        assert!(!normal.left.contains("stealth"));
+        data.stealth = true;
+        let private = state.prompt(&data, &PromptConfig::default(), &Theme::plain());
+        assert!(private.left.contains("🔒 stealth "));
+        assert!(private.left.lines().last().unwrap().contains("🔒 stealth"));
     }
 
     #[test]

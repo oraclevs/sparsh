@@ -1,0 +1,103 @@
+use mod self::context::{PromptContext};
+use mod self::color::{Color};
+use mod self::rule::{Rule};
+use mod self::outcome::{DetectorOutcome};
+use mod self::layout::{Layout};
+use mod self::role::{Role, roleId};
+use mod self::shell_wire::{colorField};
+use mod self::style::{TextStyle};
+
+/// What a module's result depends on. A cached result is reused until one of these changes
+/// (the working directory and the files named by the rules are always part of the key).
+export enum CacheKey {
+    Status,
+    Duration,
+    Width,
+    Jobs,
+    Environment
+};
+
+export struct Cache {
+    ms: int = 1000;
+    keys: [CacheKey] = [CacheKey::Status, CacheKey::Duration, CacheKey::Width, CacheKey::Jobs, CacheKey::Environment];
+};
+
+/// How a module's code runs. Trusted code runs inside the shell and cannot be interrupted;
+/// isolated code runs in a separate worker with a deadline, and can read host files.
+export enum Execution {
+    Trusted,
+    Isolated(deadlineMs: int, allowHostRead: bool, allowedEnvironment: [string])
+};
+
+/// A module's condition and the code that gathers its data.
+export struct Detector {
+    rules: Rule = Rule::Always;
+    run: Option<fn(context: PromptContext) -> DetectorOutcome> = none();
+};
+
+/// One piece of prompt text, in the form the shell draws. Build it with `segment(...)`: that turns a
+/// `Role` and `TextStyle` into the style id and color strings the shell reads, and keeps the module
+/// (and the configuration holding it) cacheable.
+export struct Segment {
+    text: string;
+    style: Option<string> = none();
+    icon: Option<string> = none();
+    asciiIcon: Option<string> = none();
+    foreground: Option<string> = none();
+    background: Option<string> = none();
+    bold: bool = false;
+    dim: bool = false;
+    italic: bool = false;
+    underline: bool = false;
+};
+
+fn orFalse(value: Option<bool>) -> bool {
+    if value.isSome() { return value.unwrap(); }
+    return false;
+};
+
+/// `role` picks the theme's style for this segment; `look` overrides it for this segment alone
+/// (a translucent color is blended over black).
+fn segment(
+    text: string,
+    role: Option<Role> = none(),
+    icon: Option<string> = none(),
+    asciiIcon: Option<string> = none(),
+    look: Option<TextStyle> = none(),
+) -> Segment {
+    var mut styleId: Option<string> = none<string>();
+    if role.isSome() { styleId = some<string>(value: roleId(role: role.unwrap())); }
+    var mut seg: Segment = Segment(text: text, style: styleId, icon: icon, asciiIcon: asciiIcon);
+    if look.isSome() {
+        var l: TextStyle = look.unwrap();
+        var black: Color = Color.rgb(r: 0, g: 0, b: 0);
+        seg = Segment(text: text, style: styleId, icon: icon, asciiIcon: asciiIcon,
+            foreground: colorField(color: l.fg, over: black), background: colorField(color: l.bg, over: black),
+            bold: orFalse(value: l.bold), dim: orFalse(value: l.dim), italic: orFalse(value: l.italic),
+            underline: orFalse(value: l.underline));
+    }
+    return seg;
+};
+
+export struct Module {
+    id: string;
+    enabled: bool = true;
+    detector: Detector = Detector();
+    render: fn(context: PromptContext, data: Record) -> [Segment];
+    cache: Cache = Cache();
+    execution: Execution = Execution::Trusted;
+    /// Static options merged into the `data` passed to `render` (detector fields win).
+    settings: Record = {};
+    /// Roles this module's segments use, so the theme can style them.
+    roles: [Role] = [];
+};
+
+/// Chooses modules and layout. Colors come from the theme, not the profile.
+export struct Profile {
+    name: string;
+    enabled: [string];
+    layout: Option<Layout> = none();
+    marker: Option<string> = none();
+    multiline: Option<bool> = none();
+    rightModules: Option<[string]> = none();
+};

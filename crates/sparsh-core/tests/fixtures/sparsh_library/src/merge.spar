@@ -1,0 +1,190 @@
+use mod self::color::{Color};
+use mod self::style::{TextStyle, ShellStyles, ClassicPromptStyles, SyntaxStyles, CompletionStyles, DataStyles, GitStyles, HelpStyles, EditorStyles, PagerStyles};
+
+fn pick<T>(child: Option<T>, base: Option<T>) -> Option<T> {
+    if child.isSome() { return child; }
+    return base;
+};
+
+/// Field-wise: every field the child sets wins, the rest comes from the base.
+fn mergeTextStyle(child: Option<TextStyle>, base: Option<TextStyle>) -> Option<TextStyle> {
+    if child.isNone() { return base; }
+    if base.isNone() { return child; }
+    var c: TextStyle = child.unwrap();
+    var b: TextStyle = base.unwrap();
+    return some(value: TextStyle(fg: pick(child: c.fg, base: b.fg), bg: pick(child: c.bg, base: b.bg),
+        bold: pick(child: c.bold, base: b.bold), dim: pick(child: c.dim, base: b.dim),
+        italic: pick(child: c.italic, base: b.italic), underline: pick(child: c.underline, base: b.underline),
+        icon: pick(child: c.icon, base: b.icon)));
+};
+
+fn mergeClassicPromptStyles(child: Option<ClassicPromptStyles>, base: Option<ClassicPromptStyles>) -> Option<ClassicPromptStyles> {
+    if child.isNone() { return base; }
+    if base.isNone() { return child; }
+    var c: ClassicPromptStyles = child.unwrap();
+    var b: ClassicPromptStyles = base.unwrap();
+    return some(value: ClassicPromptStyles(
+        cwd: mergeTextStyle(child: c.cwd, base: b.cwd),
+        success: mergeTextStyle(child: c.success, base: b.success),
+        time: mergeTextStyle(child: c.time, base: b.time),
+        failure: mergeTextStyle(child: c.failure, base: b.failure),
+        duration: mergeTextStyle(child: c.duration, base: b.duration),
+        promptMarker: mergeTextStyle(child: c.promptMarker, base: b.promptMarker),
+        secondary: mergeTextStyle(child: c.secondary, base: b.secondary),
+        virtualEnvironment: mergeTextStyle(child: c.virtualEnvironment, base: b.virtualEnvironment),
+        projectPython: mergeTextStyle(child: c.projectPython, base: b.projectPython),
+        projectRust: mergeTextStyle(child: c.projectRust, base: b.projectRust),
+        projectFlutter: mergeTextStyle(child: c.projectFlutter, base: b.projectFlutter),
+        projectDart: mergeTextStyle(child: c.projectDart, base: b.projectDart),
+        projectNode: mergeTextStyle(child: c.projectNode, base: b.projectNode),
+        projectGo: mergeTextStyle(child: c.projectGo, base: b.projectGo),
+    ));
+};
+
+fn mergeSyntaxStyles(child: Option<SyntaxStyles>, base: Option<SyntaxStyles>) -> Option<SyntaxStyles> {
+    if child.isNone() { return base; }
+    if base.isNone() { return child; }
+    var c: SyntaxStyles = child.unwrap();
+    var b: SyntaxStyles = base.unwrap();
+    return some(value: SyntaxStyles(
+        warning: mergeTextStyle(child: c.warning, base: b.warning),
+        error: mergeTextStyle(child: c.error, base: b.error),
+        builtin: mergeTextStyle(child: c.builtin, base: b.builtin),
+        alias: mergeTextStyle(child: c.alias, base: b.alias),
+        externalCommand: mergeTextStyle(child: c.externalCommand, base: b.externalCommand),
+        unknownCommand: mergeTextStyle(child: c.unknownCommand, base: b.unknownCommand),
+        argument: mergeTextStyle(child: c.argument, base: b.argument),
+        path: mergeTextStyle(child: c.path, base: b.path),
+        functionName: mergeTextStyle(child: c.functionName, base: b.functionName),
+        parameter: mergeTextStyle(child: c.parameter, base: b.parameter),
+        option: mergeTextStyle(child: c.option, base: b.option),
+        quotedString: mergeTextStyle(child: c.quotedString, base: b.quotedString),
+        operator: mergeTextStyle(child: c.operator, base: b.operator),
+        sparSyntax: mergeTextStyle(child: c.sparSyntax, base: b.sparSyntax),
+        comment: mergeTextStyle(child: c.comment, base: b.comment),
+        typeName: mergeTextStyle(child: c.typeName, base: b.typeName),
+    ));
+};
+
+fn mergeCompletionStyles(child: Option<CompletionStyles>, base: Option<CompletionStyles>) -> Option<CompletionStyles> {
+    if child.isNone() { return base; }
+    if base.isNone() { return child; }
+    var c: CompletionStyles = child.unwrap();
+    var b: CompletionStyles = base.unwrap();
+    return some(value: CompletionStyles(
+        completionFunction: mergeTextStyle(child: c.completionFunction, base: b.completionFunction),
+        completionVariable: mergeTextStyle(child: c.completionVariable, base: b.completionVariable),
+        completionType: mergeTextStyle(child: c.completionType, base: b.completionType),
+        completionKeyword: mergeTextStyle(child: c.completionKeyword, base: b.completionKeyword),
+        completionPath: mergeTextStyle(child: c.completionPath, base: b.completionPath),
+        completionDirectory: mergeTextStyle(child: c.completionDirectory, base: b.completionDirectory),
+        completionCommand: mergeTextStyle(child: c.completionCommand, base: b.completionCommand),
+        menuBorder: mergeTextStyle(child: c.menuBorder, base: b.menuBorder),
+        menuText: mergeTextStyle(child: c.menuText, base: b.menuText),
+        menuSelected: mergeTextStyle(child: c.menuSelected, base: b.menuSelected),
+        menuDetail: mergeTextStyle(child: c.menuDetail, base: b.menuDetail),
+        menuFooter: mergeTextStyle(child: c.menuFooter, base: b.menuFooter),
+        menuCount: mergeTextStyle(child: c.menuCount, base: b.menuCount),
+        menuMatch: mergeTextStyle(child: c.menuMatch, base: b.menuMatch),
+        hintHistory: mergeTextStyle(child: c.hintHistory, base: b.hintHistory),
+        hintSignature: mergeTextStyle(child: c.hintSignature, base: b.hintSignature),
+        hintActive: mergeTextStyle(child: c.hintActive, base: b.hintActive),
+    ));
+};
+
+fn mergeDataStyles(child: Option<DataStyles>, base: Option<DataStyles>) -> Option<DataStyles> {
+    if child.isNone() { return base; }
+    if base.isNone() { return child; }
+    var c: DataStyles = child.unwrap();
+    var b: DataStyles = base.unwrap();
+    return some(value: DataStyles(
+        dataKey: mergeTextStyle(child: c.dataKey, base: b.dataKey),
+        dataString: mergeTextStyle(child: c.dataString, base: b.dataString),
+        dataNumber: mergeTextStyle(child: c.dataNumber, base: b.dataNumber),
+        dataBool: mergeTextStyle(child: c.dataBool, base: b.dataBool),
+        dataNull: mergeTextStyle(child: c.dataNull, base: b.dataNull),
+        dataPunct: mergeTextStyle(child: c.dataPunct, base: b.dataPunct),
+        tableHeader: mergeTextStyle(child: c.tableHeader, base: b.tableHeader),
+        tableIndex: mergeTextStyle(child: c.tableIndex, base: b.tableIndex),
+        tableBorder: mergeTextStyle(child: c.tableBorder, base: b.tableBorder),
+        fileDirectory: mergeTextStyle(child: c.fileDirectory, base: b.fileDirectory),
+        fileExecutable: mergeTextStyle(child: c.fileExecutable, base: b.fileExecutable),
+        fileSymlink: mergeTextStyle(child: c.fileSymlink, base: b.fileSymlink),
+        fileSpecial: mergeTextStyle(child: c.fileSpecial, base: b.fileSpecial),
+    ));
+};
+
+fn mergeGitStyles(child: Option<GitStyles>, base: Option<GitStyles>) -> Option<GitStyles> {
+    if child.isNone() { return base; }
+    if base.isNone() { return child; }
+    var c: GitStyles = child.unwrap();
+    var b: GitStyles = base.unwrap();
+    return some(value: GitStyles(
+        gitBranch: mergeTextStyle(child: c.gitBranch, base: b.gitBranch),
+        gitDirty: mergeTextStyle(child: c.gitDirty, base: b.gitDirty),
+        gitClean: mergeTextStyle(child: c.gitClean, base: b.gitClean),
+        gitStaged: mergeTextStyle(child: c.gitStaged, base: b.gitStaged),
+        gitModified: mergeTextStyle(child: c.gitModified, base: b.gitModified),
+        gitUntracked: mergeTextStyle(child: c.gitUntracked, base: b.gitUntracked),
+        gitConflict: mergeTextStyle(child: c.gitConflict, base: b.gitConflict),
+        gitAhead: mergeTextStyle(child: c.gitAhead, base: b.gitAhead),
+        gitBehind: mergeTextStyle(child: c.gitBehind, base: b.gitBehind),
+    ));
+};
+
+fn mergeHelpStyles(child: Option<HelpStyles>, base: Option<HelpStyles>) -> Option<HelpStyles> {
+    if child.isNone() { return base; }
+    if base.isNone() { return child; }
+    var c: HelpStyles = child.unwrap();
+    var b: HelpStyles = base.unwrap();
+    return some(value: HelpStyles(
+        title: mergeTextStyle(child: c.title, base: b.title),
+        heading: mergeTextStyle(child: c.heading, base: b.heading),
+        body: mergeTextStyle(child: c.body, base: b.body),
+        option: mergeTextStyle(child: c.option, base: b.option),
+        example: mergeTextStyle(child: c.example, base: b.example),
+        crossReference: mergeTextStyle(child: c.crossReference, base: b.crossReference),
+    ));
+};
+
+fn mergeEditorStyles(child: Option<EditorStyles>, base: Option<EditorStyles>) -> Option<EditorStyles> {
+    if child.isNone() { return base; }
+    if base.isNone() { return child; }
+    var c: EditorStyles = child.unwrap();
+    var b: EditorStyles = base.unwrap();
+    return some(value: EditorStyles(
+        header: mergeTextStyle(child: c.header, base: b.header),
+        position: mergeTextStyle(child: c.position, base: b.position),
+        status: mergeTextStyle(child: c.status, base: b.status),
+        selection: mergeTextStyle(child: c.selection, base: b.selection),
+    ));
+};
+
+fn mergePagerStyles(child: Option<PagerStyles>, base: Option<PagerStyles>) -> Option<PagerStyles> {
+    if child.isNone() { return base; }
+    if base.isNone() { return child; }
+    var c: PagerStyles = child.unwrap();
+    var b: PagerStyles = base.unwrap();
+    return some(value: PagerStyles(
+        status: mergeTextStyle(child: c.status, base: b.status),
+        search: mergeTextStyle(child: c.search, base: b.search),
+        selected: mergeTextStyle(child: c.selected, base: b.selected),
+    ));
+};
+
+fn mergeShellStyles(child: Option<ShellStyles>, base: Option<ShellStyles>) -> Option<ShellStyles> {
+    if child.isNone() { return base; }
+    if base.isNone() { return child; }
+    var c: ShellStyles = child.unwrap();
+    var b: ShellStyles = base.unwrap();
+    return some(value: ShellStyles(
+        classicPrompt: mergeClassicPromptStyles(child: c.classicPrompt, base: b.classicPrompt),
+        syntax: mergeSyntaxStyles(child: c.syntax, base: b.syntax),
+        completion: mergeCompletionStyles(child: c.completion, base: b.completion),
+        data: mergeDataStyles(child: c.data, base: b.data),
+        git: mergeGitStyles(child: c.git, base: b.git),
+        help: mergeHelpStyles(child: c.help, base: b.help),
+        editor: mergeEditorStyles(child: c.editor, base: b.editor),
+        pager: mergePagerStyles(child: c.pager, base: b.pager),
+    ));
+};

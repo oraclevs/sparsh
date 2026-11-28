@@ -1,0 +1,127 @@
+/// When a prompt module applies. Rules are checked cheaply by the shell before any code runs.
+export enum Rule {
+    /// Always applies. The default for a detector with no conditions.
+    Always,
+    File(name: string),
+    Directory(name: string),
+    Extension(ext: string),
+    Glob(pattern: string),
+    Env(name: string),
+    EnvValue(name: string, value: string),
+    Executable(name: string),
+    Os(name: string),
+    Arch(name: string),
+    GitRepo,
+    All(rules: [Rule]),
+    Any(rules: [Rule]),
+    Not(rule: Rule)
+};
+
+/// One node of the flat, post-order rule list the shell reads; `children` index earlier nodes.
+export struct WireRule {
+    kind: string;
+    value: string = "";
+    children: [int] = [];
+    depth: int = 0;
+};
+
+/// Simplifies `Always` away: the shell has no "always" node and rejects empty groups.
+fn normalizeRule(rule: Rule) -> Rule {
+    return match rule {
+        Rule::All(rules) => normalizeAll(rules: rules),
+        Rule::Any(rules) => normalizeAny(rules: rules),
+        Rule::Not(rule: inner) => normalizeNot(rule: inner),
+        Rule::Always => Rule::Always,
+        Rule::File(name) => rule,
+        Rule::Directory(name) => rule,
+        Rule::Extension(ext) => rule,
+        Rule::Glob(pattern) => rule,
+        Rule::Env(name) => rule,
+        Rule::EnvValue(name, value) => rule,
+        Rule::Executable(name) => rule,
+        Rule::Os(name) => rule,
+        Rule::Arch(name) => rule,
+        Rule::GitRepo => rule,
+    };
+};
+
+fn normalizeAll(rules: [Rule]) -> Rule {
+    var mut kept: [Rule] = [];
+    for inner in rules {
+        var normal: Rule = normalizeRule(rule: inner);
+        if normal != Rule::Always {
+            kept.append(value: normal);
+        }
+    }
+    if kept.length() == 0 { return Rule::Always; }
+    if kept.length() == 1 { return kept[0]; }
+    return Rule::All(rules: kept);
+};
+
+fn normalizeAny(rules: [Rule]) -> Rule {
+    if rules.length() == 0 {
+        panic(message: "Rule::Any needs at least one rule");
+    }
+    var mut kept: [Rule] = [];
+    for inner in rules {
+        var normal: Rule = normalizeRule(rule: inner);
+        if normal == Rule::Always { return Rule::Always; }
+        kept.append(value: normal);
+    }
+    if kept.length() == 1 { return kept[0]; }
+    return Rule::Any(rules: kept);
+};
+
+fn normalizeNot(rule: Rule) -> Rule {
+    var normal: Rule = normalizeRule(rule: rule);
+    if normal == Rule::Always {
+        panic(message: "Rule::Not(Rule::Always) can never match");
+    }
+    return Rule::Not(rule: normal);
+};
+
+fn leaf(kind: string, value: string) -> [WireRule] {
+    return [WireRule(kind: kind, value: value)];
+};
+
+fn group(kind: string, parts: [[WireRule]]) -> [WireRule] {
+    var mut nodes: [WireRule] = [];
+    var mut roots: [int] = [];
+    for part in parts {
+        var offset: int = nodes.length();
+        for node in part {
+            var mut children: [int] = [];
+            for child in node.children {
+                children.append(value: child + offset);
+            }
+            nodes.append(value: WireRule(kind: node.kind, value: node.value, children: children, depth: node.depth));
+        }
+        roots.append(value: nodes.length() - 1);
+    }
+    nodes.append(value: WireRule(kind: kind, children: roots));
+    return nodes;
+};
+
+fn flattenNormal(rule: Rule) -> [WireRule] {
+    return match rule {
+        Rule::Always => [],
+        Rule::File(name) => leaf(kind: "file", value: name),
+        Rule::Directory(name) => leaf(kind: "directory", value: name),
+        Rule::Extension(ext) => leaf(kind: "extension", value: ext),
+        Rule::Glob(pattern) => leaf(kind: "glob", value: pattern),
+        Rule::Env(name) => leaf(kind: "env", value: name),
+        Rule::EnvValue(name, value) => leaf(kind: "envValue", value: name + "=" + value),
+        Rule::Executable(name) => leaf(kind: "executable", value: name),
+        Rule::Os(name) => leaf(kind: "os", value: name),
+        Rule::Arch(name) => leaf(kind: "arch", value: name),
+        Rule::GitRepo => leaf(kind: "gitRepository", value: ""),
+        Rule::All(rules) => group(kind: "all", parts: for inner in rules { flattenNormal(rule: inner) }),
+        Rule::Any(rules) => group(kind: "any", parts: for inner in rules { flattenNormal(rule: inner) }),
+        Rule::Not(rule: inner) => group(kind: "not", parts: [flattenNormal(rule: inner)]),
+    };
+};
+
+/// The shell's flat rule list for `rule`. `Rule::Always` becomes the empty list (no conditions).
+fn flattenRules(rule: Rule) -> [WireRule] {
+    return flattenNormal(rule: normalizeRule(rule: rule));
+};

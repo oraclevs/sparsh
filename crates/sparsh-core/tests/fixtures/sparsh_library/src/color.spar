@@ -1,0 +1,166 @@
+use pkg std::text::{lower};
+use pkg std::{err, ok};
+
+/// A color. `a == 0` means "no color": the terminal's own default. `index` is set for terminal
+/// palette colors (see `Ansi`), which follow the user's terminal theme instead of a fixed RGB.
+export struct Color {
+    r: int;
+    g: int;
+    b: int;
+    a: int = 255;
+    index: Option<int> = none();
+};
+
+/// The 16 terminal palette colors.
+export enum Ansi {
+    Black, Red, Green, Yellow, Blue, Magenta, Cyan, White,
+    BrightBlack, BrightRed, BrightGreen, BrightYellow,
+    BrightBlue, BrightMagenta, BrightCyan, BrightWhite
+};
+
+const DIGITS: string = "0123456789abcdef";
+
+fn hexDigit(text: string, at: int) -> int {
+    var digit: string = text.substring(start: at, end: some<int>(value: at + 1));
+    var mut value: int = 0;
+    while value < 16 {
+        if DIGITS.substring(start: value, end: some<int>(value: value + 1)) == digit {
+            return value;
+        }
+        value = value + 1;
+    }
+    return -1;
+};
+
+fn hexByte(text: string, at: int) -> int {
+    var high: int = hexDigit(text: text, at: at);
+    var low: int = hexDigit(text: text, at: at + 1);
+    if high < 0 || low < 0 {
+        return -1;
+    }
+    return high * 16 + low;
+};
+
+fn doubled(text: string, at: int) -> string {
+    var digit: string = text.substring(start: at, end: some<int>(value: at + 1));
+    return "#" + digit + digit;
+};
+
+fn parseHex(value: string) -> ShellResult<Color, string> {
+    var text: string = lower(value: value);
+    var size: int = text.length();
+    if !text.startsWith(prefix: "#") || !(size == 4 || size == 7 || size == 9) {
+        return err(error: "invalid hex color '" + value + "': use #rgb, #rrggbb or #rrggbbaa");
+    }
+    var mut red: int = 0;
+    var mut green: int = 0;
+    var mut blue: int = 0;
+    var mut alpha: int = 255;
+    if size == 4 {
+        red = hexByte(text: doubled(text: text, at: 1), at: 1);
+        green = hexByte(text: doubled(text: text, at: 2), at: 1);
+        blue = hexByte(text: doubled(text: text, at: 3), at: 1);
+    } else {
+        red = hexByte(text: text, at: 1);
+        green = hexByte(text: text, at: 3);
+        blue = hexByte(text: text, at: 5);
+        if size == 9 {
+            alpha = hexByte(text: text, at: 7);
+        }
+    }
+    if red < 0 || green < 0 || blue < 0 || alpha < 0 {
+        return err(error: "invalid hex color '" + value + "': digits must be 0-9 or a-f");
+    }
+    return ok(value: Color(r: red, g: green, b: blue, a: alpha));
+};
+
+fn channel(name: string, value: int) -> int {
+    if value < 0 || value > 255 {
+        panic(message: "color channel " + name + " must be 0-255, got " + value.toString());
+    }
+    return value;
+};
+
+fn ansiIndex(color: Ansi) -> int {
+    return match color {
+        Ansi::Black => 0, Ansi::Red => 1, Ansi::Green => 2, Ansi::Yellow => 3,
+        Ansi::Blue => 4, Ansi::Magenta => 5, Ansi::Cyan => 6, Ansi::White => 7,
+        Ansi::BrightBlack => 8, Ansi::BrightRed => 9, Ansi::BrightGreen => 10,
+        Ansi::BrightYellow => 11, Ansi::BrightBlue => 12, Ansi::BrightMagenta => 13,
+        Ansi::BrightCyan => 14, Ansi::BrightWhite => 15,
+    };
+};
+
+/// Names the shell's color parser accepts, by palette index.
+fn ansiName(index: int) -> string {
+    var names: [string] = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white",
+        "gray", "lightred", "lightgreen", "lightyellow", "lightblue", "lightmagenta",
+        "lightcyan", "lightwhite"];
+    return names[index];
+};
+
+impl Color {
+    fn rgb(r: int, g: int, b: int) -> Color {
+        return Color(r: channel(name: "r", value: r), g: channel(name: "g", value: g),
+            b: channel(name: "b", value: b));
+    };
+
+    fn rgba(r: int, g: int, b: int, a: int) -> Color {
+        return Color(r: channel(name: "r", value: r), g: channel(name: "g", value: g),
+            b: channel(name: "b", value: b), a: channel(name: "a", value: a));
+    };
+
+    /// `#rgb`, `#rrggbb` or `#rrggbbaa`. An invalid string stops config loading with a message
+    /// naming it; use `tryHex` to handle the error yourself.
+    fn hex(value: string) -> Color {
+        var parsed: ShellResult<Color, string> = parseHex(value: value);
+        if parsed.isErr() {
+            panic(message: parsed.unwrapErr());
+        }
+        return parsed.unwrap();
+    };
+
+    fn tryHex(value: string) -> ShellResult<Color, string> {
+        return parseHex(value: value);
+    };
+
+    /// A palette color of the user's terminal; it follows the terminal's own theme.
+    fn ansi(color: Ansi) -> Color {
+        return Color(r: 0, g: 0, b: 0, index: some(value: ansiIndex(color: color)));
+    };
+
+    /// A color from the terminal's 256-color table (0-15 are the `Ansi` colors).
+    fn indexed(index: int) -> Color {
+        return Color(r: 0, g: 0, b: 0, index: some(value: channel(name: "index", value: index)));
+    };
+
+    /// No color: the terminal's default foreground or background.
+    fn terminal() -> Color {
+        return Color(r: 0, g: 0, b: 0, a: 0);
+    };
+};
+
+fn hexPair(value: int) -> string {
+    return DIGITS.substring(start: value / 16, end: some<int>(value: value / 16 + 1))
+        + DIGITS.substring(start: value % 16, end: some<int>(value: value % 16 + 1));
+};
+
+fn blend(top: int, bottom: int, alpha: int) -> int {
+    return (top * alpha + bottom * (255 - alpha) + 127) / 255;
+};
+
+/// The color string the shell parses: a palette name, `#rrggbb`, or "" for the terminal default.
+/// Translucent colors are blended over `over`.
+fn colorToWire(color: Color, over: Color) -> string {
+    if color.a == 0 {
+        return "";
+    }
+    if color.index.isSome() {
+        var index: int = color.index.unwrap();
+        if index < 16 { return ansiName(index: index); }
+        return index.toString();
+    }
+    return "#" + hexPair(value: blend(top: color.r, bottom: over.r, alpha: color.a))
+        + hexPair(value: blend(top: color.g, bottom: over.g, alpha: color.a))
+        + hexPair(value: blend(top: color.b, bottom: over.b, alpha: color.a));
+};

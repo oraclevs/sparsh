@@ -58,6 +58,7 @@ pub fn multiline_submissions(source: &str) -> Vec<String> {
 pub fn review_multiline_paste(
     source: &str,
     snapshot: &ShellUiSnapshot,
+    session: &sparsh_core::ShellSession,
 ) -> io::Result<Option<String>> {
     let stderr = io::stderr();
     let mut err = stderr.lock();
@@ -78,7 +79,7 @@ pub fn review_multiline_paste(
     match parse_decision(&answer) {
         PasteDecision::Execute => Ok(Some(source.to_string())),
         PasteDecision::Cancel => Ok(None),
-        PasteDecision::Edit => match edit_paste(source, snapshot)? {
+        PasteDecision::Edit => match edit_paste(source, snapshot, session)? {
             PasteEditOutcome::Execute(source) => Ok(Some(source)),
             PasteEditOutcome::Save(source) => {
                 let path = save_paste_draft(&source)?;
@@ -102,8 +103,14 @@ fn parse_decision(input: &str) -> PasteDecision {
     }
 }
 
-fn edit_paste(source: &str, snapshot: &ShellUiSnapshot) -> io::Result<PasteEditOutcome> {
-    Ok(classify_editor_result(edit_text(source, true, snapshot)?))
+fn edit_paste(
+    source: &str,
+    snapshot: &ShellUiSnapshot,
+    session: &sparsh_core::ShellSession,
+) -> io::Result<PasteEditOutcome> {
+    Ok(classify_editor_result(edit_text(
+        source, true, snapshot, session,
+    )?))
 }
 
 fn classify_editor_result(result: Option<EditorResult>) -> PasteEditOutcome {
@@ -186,21 +193,39 @@ mod tests {
 
     #[test]
     fn structured_pipeline_stays_grouped_by_parser_completeness() {
-        let source = "users |>\n    take(2) |>\n    inspect()";
+        let source = "users |>\n    take(count: 2) |>\n    inspect()";
 
         assert_eq!(multiline_submissions(source), vec![source.to_string()]);
     }
 
     #[test]
     fn shell_block_stays_grouped_inside_multiline_paste() {
-        let source = "shell {\n    echo one;\n    echo two;\n}\npwd";
+        let source = "__shell {\n    echo one;\n    echo two;\n}\npwd";
 
         assert_eq!(
             multiline_submissions(source),
             vec![
-                "shell {\n    echo one;\n    echo two;\n}".to_string(),
+                "__shell {\n    echo one;\n    echo two;\n}".to_string(),
                 "pwd".to_string(),
             ]
+        );
+    }
+
+    #[test]
+    fn here_document_stays_grouped_inside_multiline_paste() {
+        let source = "cat <<'END'\nfirst line\nEND\necho done";
+        assert_eq!(
+            multiline_submissions(source),
+            vec!["cat <<'END'\nfirst line\nEND", "echo done"]
+        );
+    }
+
+    #[test]
+    fn backslash_continuation_stays_grouped_inside_multiline_paste() {
+        let source = "printf '%s' \\\nhello\necho done";
+        assert_eq!(
+            multiline_submissions(source),
+            vec!["printf '%s' \\\nhello", "echo done"]
         );
     }
 

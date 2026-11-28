@@ -2,6 +2,7 @@ use std::io::{self, BufRead, Write};
 
 use sparsh_core::{render_value, CommandDiagnostic, ShellResult, ShellSession};
 
+mod bordered_menu;
 mod command_editor;
 mod completion;
 mod data_view;
@@ -9,13 +10,19 @@ mod diagnostic;
 mod editor;
 mod encoded;
 mod git;
+mod help_view;
 mod highlight;
+mod hint;
 mod history;
 mod http_view;
+mod menu;
+pub mod native_prompt;
 mod pager;
 mod paste;
+mod prompt_cmd;
 mod project;
 mod prompt;
+mod repo_view;
 mod sampler;
 mod structured;
 mod styled;
@@ -30,7 +37,9 @@ pub use diagnostic::{render_error, render_error_text, render_prompt_issues};
 pub use editor::run_interactive;
 pub use git::GitProbe;
 pub use highlight::SparshHighlighter;
+pub use hint::SparshHinter;
 pub use pager::run as page_lines;
+pub use prompt_cmd::run_noninteractive as run_prompt_command;
 pub use paste::{
     is_multiline_paste_candidate, multiline_submissions, review_multiline_paste, PasteDecision,
 };
@@ -101,6 +110,11 @@ pub fn render_result<W: Write>(
             out.write_all(&output.stdout)?;
             Ok(())
         }
+        ShellResult::Help(page) if interactive => {
+            let width = data_view::RenderOptions::for_terminal().width;
+            write!(out, "{}", help_view::render_help(page, theme, width))
+        }
+        ShellResult::Help(page) => write!(out, "{}", sparsh_core::render_help_text(page)),
         ShellResult::BackgroundJob { id, pgid } => writeln!(out, "[{id}] {pgid}"),
         ShellResult::Empty
         | ShellResult::EditorMode(_)
@@ -108,9 +122,59 @@ pub fn render_result<W: Write>(
         | ShellResult::ReloadConfigWith(_)
         | ShellResult::ExecRequest { .. }
         | ShellResult::SourceRequest(_)
+        | ShellResult::ThemeRequest(_)
         | ShellResult::Process(_)
         | ShellResult::CommandStatus { .. }
         | ShellResult::Exit(_) => Ok(()),
+        ShellResult::Sequence(outcomes) => {
+            for outcome in outcomes {
+                if let Ok(result) = &outcome.result {
+                    render_result(result, theme, interactive, out)?;
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Renders a multi-statement submission in order: each statement's output,
+/// its command diagnostic or its error.
+pub fn render_sequence<W: Write, E: Write>(
+    outcomes: &[sparsh_core::StatementOutcome],
+    theme: &Theme,
+    interactive: bool,
+    out: &mut W,
+    err: &mut E,
+) -> io::Result<()> {
+    for outcome in outcomes {
+        render_outcome(outcome, theme, interactive, out, err)?;
+    }
+    Ok(())
+}
+
+/// Renders one statement of a multi-statement submission. Used as the
+/// session's per-statement sink so output appears in statement order.
+pub fn render_outcome<W: Write, E: Write>(
+    outcome: &sparsh_core::StatementOutcome,
+    theme: &Theme,
+    interactive: bool,
+    out: &mut W,
+    err: &mut E,
+) -> io::Result<()> {
+    match &outcome.result {
+        Ok(ShellResult::Sequence(inner)) => render_sequence(inner, theme, interactive, out, err),
+        Ok(result) => {
+            render_result(result, theme, interactive, out)?;
+            if let ShellResult::CommandStatus {
+                diagnostic: Some(diagnostic),
+                ..
+            } = result
+            {
+                render_command_diagnostic(diagnostic, Some(&outcome.source), theme, err)?;
+            }
+            Ok(())
+        }
+        Err(error) => render_error(error, Some(&outcome.source), theme, err),
     }
 }
 
@@ -153,12 +217,28 @@ where
             return Ok(session.last_status());
         }
         let submitted = line.trim_end_matches(['\r', '\n']);
-        match session.submit_script(submitted) {
+        let mut stream_failure = None;
+        let submitted_result = session.submit_script_streaming(submitted, &mut |outcome| {
+            if let Err(error) = render_outcome(outcome, &theme, false, out, err) {
+                stream_failure.get_or_insert(error);
+            }
+        });
+        if let Some(error) = stream_failure {
+            return Err(error);
+        }
+        match submitted_result {
             Ok(result) => {
-                let exit_status = match &result {
-                    ShellResult::Exit(status) => Some(*status),
+                let exit_status = match result.leaf() {
+                    Some(ShellResult::Exit(status)) => Some(*status),
                     _ => None,
                 };
+                if let ShellResult::Sequence(_) = &result {
+                    // Each statement was rendered as it completed.
+                    if let Some(status) = exit_status {
+                        return Ok(status);
+                    }
+                    continue;
+                }
                 render_result(&result, &theme, false, out)?;
                 if let ShellResult::CommandStatus {
                     diagnostic: Some(diagnostic),
@@ -187,7 +267,7 @@ mod tests {
     #[test]
     fn noninteractive_loop_keeps_one_session_and_renders_a_value() {
         let mut session = ShellSession::new();
-        let input = Cursor::new(b"var project: str = \"spar\";\nproject\n");
+        let input = Cursor::new(b"var project: string = \"spar\";\nproject\n");
         let mut output = Vec::new();
         let mut errors = Vec::new();
 
@@ -245,18 +325,24 @@ mod tests {
         use indexmap::IndexMap;
 
         let table = spar::TableValue::from_records(vec![
-            spar::Value::Object(IndexMap::from([
-                ("name".into(), spar::Value::String("Obi".into())),
-                ("age".into(), spar::Value::Int(24)),
-            ])),
-            spar::Value::Object(IndexMap::from([
-                ("name".into(), spar::Value::String("Ada".into())),
-                ("age".into(), spar::Value::Int(31)),
-            ])),
+            spar::Value::Object(
+                IndexMap::from([
+                    ("name".into(), spar::Value::String("Obi".into())),
+                    ("age".into(), spar::Value::Int(24)),
+                ])
+                .into(),
+            ),
+            spar::Value::Object(
+                IndexMap::from([
+                    ("name".into(), spar::Value::String("Ada".into())),
+                    ("age".into(), spar::Value::Int(31)),
+                ])
+                .into(),
+            ),
         ])
         .unwrap();
         let result = ShellResult::Structured(spar::InteractiveRuntimeValue {
-            value: spar::Value::Table(table),
+            value: spar::Value::Table(table.into()),
             stream_preview: true,
             truncated: true,
             presentation: spar::InteractivePresentation::Value,
@@ -279,14 +365,17 @@ mod tests {
     fn schema_and_inspect_use_dedicated_interactive_presentations() {
         use indexmap::IndexMap;
 
-        let table = spar::TableValue::from_records(vec![spar::Value::Object(IndexMap::from([
-            ("name".into(), spar::Value::String("Obi".into())),
-            ("age".into(), spar::Value::Int(24)),
-        ]))])
+        let table = spar::TableValue::from_records(vec![spar::Value::Object(
+            IndexMap::from([
+                ("name".into(), spar::Value::String("Obi".into())),
+                ("age".into(), spar::Value::Int(24)),
+            ])
+            .into(),
+        )])
         .unwrap();
 
         let schema_result = ShellResult::Structured(spar::InteractiveRuntimeValue {
-            value: spar::Value::Schema(table.schema().clone()),
+            value: spar::Value::Schema(table.schema().clone().into()),
             stream_preview: false,
             truncated: false,
             presentation: spar::InteractivePresentation::Schema,
@@ -302,7 +391,7 @@ mod tests {
         assert!(schema_output.contains("str"));
 
         let inspect_result = ShellResult::Structured(spar::InteractiveRuntimeValue {
-            value: spar::Value::Table(table),
+            value: spar::Value::Table(table.into()),
             stream_preview: false,
             truncated: false,
             presentation: spar::InteractivePresentation::Inspect,
@@ -332,13 +421,16 @@ mod tests {
     fn no_color_policy_keeps_structured_layout_without_ansi() {
         use indexmap::IndexMap;
 
-        let table = spar::TableValue::from_records(vec![spar::Value::Object(IndexMap::from([
-            ("name".into(), spar::Value::String("Obi".into())),
-            ("age".into(), spar::Value::Int(24)),
-        ]))])
+        let table = spar::TableValue::from_records(vec![spar::Value::Object(
+            IndexMap::from([
+                ("name".into(), spar::Value::String("Obi".into())),
+                ("age".into(), spar::Value::Int(24)),
+            ])
+            .into(),
+        )])
         .unwrap();
         let result = ShellResult::Structured(spar::InteractiveRuntimeValue {
-            value: spar::Value::Table(table),
+            value: spar::Value::Table(table.into()),
             stream_preview: false,
             truncated: false,
             presentation: spar::InteractivePresentation::Pipeline,

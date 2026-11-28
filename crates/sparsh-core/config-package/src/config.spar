@@ -1,76 +1,80 @@
-// Legacy compatibility copy of the public Sparsh config model.
-// New configurations should keep these normal Spar types in
-// ~/.sparsh/sparsh-types.spar rather than importing a native package.
-
-export type AliasConfig {
-    name: str;
-    command: List<str>;
+export struct AliasConfig {
+    name: string;
+    command: List<string>;
 };
 
-export type EnvironmentConfig {
-    name: str;
-    value?: str;
-    prepend?: List<str>;
-    append?: List<str>;
+export struct AbbreviationConfig {
+    name: string;
+    expansion: string;
+    anywhere: Option<bool> = none();
 };
 
-export type PromptPathConfig {
-    enabled?: bool;
-    parentLength?: int;
-    maxLastLength?: int;
-    maxWidth?: int;
+export struct EnvironmentConfig {
+    name: string;
+    value: Option<string> = none();
+    prepend: Option<List<string>> = none();
+    append: Option<List<string>> = none();
 };
 
-export type PromptGitConfig {
-    enabled?: bool;
-    showBranch?: bool;
-    showAheadBehind?: bool;
-    showStaged?: bool;
-    showModified?: bool;
-    showUntracked?: bool;
-    showConflicts?: bool;
+export struct PromptPathConfig {
+    enabled: Option<bool> = none();
+    parentLength: Option<int> = none();
+    maxLastLength: Option<int> = none();
+    maxWidth: Option<int> = none();
 };
 
-export type PromptTimeConfig {
-    enabled?: bool;
-    format?: str;
+export struct PromptGitConfig {
+    enabled: Option<bool> = none();
+    showBranch: Option<bool> = none();
+    showAheadBehind: Option<bool> = none();
+    showStaged: Option<bool> = none();
+    showModified: Option<bool> = none();
+    showUntracked: Option<bool> = none();
+    showConflicts: Option<bool> = none();
 };
 
-export type PromptConfig {
-    showStatus?: bool;
-    showDuration?: bool;
-    durationThresholdMs?: int;
-    path?: PromptPathConfig;
-    git?: PromptGitConfig;
-    time?: PromptTimeConfig;
+export struct PromptTimeConfig {
+    enabled: Option<bool> = none();
+    format: Option<string> = none();
 };
 
-export type HistoryConfig {
-    path?: str;
-    maxEntries?: int;
-    dedupeConsecutive?: bool;
+export struct PromptConfig {
+    backend: Option<string> = none();
+    showStatus: Option<bool> = none();
+    showDuration: Option<bool> = none();
+    durationThresholdMs: Option<int> = none();
+    path: Option<PromptPathConfig> = none();
+    git: Option<PromptGitConfig> = none();
+    time: Option<PromptTimeConfig> = none();
 };
 
-export type CompletionConfig {
-    enabled?: bool;
+export struct HistoryConfig {
+    path: Option<string> = none();
+    maxEntries: Option<int> = none();
+    dedupeConsecutive: Option<bool> = none();
 };
 
-export type KeybindingConfig {
-    key: str;
-    action: str;
+export struct CompletionConfig {
+    enabled: Option<bool> = none();
 };
 
-export type PagerKeybindingConfig {
-    key: str;
-    action: str;
+export struct KeybindingConfig {
+    key: string;
+    action: string;
 };
 
-export type SparshConfig {
-    aliases?: List<AliasConfig>;
-    environment?: List<EnvironmentConfig>;
-    prompt?: PromptConfig;
-    history?: HistoryConfig;
-    completion?: CompletionConfig;
-    keybindings?: List<KeybindingConfig>;
-    pagerKeybindings?: List<PagerKeybindingConfig>;
+export struct PagerKeybindingConfig {
+    key: string;
+    action: string;
+};
+
+export struct SparshConfig {
+    aliases: Option<List<AliasConfig>> = none();
+    abbreviations: Option<List<AbbreviationConfig>> = none();
+    environment: Option<List<EnvironmentConfig>> = none();
+    prompt: Option<PromptConfig> = none();
+    history: Option<HistoryConfig> = none();
+    completion: Option<CompletionConfig> = none();
+    keybindings: Option<List<KeybindingConfig>> = none();
+    pagerKeybindings: Option<List<PagerKeybindingConfig>> = none();
 };

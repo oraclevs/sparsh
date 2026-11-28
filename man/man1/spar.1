@@ -1,0 +1,50 @@
+.TH SPAR 1 "October 2026" "Spar" "User Commands"
+.SH NAME
+spar \- check, run and format Spar programs
+.SH SYNOPSIS
+.B spar
+.I command
+.RI [ arguments ]
+.SH DESCRIPTION
+The Spar command line tool checks, executes, formats and emits Spar source files. It also manages Spar package dependencies.
+.SH COMMANDS
+.TP
+.B check FILE
+Parse, resolve and typecheck a source file.
+.TP
+.B emit FILE
+Emit evaluated configuration. Output formats include JSON, YAML and TOML.
+.TP
+.B fmt [--check] FILE
+Format a file, or check its formatting.
+.TP
+.B exec FILE
+Execute a source file.
+.TP
+.B repl
+Start the Spar read-eval-print loop.
+.TP
+.B tasks | run
+List or run tasks from SparMake.spar.
+.TP
+.B new | init
+Create a project or package manifest.
+.TP
+.B add | remove | install | update | tree
+Manage package dependencies.
+.SH OPTIONS
+.TP
+.B -h, --help
+Show detailed help and examples.
+.TP
+.B -V, --version
+Show the installed version.
+.TP
+.BI "-f, --file " FILE
+Use FILE instead of discovering SparMake.spar.
+.TP
+.B -G, --global
+Use the global ~/.spar/SparMake.spar task file.
+.SH SEE ALSO
+.BR sparsh (1),
+.BR spar-ls (1)

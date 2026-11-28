@@ -49,6 +49,7 @@ pub(crate) struct BuiltinContext<'a> {
     pub requested_reload_config: bool,
     pub requested_exec: Option<Vec<String>>,
     pub requested_source: Option<SourceRequest>,
+    pub requested_theme: Option<Vec<String>>,
     pub stdin: Vec<u8>,
     pub stdin_available: bool,
     pub login_shell: bool,
@@ -99,6 +100,24 @@ impl BuiltinRegistry {
                     true,
                     false,
                     cd
+                ),
+                builtin!(
+                    "z",
+                    "Jump to a directory you have visited before",
+                    "z [words...] | z --set NAME [DIR] | z --unset NAME | z --list",
+                    "directory",
+                    true,
+                    false,
+                    z
+                ),
+                builtin!(
+                    "repl",
+                    "Edit this session's imports, variables and functions as a file",
+                    "repl [--editor]",
+                    "session",
+                    false,
+                    false,
+                    repl
                 ),
                 builtin!(
                     "pwd",
@@ -282,12 +301,21 @@ impl BuiltinRegistry {
                 ),
                 builtin!(
                     "history",
-                    "List or clear command history",
-                    "history [N|-c]",
+                    "List, search, or remove command history",
+                    "history [N|--search TEXT|--delete LINE|--delete-matching TEXT|--delete-exact COMMAND|--clear]",
                     "history",
                     true,
                     true,
                     history::history
+                ),
+                builtin!(
+                    "stealth",
+                    "Control private command-history mode",
+                    "stealth [on|off|status]",
+                    "history",
+                    true,
+                    true,
+                    history::stealth
                 ),
                 builtin!(
                     "echo",
@@ -297,6 +325,24 @@ impl BuiltinRegistry {
                     false,
                     true,
                     io::echo
+                ),
+                builtin!(
+                    "ls",
+                    "List directory contents (plain text in chains and pipes)",
+                    "ls [-a] [-l] [--sizes] [path ...]",
+                    "io",
+                    false,
+                    true,
+                    io::ls
+                ),
+                builtin!(
+                    "ll",
+                    "Long directory listing (plain text in chains and pipes)",
+                    "ll [-a] [--sizes] [path ...]",
+                    "io",
+                    false,
+                    true,
+                    io::ll
                 ),
                 builtin!(
                     "printf",
@@ -385,13 +431,13 @@ impl BuiltinRegistry {
                     deactivate
                 ),
                 builtin!(
-                    "repl",
-                    "Enter multiline Spar REPL mode",
-                    "repl",
+                    "srepl",
+                    "Private multiline Spar REPL: nothing is saved, everything is discarded on exit",
+                    "srepl",
                     "session",
-                    true,
                     false,
-                    repl
+                    false,
+                    srepl
                 ),
                 builtin!(
                     "pkg",
@@ -401,6 +447,51 @@ impl BuiltinRegistry {
                     true,
                     true,
                     pkg::pkg
+                ),
+                builtin!(
+                    "completions",
+                    "Manage command completion specifications",
+                    "completions update [COMMAND] | rebuild [COMMAND] | list | inspect COMMAND | clear-cache | doctor | debug INPUT [CURSOR]",
+                    "session",
+                    false,
+                    true,
+                    completions
+                ),
+                builtin!(
+                    "completion",
+                    "Same as completions: manage and explain command completion",
+                    "completions update [COMMAND] | rebuild [COMMAND] | list | inspect COMMAND | clear-cache | doctor | debug INPUT [CURSOR]",
+                    "session",
+                    false,
+                    true,
+                    completions
+                ),
+                builtin!(
+                    "abbr",
+                    "Manage editor abbreviations",
+                    "abbr [list | show NAME | add [--anywhere] NAME EXPANSION | set [--anywhere] NAME EXPANSION | remove NAME | rename OLD NEW]",
+                    "session",
+                    true,
+                    true,
+                    abbr
+                ),
+                builtin!(
+                    "theme",
+                    "Show and manage colors",
+                    "theme [list | set NAME | set default | set --accent #rrggbb | import pywal|FILE | export FILE]",
+                    "session",
+                    true,
+                    true,
+                    theme
+                ),
+                builtin!(
+                    "config",
+                    "Inspect, roll back, disable or diagnose the compiled shell configuration",
+                    "config [status | generations | rollback [ID] | disable | enable | doctor [--compile|--no-compile]]",
+                    "session",
+                    true,
+                    true,
+                    config
                 ),
                 builtin!(
                     "reload",
@@ -484,6 +575,121 @@ fn cd(args: &[String], context: &mut BuiltinContext<'_>, _: &BuiltinRegistry) ->
         .change(&target, &mut context.services.environment)
         .map_err(error)?;
     Ok(success(None))
+}
+
+fn z(
+    args: &[String],
+    context: &mut BuiltinContext<'_>,
+    registry: &BuiltinRegistry,
+) -> BuiltinResult {
+    let direct = args.len() == 1
+        && !args[0].starts_with("--")
+        && (args[0] == "-" || args[0].starts_with(['/', '~', '.']));
+    if args.is_empty() || direct {
+        return cd(args, context, registry);
+    }
+    let history = context
+        .services
+        .history
+        .clone()
+        .ok_or_else(|| error("z: no directory history in this session"))?;
+    let current = context.services.directories.current().to_path_buf();
+    match args[0].as_str() {
+        "--set" => {
+            let usage = "z --set NAME [DIRECTORY]";
+            let name = args.get(1).ok_or_else(|| usage_error(usage))?;
+            if args.len() > 3
+                || name.starts_with('-')
+                || name.contains(|ch: char| ch.is_whitespace() || ch == '/')
+            {
+                return Err(usage_error(usage));
+            }
+            let target = match args.get(2) {
+                Some(target) => {
+                    let target = if target == "~" || target.starts_with("~/") {
+                        let home = context
+                            .services
+                            .environment
+                            .get("HOME")
+                            .ok_or_else(|| error("z: HOME is not set"))?;
+                        std::path::PathBuf::from(home)
+                            .join(target.trim_start_matches('~').trim_start_matches('/'))
+                    } else {
+                        current.join(target)
+                    };
+                    target
+                }
+                None => current,
+            };
+            let target = target
+                .canonicalize()
+                .ok()
+                .filter(|path| path.is_dir())
+                .ok_or_else(|| error(format!("z: {} is not a directory", target.display())))?;
+            history.set_dir_alias(name, &target).map_err(error)?;
+            Ok(success(Some(format!("{name} -> {}\n", target.display()))))
+        }
+        "--unset" => {
+            let name = match args {
+                [_, name] => name,
+                _ => return Err(usage_error("z --unset NAME")),
+            };
+            if history.remove_dir_alias(name).map_err(error)? {
+                Ok(success(None))
+            } else {
+                Err(error(format!("z: no short name `{name}`")))
+            }
+        }
+        "--list" => {
+            let visits = history.directories().map_err(error)?;
+            let aliases = history.dir_aliases().map_err(error)?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_secs());
+            let mut text = String::new();
+            for (name, visit) in crate::zdir::listing(&visits, &aliases, now) {
+                text.push_str(&format!(
+                    "{:<20} {:>6} {}\n",
+                    name.unwrap_or_default(),
+                    visit.count,
+                    visit.path.display()
+                ));
+            }
+            Ok(success(Some(text)))
+        }
+        flag if flag.starts_with("--") => Err(usage_error(
+            "z [words...] | z --set NAME [DIRECTORY] | z --unset NAME | z --list",
+        )),
+        _ => {
+            let visits = history.directories().map_err(error)?;
+            let aliases = history.dir_aliases().map_err(error)?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_secs());
+            let target = crate::zdir::rank(&visits, args, now, Some(&current), &aliases)
+                .into_iter()
+                .find(|path| path.is_dir())
+                .ok_or_else(|| {
+                    error(format!(
+                        "z: no visited directory matches `{}`",
+                        args.join(" ")
+                    ))
+                })?;
+            context
+                .services
+                .directories
+                .change(&target.to_string_lossy(), &mut context.services.environment)
+                .map_err(error)?;
+            Ok(success(None))
+        }
+    }
+}
+
+fn repl(args: &[String], _: &mut BuiltinContext<'_>, _: &BuiltinRegistry) -> BuiltinResult {
+    if !(args.is_empty() || args == ["--editor"]) {
+        return Err(usage_error("repl [--editor]"));
+    }
+    Err(error("repl is available in interactive sessions"))
 }
 
 fn deactivate(
@@ -868,10 +1074,72 @@ fn wrapper(_: &[String], _: &mut BuiltinContext<'_>, _: &BuiltinRegistry) -> Bui
     Err(error("internal wrapper dispatch failure"))
 }
 
-fn repl(args: &[String], context: &mut BuiltinContext<'_>, _: &BuiltinRegistry) -> BuiltinResult {
-    require_empty(args, "repl")?;
+fn srepl(args: &[String], context: &mut BuiltinContext<'_>, _: &BuiltinRegistry) -> BuiltinResult {
+    require_empty(args, "srepl")?;
     context.requested_editor_mode = Some(crate::session::EditorMode::Repl);
     Ok(success(None))
+}
+
+fn completions(args: &[String], context: &mut BuiltinContext<'_>, _: &BuiltinRegistry) -> BuiltinResult {
+    const USAGE: &str = "completions update [COMMAND] | rebuild [COMMAND] | list | inspect COMMAND | clear-cache | doctor | debug INPUT [CURSOR]";
+    let text = match args {
+        [action] if action == "list" => crate::completion_cache_entries().map_err(io_error)?.join("\n") + "\n",
+        [action, command] if action == "inspect" => crate::inspect_completion_spec(command)
+            .ok_or_else(|| error(format!("no completion specification for `{command}`")))?,
+        [action] if action == "clear-cache" => format!("cleared {} specifications\n", crate::clear_completion_cache().map_err(io_error)?),
+        [action] if action == "update" || action == "rebuild" =>
+            format!("updated {} specifications\n", crate::update_man_completions(None).map_err(io_error)?),
+        [action, command] if action == "update" || action == "rebuild" =>
+            format!("updated {} specifications\n", crate::update_man_completions(Some(command)).map_err(io_error)?),
+        [action] if action == "doctor" => {
+            let home = context.services.environment.get("HOME").map(std::path::PathBuf::from);
+            crate::completion_doctor(home.as_deref(), context.services.environment.get("PATH")).to_text()
+        }
+        [action, input, rest @ ..] if action == "debug" && rest.len() <= 1 => {
+            let cursor = match rest.first() {
+                Some(value) => Some(value.parse::<usize>().map_err(|_| usage_error(USAGE))?),
+                None => None,
+            };
+            let snapshot = crate::CompletionSnapshot::for_session(context.services.directories.current().to_path_buf(), "", &[]);
+            let snapshot = crate::CompletionSnapshot {
+                home: context.services.environment.get("HOME").map(std::path::PathBuf::from),
+                ..snapshot
+            };
+            crate::completion_debug(&snapshot, input, cursor).to_text()
+        }
+        _ => return Err(usage_error(USAGE)),
+    };
+    Ok(success(Some(text)))
+}
+
+fn abbr(args: &[String], context: &mut BuiltinContext<'_>, _: &BuiltinRegistry) -> BuiltinResult {
+    let home = context
+        .services
+        .environment
+        .get("HOME")
+        .ok_or_else(|| error("HOME is not set"))?;
+    let (text, changed) = crate::abbreviation::run(args, Path::new(home)).map_err(error)?;
+    context.requested_reload_config = changed;
+    Ok(success(Some(text)))
+}
+
+fn theme(args: &[String], context: &mut BuiltinContext<'_>, _: &BuiltinRegistry) -> BuiltinResult {
+    context.requested_theme = Some(args.to_vec());
+    Ok(success(None))
+}
+
+/// Text fallback for `config` where the session cannot answer with a table
+/// (inside a command list or a function body). Direct invocations are handled
+/// by the session itself.
+fn config(args: &[String], context: &mut BuiltinContext<'_>, _: &BuiltinRegistry) -> BuiltinResult {
+    let root = context
+        .services
+        .environment
+        .get("HOME")
+        .map(|home| crate::config_home::root_for_home(Path::new(&home)));
+    let (stdout, stderr, status) =
+        crate::recovery::run_text(args, root.as_deref(), context.services.path.directories());
+    Ok(BuiltinOutput { stdout: stdout.into_bytes(), stderr: stderr.into_bytes(), status })
 }
 
 fn reload(args: &[String], context: &mut BuiltinContext<'_>, _: &BuiltinRegistry) -> BuiltinResult {
@@ -955,6 +1223,8 @@ mod tests {
         let registry = BuiltinRegistry::new();
         let expected = [
             "cd",
+            "z",
+            "repl",
             "pwd",
             "pushd",
             "popd",
@@ -976,7 +1246,10 @@ mod tests {
             "disown",
             "kill",
             "history",
+            "stealth",
             "echo",
+            "ls",
+            "ll",
             "printf",
             "read",
             "umask",
@@ -986,8 +1259,12 @@ mod tests {
             "logout",
             "source",
             "deactivate",
-            "repl",
             "reload",
+            "config",
+            "theme",
+            "abbr",
+            "completions", "completion",
+            "srepl",
             "pkg",
             "exit",
         ];

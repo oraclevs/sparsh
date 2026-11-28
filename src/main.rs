@@ -3,8 +3,8 @@ use std::path::PathBuf;
 
 use sparsh_core::{SessionMode, ShellResult, ShellSession, StartupMode};
 use sparsh_ui::{
-    edit_buffer_file, render_command_diagnostic, render_error, render_result, run_interactive,
-    run_noninteractive_loop, ColorPolicy, Theme,
+    edit_buffer_file, render_command_diagnostic, render_error, render_outcome, render_result,
+    run_interactive, run_noninteractive_loop, ColorPolicy, Theme,
 };
 
 const HELP: &str = "\
@@ -13,32 +13,51 @@ Sparsh — the Spar shell
 usage:
   sparsh
   sparsh -c <input>
+  sparsh theme [list | set NAME | import FILE | export FILE]
+  sparsh --safe | --no-config [-c <input>]
   sparsh --login
   sparsh --remote-command <input>
   sparsh --help
   sparsh --version
 ";
 
-const BUILD_FINGERPRINT: &str = "foundation-v2.9";
-
 fn version_string() -> String {
-    format!("sparsh {} ({BUILD_FINGERPRINT})", env!("CARGO_PKG_VERSION"))
+    format!("sparsh {}", env!("CARGO_PKG_VERSION"))
 }
 
 enum CliMode {
     Default,
     EditBuffer(PathBuf),
+    Theme(Vec<String>),
     Startup(StartupMode),
     Help,
     Version,
+    PromptWorker,
+    CompletionWorker(PathBuf),
+    ConfigWorker { explicit: bool },
+}
+
+/// `--safe` / `--no-config` and `SPARSH_SAFE=1` select safe mode before any
+/// configuration is read; they combine with the other modes.
+fn split_safe_flag(arguments: Vec<String>) -> (bool, Vec<String>) {
+    let safe_env = std::env::var_os("SPARSH_SAFE").is_some_and(|value| !value.is_empty() && value != "0");
+    let safe = safe_env || arguments.iter().any(|arg| arg == "--safe" || arg == "--no-config");
+    (safe, arguments.into_iter().filter(|arg| arg != "--safe" && arg != "--no-config").collect())
 }
 
 fn parse_args(arguments: impl IntoIterator<Item = String>) -> Result<CliMode, String> {
     let arguments = arguments.into_iter().collect::<Vec<_>>();
     match arguments.as_slice() {
         [] => Ok(CliMode::Default),
+        [name, args @ ..] if name == "theme" => Ok(CliMode::Theme(args.to_vec())),
         [flag] if flag == "--help" => Ok(CliMode::Help),
         [flag] if flag == "--version" => Ok(CliMode::Version),
+        [flag] if flag == "--prompt-worker" => Ok(CliMode::PromptWorker),
+        [flag] if flag == "--config-worker" => Ok(CliMode::ConfigWorker { explicit: false }),
+        [flag, option] if flag == "--config-worker" && option == "--explicit" => {
+            Ok(CliMode::ConfigWorker { explicit: true })
+        }
+        [flag, path] if flag == "--completion-worker" => Ok(CliMode::CompletionWorker(PathBuf::from(path))),
         [flag] if flag == "--login" => Ok(CliMode::Startup(StartupMode::Login)),
         [flag, path] if flag == "--edit-buffer" => {
             Ok(CliMode::EditBuffer(PathBuf::from(path.as_str())))
@@ -51,17 +70,37 @@ fn parse_args(arguments: impl IntoIterator<Item = String>) -> Result<CliMode, St
     }
 }
 
-fn load_config_or_report(session: &mut ShellSession, err: &mut impl Write) {
-    let result = session.reload_config();
-    for notice in session.take_config_notices() {
-        let _ = writeln!(err, "sparsh: {notice}");
-    }
-    if let Err(error) = result {
-        let _ = render_error(&error, None, &Theme::plain(), err);
+/// Lets the session restart this binary (load deadline) and start the compiling worker.
+fn supervise(session: &mut ShellSession) {
+    let mut args = std::env::args_os();
+    let (Some(argv0), Ok(exe)) = (args.next(), std::env::current_exe()) else { return };
+    session.set_supervision(sparsh_core::Supervision { exe, args: args.collect(), argv0 });
+}
+
+/// `--config-worker`: compile the configuration and publish it; see `sparsh_core::config_worker`.
+fn run_config_worker(explicit: bool) -> i32 {
+    match ShellSession::try_new_for(&StartupMode::Command(String::new()), false, false) {
+        Ok(mut session) => session.run_config_worker(explicit),
+        Err(error) => {
+            eprintln!("{error}");
+            sparsh_core::config_worker::EXIT_USER_ERROR
+        }
     }
 }
 
-fn run_one_command(startup: StartupMode, input: String) -> i32 {
+/// Loads configuration (or bypasses it) and reports what happened. The shell
+/// is usable whatever the outcome; see `ShellSession::load_user_config`.
+fn load_config_or_report(session: &mut ShellSession, err: &mut impl Write) {
+    let report = session.load_user_config();
+    if let Some(error) = &report.error {
+        let _ = render_error(error, None, &Theme::plain(), err);
+    }
+    for notice in &report.notices {
+        let _ = writeln!(err, "sparsh: {notice}");
+    }
+}
+
+fn run_one_command(startup: StartupMode, input: String, safe: bool) -> i32 {
     let mut session = match ShellSession::try_new_for(&startup, false, false) {
         Ok(session) => session,
         Err(error) => {
@@ -69,15 +108,34 @@ fn run_one_command(startup: StartupMode, input: String) -> i32 {
             return error.status();
         }
     };
+    session.set_safe_mode(safe);
+    supervise(&mut session);
     let stdout = io::stdout();
     let stderr = io::stderr();
     let mut out = stdout.lock();
+    // load with an unlocked handle: the config watchdog writes to stderr from another thread
+    load_config_or_report(&mut session, &mut io::stderr());
     let mut err = stderr.lock();
-    load_config_or_report(&mut session, &mut err);
+    session.finish_startup();
+    if let Some(status) = sparsh_ui::run_prompt_command(&mut session, &input, &mut out, &mut err) {
+        return status;
+    }
 
-    match session.submit_script(&input) {
+    let mut stream_failed = false;
+    let submitted = session.submit_script_streaming(&input, &mut |outcome| {
+        if render_outcome(outcome, &Theme::plain(), false, &mut out, &mut err).is_err() {
+            stream_failed = true;
+        }
+    });
+    if stream_failed {
+        return 1;
+    }
+    match submitted {
         Ok(result) => {
             let status = result_status(&result);
+            if let ShellResult::Sequence(_) = &result {
+                return status;
+            }
             if let Err(error) = render_result(&result, &Theme::plain(), false, &mut out) {
                 let _ = writeln!(err, "sparsh: {error}");
                 return 1;
@@ -105,7 +163,33 @@ fn run_one_command(startup: StartupMode, input: String) -> i32 {
     }
 }
 
-fn run_stream(startup: StartupMode) -> i32 {
+fn run_theme_cli(args: Vec<String>, safe: bool) -> i32 {
+    let startup = StartupMode::Command("theme".into());
+    let mut session = match ShellSession::try_new_for(&startup, false, false) {
+        Ok(session) => session,
+        Err(error) => {
+            let _ = render_error(&error, None, &Theme::plain(), &mut io::stderr().lock());
+            return error.status();
+        }
+    };
+    session.set_safe_mode(safe);
+    supervise(&mut session);
+    load_config_or_report(&mut session, &mut io::stderr());
+    session.finish_startup();
+    match session.run_theme_command(&args) {
+        Ok(output) => {
+            let _ = io::stdout().lock().write_all(&output.stdout);
+            let _ = io::stderr().lock().write_all(&output.stderr);
+            output.status
+        }
+        Err(error) => {
+            let _ = render_error(&error, None, &Theme::plain(), &mut io::stderr().lock());
+            error.status()
+        }
+    }
+}
+
+fn run_stream(startup: StartupMode, safe: bool) -> i32 {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let stderr = io::stderr();
@@ -126,7 +210,12 @@ fn run_stream(startup: StartupMode) -> i32 {
             return error.status();
         }
     };
-    load_config_or_report(&mut session, &mut stderr.lock());
+    session.set_safe_mode(safe);
+    supervise(&mut session);
+    load_config_or_report(&mut session, &mut io::stderr());
+    if !interactive {
+        session.finish_startup();
+    }
 
     let result = if interactive {
         run_interactive(&mut session, color)
@@ -152,29 +241,44 @@ fn result_status(result: &ShellResult) -> i32 {
         ShellResult::Empty
         | ShellResult::Value(_)
         | ShellResult::Structured(_)
+        | ShellResult::Help(_)
         | ShellResult::EditorMode(_)
         | ShellResult::ReloadConfig
         | ShellResult::ReloadConfigWith(_)
         | ShellResult::ExecRequest { .. }
-        | ShellResult::SourceRequest(_) => 0,
+        | ShellResult::SourceRequest(_)
+        | ShellResult::ThemeRequest(_) => 0,
         ShellResult::Builtin(output) => output.status,
         ShellResult::Process(outcome) => outcome.exit_code,
         ShellResult::BackgroundJob { .. } => 0,
         ShellResult::CommandStatus { status, .. } => *status,
         ShellResult::Exit(status) => *status,
+        ShellResult::Sequence(outcomes) => match outcomes.last().map(|outcome| &outcome.result) {
+            Some(Ok(result)) => result_status(result),
+            Some(Err(error)) => error.status(),
+            None => 0,
+        },
     }
 }
 
 fn run() -> i32 {
-    match parse_args(std::env::args().skip(1)) {
+    // sshd starts a login shell as `-sparsh` with no arguments.
+    let login_name = std::env::args().next().is_some_and(|name| {
+        std::path::Path::new(&name)
+            .file_name()
+            .is_some_and(|base| base.to_string_lossy().starts_with('-'))
+    });
+    let (safe, arguments) = split_safe_flag(std::env::args().skip(1).collect());
+    match parse_args(arguments) {
         Ok(CliMode::Default) => {
             let startup = if io::stdin().is_terminal() && io::stderr().is_terminal() {
-                StartupMode::Interactive
+                if login_name { StartupMode::Login } else { StartupMode::Interactive }
             } else {
                 StartupMode::Stdin
             };
-            run_stream(startup)
+            run_stream(startup, safe)
         }
+        Ok(CliMode::Theme(args)) => run_theme_cli(args, safe),
         Ok(CliMode::EditBuffer(path)) => match edit_buffer_file(&path) {
             Ok(()) => 0,
             Err(error) => {
@@ -183,18 +287,21 @@ fn run() -> i32 {
             }
         },
         Ok(CliMode::Startup(StartupMode::Command(input))) => {
-            run_one_command(StartupMode::Command(input.clone()), input)
+            run_one_command(StartupMode::Command(input.clone()), input, safe)
         }
         Ok(CliMode::Startup(StartupMode::RemoteCommand(input))) => {
-            run_one_command(StartupMode::RemoteCommand(input.clone()), input)
+            run_one_command(StartupMode::RemoteCommand(input.clone()), input, safe)
         }
-        Ok(CliMode::Startup(mode @ StartupMode::Login)) => run_stream(mode),
-        Ok(CliMode::Startup(mode @ StartupMode::Interactive)) => run_stream(mode),
-        Ok(CliMode::Startup(mode @ StartupMode::Stdin)) => run_stream(mode),
+        Ok(CliMode::Startup(mode @ StartupMode::Login)) => run_stream(mode, safe),
+        Ok(CliMode::Startup(mode @ StartupMode::Interactive)) => run_stream(mode, safe),
+        Ok(CliMode::Startup(mode @ StartupMode::Stdin)) => run_stream(mode, safe),
         Ok(CliMode::Help) => {
             print!("{HELP}");
             0
         }
+        Ok(CliMode::ConfigWorker { explicit }) => run_config_worker(explicit),
+        Ok(CliMode::PromptWorker) => sparsh_core::prompt_worker::serve(),
+        Ok(CliMode::CompletionWorker(path)) => sparsh_core::serve_completion_worker(&path),
         Ok(CliMode::Version) => {
             println!("{}", version_string());
             0
@@ -249,7 +356,7 @@ mod tests {
     }
 
     #[test]
-    fn version_identifies_foundation_patch_build() {
-        assert_eq!(version_string(), "sparsh 0.1.0 (foundation-v2.9)");
+    fn version_matches_package() {
+        assert_eq!(version_string(), "sparsh 0.1.0");
     }
 }

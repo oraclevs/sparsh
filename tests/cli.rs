@@ -20,9 +20,9 @@ fn write_config_rc(home: &Path, fields: &str) {
     write_rc(
         home,
         &format!(
-            r#"type TestAlias {{ name: str; command: List<str>; }};
-type TestEnvironment {{ name: str; value: str; }};
-type TestCompletion {{ enabled?: bool; }};
+            r#"struct TestAlias {{ name: string; command: List<string>; }};
+struct TestEnvironment {{ name: string; value: string; }};
+struct TestCompletion {{ enabled: bool = false; }};
 struct Config {{
 {fields}
 }};
@@ -137,7 +137,7 @@ fn piped_stdin_is_prompt_free_and_preserves_spar_state() {
         .stdin
         .take()
         .unwrap()
-        .write_all(b"var project: str = \"spar\";\nproject\n")
+        .write_all(b"var project: string = \"spar\";\nproject\n")
         .unwrap();
     let output = child.wait_with_output().unwrap();
 
@@ -158,7 +158,7 @@ fn piped_stdin_can_call_a_persistent_spar_function() {
         .stdin
         .take()
         .unwrap()
-        .write_all(b"function answer() -> int { return 42; };\nanswer()\n")
+        .write_all(b"function answer() -> int { return 42; };\nprintln(value: \"${answer()}\")\n")
         .unwrap();
     let output = child.wait_with_output().unwrap();
 
@@ -180,7 +180,7 @@ fn help_and_version_do_not_require_session_startup() {
 
     let version = sparsh().arg("--version").output().unwrap();
     assert!(version.status.success());
-    assert_eq!(version.stdout, b"sparsh 0.1.0 (foundation-v2.9)\n");
+    assert_eq!(version.stdout, b"sparsh 0.1.0\n");
 }
 
 #[test]
@@ -215,8 +215,8 @@ fn canonical_home_rc_alias_and_environment_are_visible_to_dash_c() {
     let home = tempfile::tempdir().unwrap();
     write_config_rc(
         home.path(),
-        r#"    aliases: List<TestAlias> = [{ name: "configured"; command: ["printf", "alias-ok"]; }];
-    environment: List<TestEnvironment> = [{ name: "SPARSH_CONFIG_VALUE"; value: "env-ok"; }];"#,
+        r#"    aliases: List<TestAlias> = [TestAlias(name: "configured", command: ["printf", "alias-ok"])];
+    environment: List<TestEnvironment> = [TestEnvironment(name: "SPARSH_CONFIG_VALUE", value: "env-ok")];"#,
     );
 
     let alias = sparsh()
@@ -249,14 +249,17 @@ fn dash_c_can_call_named_argument_function_declared_in_sparsh_rc() {
     let home = tempfile::tempdir().unwrap();
     write_rc(
         home.path(),
-        r#"function greet(prefix: str, name: str) -> str {
+        r#"function greet(prefix: string, name: string) -> string {
     return "${prefix}, ${name}";
 };"#,
     );
 
     let output = sparsh()
         .env("HOME", home.path())
-        .args(["-c", "greet(prefix: \"Hello\", name: \"OCC\")"])
+        .args([
+            "-c",
+            "println(value: greet(prefix: \"Hello\", name: \"OCC\"))",
+        ])
         .output()
         .unwrap();
 
@@ -273,7 +276,7 @@ fn remote_command_uses_noninteractive_execution_and_canonical_rc() {
     let home = tempfile::tempdir().unwrap();
     write_config_rc(
         home.path(),
-        r#"    environment: List<TestEnvironment> = [{ name: "SPARSH_REMOTE_VALUE"; value: "remote-ok"; }];"#,
+        r#"    environment: List<TestEnvironment> = [TestEnvironment(name: "SPARSH_REMOTE_VALUE", value: "remote-ok")];"#,
     );
 
     let output = sparsh()
@@ -300,7 +303,7 @@ fn rc_can_alias_ls_to_external_eza_without_touching_ansi_or_icons() {
     std::fs::set_permissions(&eza, std::fs::Permissions::from_mode(0o755)).unwrap();
     write_config_rc(
         home.path(),
-        r#"    aliases: List<TestAlias> = [{ name: "ls"; command: ["eza", "--icons"]; }];"#,
+        r#"    aliases: List<TestAlias> = [TestAlias(name: "ls", command: ["eza", "--icons"])];"#,
     );
     let inherited_path = std::env::var("PATH").unwrap_or_default();
     let path = format!("{}:{inherited_path}", bin.path().display());
@@ -328,8 +331,8 @@ fn rc_shell_function_with_named_arguments_can_feed_external_pipeline() {
     std::fs::write(&file, "info ready\nerror exploded\n").unwrap();
     write_rc(
         home.path(),
-        r#"function readLog(file: str) -> shell {
-    return shell { cat "${file}"; };
+        r#"function readLog(file: string) -> __shell {
+    return __shell { cat "${file}"; };
 };"#,
     );
     let command = format!("readLog(file: \"{}\") | grep error", file.display());
@@ -354,7 +357,7 @@ fn executable_spar_without_shebang_runs_through_sparsh_not_bin_sh() {
     let script = directory.path().join("main.spar");
     std::fs::write(
         &script,
-        r#"function main() -> int { println(message: "from-spar"); return 0; };"#,
+        r#"function main() -> int { println(value: "from-spar"); return 0; };"#,
     )
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -437,7 +440,7 @@ fn piped_stdin_accepts_semicolonless_spar_declarations_and_named_calls() {
         .take()
         .unwrap()
         .write_all(
-            b"var name: str = \"OCC\"\nfunction greet(name: str) -> str { return name; }\ngreet(name: name)\n",
+            b"var name: string = \"OCC\"\nfunction greet(name: string) -> string { return name; }\nprintln(value: greet(name: name))\n",
         )
         .unwrap();
     let output = child.wait_with_output().unwrap();
@@ -482,11 +485,9 @@ fn practical_native_builtins_are_available_without_bash() {
     assert!(help_text.contains("usage:"), "{help_text}");
 
     let history = sparsh().args(["-c", "history"]).output().unwrap();
-    assert!(
-        history.status.success(),
-        "{}",
-        String::from_utf8_lossy(&history.stderr)
-    );
+    assert!(!history.status.success());
+    assert!(String::from_utf8_lossy(&history.stderr)
+        .contains("history is available in interactive sessions"));
 
     let umask = sparsh().args(["-c", "umask"]).output().unwrap();
     assert!(
@@ -526,7 +527,7 @@ fn piped_session_source_spar_persists_function_for_later_named_call() {
     let sourced = directory.path().join("functions.spar");
     std::fs::write(
         &sourced,
-        r#"function greet(prefix: str, name: str) -> str { return "${prefix}, ${name}"; };"#,
+        r#"function greet(prefix: string, name: string) -> string { return "${prefix}, ${name}"; };"#,
     )
     .unwrap();
 
@@ -537,7 +538,7 @@ fn piped_session_source_spar_persists_function_for_later_named_call() {
         .spawn()
         .unwrap();
     let input = format!(
-        "source \"{}\"\ngreet(prefix: \"Hello\", name: \"OCC\")\n",
+        "source \"{}\"\nprintln(value: greet(prefix: \"Hello\", name: \"OCC\"))\n",
         sourced.display()
     );
     child
@@ -607,7 +608,7 @@ fn executable_spar_program_can_feed_an_external_pipeline_from_cli() {
     let script = directory.path().join("main.spar");
     std::fs::write(
         &script,
-        r#"function main() -> int { println(message: "info ready"); println(message: "error found"); return 0; };"#,
+        r#"function main() -> int { println(value: "info ready"); println(value: "error found"); return 0; };"#,
     )
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -663,7 +664,7 @@ fn piped_structured_results_are_plain_data_not_decorated_tables() {
         .take()
         .unwrap()
         .write_all(
-            b"import pkg { collectTable, take } from \"std/data\";\nstruct User { name: str = \"\"; age: int = 0; };\nvar people: [User] = [User(name: \"Obi\", age: 24), User(name: \"Ada\", age: 31)];\npeople |> collectTable() |> take(1)\n_ |> take(2)\n",
+            b"use pkg std::data::{ collectTable, take };\nstruct User { name: string = \"\"; age: int = 0; };\nvar people: [User] = [User(name: \"Obi\", age: 24), User(name: \"Ada\", age: 31)];\npeople |> collectTable() |> take(count: 1)\n_ |> take(count: 2)\n",
         )
         .unwrap();
     let output = child.wait_with_output().unwrap();
@@ -740,7 +741,7 @@ fn mixed_byte_and_value_pipeline_can_be_typed_directly() {
         .take()
         .unwrap()
         .write_all(
-            b"import pkg { where } from \"std/data\";\nprintf '%s\\n' '{\"n\":\"web\",\"s\":\"up\"}' '{\"n\":\"db\",\"s\":\"down\"}' | from jsonl |> where(fn(c) => c.s == \"up\") |> to jsonl\n",
+            b"use pkg std::data::{ where };\nprintf '%s\\n' '{\"n\":\"web\",\"s\":\"up\"}' '{\"n\":\"db\",\"s\":\"down\"}' | from jsonl |> where(predicate: fn(value) => value.s == \"up\") |> to jsonl\n",
         )
         .unwrap();
     let output = child.wait_with_output().unwrap();
@@ -759,11 +760,11 @@ fn spar_script_output_appears_while_the_script_is_still_running() {
     let script = directory.path().join("slow.spar");
     std::fs::write(
         &script,
-        r#"import pkg { run } from "std/process";
+        r#"use pkg std::process::{ run };
 function main() -> int {
-    println(message: "first");
+    println(value: "first");
     run(program: "sleep", args: ["3"]);
-    println(message: "second");
+    println(value: "second");
     return 0;
 };"#,
     )
@@ -814,7 +815,7 @@ fn a_missing_data_import_in_a_script_says_what_to_import() {
     let output = sparsh()
         .args([
             "-c",
-            "printf 'a\\n1\\n' | from csv |> where(fn(r) => r.a > 0)",
+            "printf 'a\\n1\\n' | from csv |> where(predicate: fn(value) => value.a > 0)",
         ])
         .output()
         .unwrap();
@@ -822,7 +823,841 @@ fn a_missing_data_import_in_a_script_says_what_to_import() {
 
     assert!(!output.status.success());
     assert!(
-        stderr.contains("import pkg { where } from \"std/data\";"),
+        stderr.contains("use pkg std::data::where;"),
         "{stderr}"
     );
+}
+
+#[test]
+fn piped_stdin_accepts_canonical_fn_and_const() {
+    let mut child = sparsh()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(
+        b"const DIVISOR: int = 3;\nfn remainder(value: int) -> int { return value % DIVISOR; };\nprintln(value: \"${remainder(value: 8)}\")\n"
+    ).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"2\n");
+}
+
+#[test]
+fn piped_stdin_runs_while_and_loop_in_spar_session() {
+    let mut child = sparsh()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(
+        b"var mut total: int = 0;\nwhile total < 3 { total = total + 1; }\nloop { total = total + 2; break; }\ntotal\n"
+    ).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"5\n");
+}
+
+#[test]
+fn piped_stdin_builds_a_program_with_struct_impl_and_method_calls() {
+    let mut child = sparsh()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(
+        b"export struct Counter { value: int = 2; };\nimpl Counter { fn inc(self) -> int { return self.value + 1; }; };\nvar counter: Counter = Counter();\ncounter.inc()\n"
+    ).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"3\n");
+}
+
+fn run_c(script: &str) -> String {
+    let output = sparsh().args(["-c", script]).output().unwrap();
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn run_c_stderr(script: &str) -> String {
+    let output = sparsh().args(["-c", script]).output().unwrap();
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[test]
+fn mixed_line_runs_commands_and_spar_statements() {
+    let out = run_c("echo hi; var a: int = 2; a + 1");
+    assert!(out.contains("hi") && out.trim_end().ends_with('3'), "{out}");
+}
+
+#[test]
+fn shell_command_inside_an_if_block_runs() {
+    assert!(run_c("if true { echo yes }").contains("yes"));
+}
+
+#[test]
+fn shell_command_inside_a_for_block_runs() {
+    let out = run_c("for i in [1, 2] { echo n${i} }");
+    assert!(out.contains("n1") && out.contains("n2"), "{out}");
+}
+
+#[test]
+fn a_failing_command_does_not_stop_later_statements() {
+    assert!(run_c("ls /definitely/not/here; echo after").contains("after"));
+}
+
+#[test]
+fn a_failing_spar_statement_does_not_stop_later_statements() {
+    let out = run_c("var a: int = 1; a = 2; echo after");
+    assert!(out.contains("after"), "{out}");
+}
+
+#[test]
+fn variable_shadows_command_and_tilde_reaches_it() {
+    let out = run_c("var ls: List<int> = [1, 2]; ls; ~ ls /");
+    assert!(out.contains("1") && out.contains("bin"), "{out}");
+}
+
+#[test]
+fn existing_behaviors_are_unchanged() {
+    assert!(run_c("var n: int = 3; n").contains('3'));
+    assert!(run_c("echo a | cat").contains('a'));
+    let piped = run_c(
+        "use pkg std::data::{ where }; printf '%s\\n' '{\"n\":\"web\",\"s\":\"up\"}' '{\"n\":\"db\",\"s\":\"down\"}' | from jsonl |> where(predicate: fn(value) => value.s == \"up\") |> to jsonl",
+    );
+    assert!(piped.contains("web") && !piped.contains("db"), "{piped}");
+}
+
+#[test]
+fn spar_error_in_rewritten_block_points_at_typed_text() {
+    let err = run_c_stderr("if true { echo ok; nope(1) }");
+    // The caret line must sit under what the user typed, not under an
+    // inserted `~ ` marker or `;` terminator.
+    let lines: Vec<&str> = err.lines().collect();
+    let code = lines
+        .iter()
+        .position(|l| l.contains("if true {"))
+        .expect(&err);
+    assert!(
+        !lines[code].contains("~ "),
+        "inserted marker leaked into the rendered source: {err}"
+    );
+}
+
+fn run_piped_in(directory: &Path, input: &str) -> std::process::Output {
+    let mut child = sparsh()
+        .current_dir(directory)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn log_lines(directory: &Path) -> Vec<String> {
+    std::fs::read_to_string(directory.join("log"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn an_if_block_typed_at_the_prompt_runs_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let output = run_piped_in(
+        directory.path(),
+        "if true { echo x >> log }\necho done\necho done2\n1 + 1\n",
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(log_lines(directory.path()), vec!["x"], "{stdout}");
+}
+
+#[test]
+fn a_block_and_a_command_on_one_line_run_the_block_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let output = sparsh()
+        .current_dir(directory.path())
+        .args(["-c", "if true { echo x >> log }; echo done"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&output.stdout).contains("done"));
+    assert_eq!(log_lines(directory.path()), vec!["x"]);
+}
+
+#[test]
+fn for_and_while_blocks_typed_at_the_prompt_run_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let output = run_piped_in(
+        directory.path(),
+        "for k in [1, 2] { echo f${k} >> log }\necho a\nvar mut i: int = 0\nwhile i < 1 { echo w >> log; i = i + 1 }\necho b\ni\n",
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        log_lines(directory.path()),
+        vec!["f1", "f2", "w"],
+        "{stdout}"
+    );
+    assert!(stdout.trim_end().ends_with('1'), "{stdout}");
+}
+
+#[test]
+fn block_mutations_persist_without_replaying_the_block() {
+    let directory = tempfile::tempdir().unwrap();
+    let output = run_piped_in(
+        directory.path(),
+        "var mut t: int = 0\nfor k in [1, 2] { t = t + k; echo t >> log }\nt\nt = t + 10\nt\n",
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(log_lines(directory.path()), vec!["t", "t"], "{stdout}");
+    assert_eq!(
+        stdout,
+        "3\n13\n",
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn a_declaration_initializer_with_a_side_effect_runs_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let output = run_piped_in(
+        directory.path(),
+        "fn f() -> int { print(value: \"side\"); return 1; }\nvar x: int = f()\necho a\nvar y: int = 2\nx + y\n",
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(stdout.matches("side").count(), 1, "{stdout}");
+    assert!(stdout.trim_end().ends_with('3'), "{stdout}");
+}
+
+#[test]
+fn struct_string_and_map_mutations_persist_across_submissions() {
+    let directory = tempfile::tempdir().unwrap();
+    let output = run_piped_in(
+        directory.path(),
+        "struct P { x: int = 1; y: int = 2; };\nvar mut p: P = P();\np.x = 9\necho a\np.x\nfor k in [1, 2] { p.x = p.x + k }\necho b\np.x\nvar mut s: string = \"a\"\ns = s + \"!\"\necho c\ns\nvar mut m: Map<string, int> = { a: 1; };\nm.insert(key: \"b\", value: 2)\necho d\nm.length()\n",
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("9\n"), "{stdout}");
+    assert!(stdout.contains("12\n"), "{stdout}");
+    assert!(stdout.contains("a!"), "{stdout}");
+    assert!(stdout.trim_end().ends_with('2'), "{stdout}");
+}
+
+#[test]
+fn command_output_before_a_block_is_written_before_the_block_output() {
+    let home = tempfile::tempdir().unwrap();
+    let output = sparsh()
+        .env("HOME", home.path())
+        .args(["-c", "echo pre; if true { echo once }"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "pre\nonce\n");
+}
+
+#[test]
+fn a_map_literal_in_a_for_header_does_not_panic() {
+    let home = tempfile::tempdir().unwrap();
+    let output = sparsh()
+        .env("HOME", home.path())
+        .args(["-c", "for k in {\"a\": 1} { print(value: \"x\") }"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_ne!(output.status.code(), Some(101), "{stderr}");
+    assert!(
+        !stderr.contains("panicked") && !stderr.contains("unreachable"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_set_literal_in_a_for_header_does_not_leak_the_marker() {
+    let home = tempfile::tempdir().unwrap();
+    let output = sparsh()
+        .env("HOME", home.path())
+        .args(["-c", "for k in { a: 1; } { print(value: \"x\") }"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("found \u{27}~\u{27}"), "{stderr}");
+}
+
+fn run_c_in_temp_home(script: &str) -> (String, String) {
+    let home = tempfile::tempdir().unwrap();
+    let output = sparsh()
+        .env("HOME", home.path())
+        .args(["-c", script])
+        .output()
+        .unwrap();
+    (
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn removed_shell_block_forms_show_the_migration_message() {
+    for script in ["shell { echo hi }", "exec shell { echo hi }"] {
+        let (_, stderr) = run_c_in_temp_home(script);
+        assert!(stderr.contains("ShellResult"), "{script}: {stderr}");
+        assert!(!stderr.contains("bare brace"), "{script}: {stderr}");
+    }
+}
+
+#[test]
+fn an_open_quote_in_a_command_says_unterminated_quote() {
+    let (_, stderr) = run_c_in_temp_home("echo it\u{27}s");
+    assert!(stderr.contains("unterminated quote"), "{stderr}");
+    assert!(!stderr.contains("shell block"), "{stderr}");
+}
+
+#[test]
+fn a_struct_with_an_empty_option_field_keeps_later_submissions_working() {
+    let directory = tempfile::tempdir().unwrap();
+    let output = run_piped_in(
+        directory.path(),
+        "struct S { o: Option<int> = none<int>(); c: int = 1; };\nvar mut s: S = S();\necho a\ns.c = 5\necho b\ns.c\n",
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.is_empty(), "{stderr}");
+    assert!(stdout.contains("a\n") && stdout.contains("b\n"), "{stdout}");
+    assert!(stdout.trim_end().ends_with('5'), "{stdout}");
+}
+
+#[test]
+fn editor_snapshot_completes_import_names_relative_to_the_session_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("lib.spar"),
+        "export var port: int = 80;\nvar hidden: int = 1;\n",
+    )
+    .unwrap();
+    let mut session = sparsh_core::ShellSession::new();
+    session
+        .submit(&format!("cd {}", dir.path().display()))
+        .unwrap();
+    let snapshot = session.completion_snapshot();
+    let line = "use mod lib::{ };";
+    let items = sparsh_core::complete(
+        &snapshot,
+        sparsh_core::CompletionRequest {
+            line,
+            cursor: "use mod lib::{ ".len(),
+        },
+    );
+    let names: Vec<_> = items.iter().map(|item| item.replacement.as_str()).collect();
+    assert_eq!(names, vec!["port"]);
+}
+
+#[test]
+fn editor_snapshot_completes_members_of_session_variables() {
+    let mut session = sparsh_core::ShellSession::new();
+    session
+        .submit("struct P { name: string = \"\"; port: int = 0; };")
+        .unwrap();
+    session.submit("var p: P = P();").unwrap();
+    let snapshot = session.completion_snapshot();
+    let complete = |line: &str| -> Vec<String> {
+        sparsh_core::complete(
+            &snapshot,
+            sparsh_core::CompletionRequest {
+                line,
+                cursor: line.len(),
+            },
+        )
+        .into_iter()
+        .map(|item| item.replacement)
+        .collect()
+    };
+    let all = complete("p.");
+    assert!(
+        all.contains(&"name".to_string()) && all.contains(&"port".to_string()),
+        "{all:?}"
+    );
+    assert_eq!(complete("p.na"), vec!["name"]);
+    assert!(!complete("echo p.").contains(&"name".to_string()));
+}
+
+#[test]
+fn editor_snapshot_completes_scope_names_in_spar_positions_only() {
+    let mut session = sparsh_core::ShellSession::new();
+    session.submit("var count: int = 1;").unwrap();
+    let snapshot = session.completion_snapshot();
+    let complete = |line: &str| -> Vec<String> {
+        sparsh_core::complete(
+            &snapshot,
+            sparsh_core::CompletionRequest {
+                line,
+                cursor: line.len(),
+            },
+        )
+        .into_iter()
+        .map(|item| item.replacement)
+        .collect()
+    };
+    assert!(complete("var x = co").contains(&"count".to_string()));
+    assert!(complete("echo ${co").contains(&"count".to_string()));
+    assert!(complete("for i in [1, 2] { echo ${i").contains(&"i".to_string()));
+    assert!(!sparsh_core::complete(
+        &snapshot,
+        sparsh_core::CompletionRequest { line: "co", cursor: 2 },
+    )
+    .iter()
+    .any(|item| item.replacement == "count" && item.kind == Some(sparsh_core::ItemKind::Variable)));
+}
+
+#[test]
+fn editor_snapshot_shows_the_signature_of_session_functions() {
+    let mut session = sparsh_core::ShellSession::new();
+    session
+        .submit("fn build(profile: string, release: bool = false) -> int { return 0; };")
+        .unwrap();
+    let snapshot = session.completion_snapshot();
+    let line = "build(profile: ";
+    assert_eq!(
+        sparsh_core::signature_hint(&snapshot, line, line.len()).as_deref(),
+        Some("build(profile: string, release: bool = false)")
+    );
+    let hint = sparsh_core::signature_hint_info(&snapshot, "build(profile: \"x\", ", 19).unwrap();
+    assert_eq!(hint.active, 1);
+    assert_eq!(sparsh_core::signature_hint(&snapshot, "build", 5), None);
+    assert_eq!(
+        sparsh_core::signature_hint(&snapshot, "echo build(", 11),
+        None
+    );
+}
+
+#[test]
+fn theme_direct_and_dash_c_share_status_and_list() {
+    let home = tempfile::tempdir().unwrap();
+    for args in [vec!["theme"], vec!["-c", "theme"]] {
+        let output = sparsh()
+            .env("HOME", home.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("default"));
+        assert!(!output.stdout.contains(&0x1b));
+    }
+    let output = sparsh()
+        .env("HOME", home.path())
+        .args(["theme", "list"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("default"));
+}
+
+#[test]
+fn theme_rejects_bad_name_missing_home_and_symlink_target() {
+    let home = tempfile::tempdir().unwrap();
+    for args in [
+        vec!["theme", "set", "../escape"],
+        vec!["theme", "set", ".hidden"],
+    ] {
+        let output = sparsh()
+            .env("HOME", home.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+    }
+    let missing = sparsh().args(["theme", "set", "ocean"]).output().unwrap();
+    assert!(!missing.status.success());
+    let target = home.path().join("exported.spar");
+    let link = home.path().join("link.spar");
+    std::fs::write(&target, "untouched").unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let output = sparsh()
+        .env("HOME", home.path())
+        .args(["theme", "export", link.to_str().unwrap(), "--force"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched");
+}
+
+const STATE_FILE: &str = "var themeState: Record = { source: { kind: \"external\"; }; theme: { palette: { accent: \"#112233\"; }; }; };\n";
+
+fn home_with_registry() -> tempfile::TempDir {
+    let home = tempfile::tempdir().unwrap();
+    let src = home.path().join(".sparsh/src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("sparsh_types.spar"),
+        include_str!("../examples/sparsh_types.spar"),
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("config.spar"),
+        r##"use mod self::sparsh_types::{SparshConfig, SparshThemeKind, SparshTheme, SparshThemePalette};
+
+var configuration: SparshConfig = SparshConfig(
+    themes: [
+        SparshThemeKind(name: "gruvbox", description: some(value: "warm"), theme: SparshTheme(palette: some(value: SparshThemePalette(accent: some(value: "#fabd2f"))))),
+        SparshThemeKind(name: "royal", theme: SparshTheme(palette: some(value: SparshThemePalette(accent: some(value: "#e0b84c"))))),
+    ],
+);
+"##,
+    )
+    .unwrap();
+    home
+}
+
+#[test]
+fn theme_registry_lists_sets_and_reports_source() {
+    let home = home_with_registry();
+    let list = sparsh()
+        .env("HOME", home.path())
+        .args(["theme", "list"])
+        .output()
+        .unwrap();
+    assert!(
+        list.status.success(),
+        "{}",
+        String::from_utf8_lossy(&list.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&list.stdout),
+        "* default\tbuilt-in colors\n  gruvbox\twarm\n  royal\n"
+    );
+    let set = sparsh()
+        .env("HOME", home.path())
+        .args(["theme", "set", "gruvbox"])
+        .output()
+        .unwrap();
+    assert!(
+        set.status.success(),
+        "{}",
+        String::from_utf8_lossy(&set.stderr)
+    );
+    let active = home
+        .path()
+        .join(".sparsh/.compiled/theme.generated.spar");
+    assert_eq!(
+        std::fs::metadata(&active).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let status = sparsh()
+        .env("HOME", home.path())
+        .args(["-c", "theme"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        text.starts_with("theme\tgruvbox\nsource\tregistered\n"),
+        "{text}"
+    );
+    let unknown = sparsh()
+        .env("HOME", home.path())
+        .args(["theme", "set", "nope"])
+        .output()
+        .unwrap();
+    assert!(!unknown.status.success());
+    assert!(String::from_utf8_lossy(&unknown.stderr).contains("gruvbox"));
+    let clear = sparsh()
+        .env("HOME", home.path())
+        .args(["theme", "set", "default"])
+        .output()
+        .unwrap();
+    assert!(clear.status.success());
+    assert!(!active.exists());
+}
+
+#[test]
+fn theme_import_export_round_trip_and_force_rules() {
+    let home = home_with_registry();
+    let source = home.path().join("ocean.spar");
+    std::fs::write(&source, STATE_FILE).unwrap();
+    let command = format!("theme import {}", source.display());
+    let imported = sparsh()
+        .env("HOME", home.path())
+        .args(["-c", &command])
+        .output()
+        .unwrap();
+    assert!(
+        imported.status.success(),
+        "{}",
+        String::from_utf8_lossy(&imported.stderr)
+    );
+    let active = home
+        .path()
+        .join(".sparsh/.compiled/theme.generated.spar");
+    let text = std::fs::read_to_string(&active).unwrap();
+    assert!(
+        text.contains("#112233") && text.contains("kind: \"external\"") && text.contains("ocean"),
+        "{text}"
+    );
+    let exported = home.path().join("exported.spar");
+    let output = sparsh()
+        .env("HOME", home.path())
+        .args(["theme", "export", exported.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(std::fs::read_to_string(&exported)
+        .unwrap()
+        .contains("#112233"));
+    let again = sparsh()
+        .env("HOME", home.path())
+        .args(["theme", "export", exported.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!again.status.success());
+    let forced = sparsh()
+        .env("HOME", home.path())
+        .args(["theme", "export", exported.to_str().unwrap(), "--force"])
+        .output()
+        .unwrap();
+    assert!(forced.status.success());
+}
+
+#[test]
+fn theme_refuses_symlinked_state_file_and_symlinked_parent() {
+    let home = home_with_registry();
+    let src = home.path().join(".sparsh/src");
+    let outside = home.path().join("outside.spar");
+    std::fs::write(&outside, "outside remains").unwrap();
+    std::fs::create_dir_all(src.parent().unwrap().join(".compiled")).unwrap();
+    std::os::unix::fs::symlink(&outside, src.parent().unwrap().join(".compiled/theme.generated.spar")).unwrap();
+    let result = sparsh()
+        .env("HOME", home.path())
+        .args(["theme", "set", "gruvbox"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert_eq!(
+        std::fs::read_to_string(&outside).unwrap(),
+        "outside remains"
+    );
+    let other = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(&src, other.path().join(".sparsh")).unwrap();
+    let output = sparsh()
+        .env("HOME", other.path())
+        .args(["theme", "set", "default"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+}
+
+#[test]
+fn theme_export_holds_only_the_overrides_in_effect() {
+    let home = tempfile::tempdir().unwrap();
+    let output_file = home.path().join("theme-export.spar");
+    let accent = sparsh()
+        .env("HOME", home.path())
+        .args(["theme", "set", "--accent", "#8ab4f8"])
+        .output()
+        .unwrap();
+    assert!(
+        accent.status.success(),
+        "{}",
+        String::from_utf8_lossy(&accent.stderr)
+    );
+    let output = sparsh()
+        .env("HOME", home.path())
+        .args(["theme", "export", output_file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let source = std::fs::read_to_string(output_file).unwrap();
+    assert!(
+        source.contains("accent:") && source.lines().count() < 20,
+        "{source}"
+    );
+}
+
+#[test]
+fn theme_export_can_be_reimported_without_original_layers() {
+    let home = tempfile::tempdir().unwrap();
+    let src = home.path().join(".sparsh/src");
+    std::fs::create_dir_all(&src).unwrap();
+    let exported = src.join("complete.spar");
+    let output = sparsh()
+        .env("HOME", home.path())
+        .args(["theme", "export", exported.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let checked = Command::new("spar")
+        .args(["check", exported.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        checked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    let imported = sparsh()
+        .env("HOME", home.path())
+        .args(["theme", "import", exported.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        imported.status.success(),
+        "{}",
+        String::from_utf8_lossy(&imported.stderr)
+    );
+    assert!(src.parent().unwrap().join(".compiled/theme.generated.spar").is_file());
+}
+
+#[test]
+fn theme_accent_and_pywal_errors_preserve_active_file() {
+    let home = tempfile::tempdir().unwrap();
+    let active = home
+        .path()
+        .join(".sparsh/.compiled/theme.generated.spar");
+    let accent = sparsh()
+        .env("HOME", home.path())
+        .args(["theme", "set", "--accent", "#8ab4f8"])
+        .output()
+        .unwrap();
+    assert!(
+        accent.status.success(),
+        "{}",
+        String::from_utf8_lossy(&accent.stderr)
+    );
+    let first = std::fs::read(&active).unwrap();
+    assert!(String::from_utf8_lossy(&first).contains("accent:"));
+    let checked = Command::new("spar")
+        .args(["check", active.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        checked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&checked.stderr)
+    );
+
+    let bad = sparsh()
+        .env("HOME", home.path())
+        .args(["theme", "set", "--accent", "#oops"])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    let missing = sparsh()
+        .env("HOME", home.path())
+        .args(["theme", "import", "pywal"])
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    assert_eq!(std::fs::read(&active).unwrap(), first);
+
+    let cache = home.path().join(".cache/wal");
+    std::fs::create_dir_all(&cache).unwrap();
+    let colors = cache.join("colors.json");
+    std::fs::write(&colors, "{bad").unwrap();
+    let malformed = sparsh()
+        .env("HOME", home.path())
+        .args(["theme", "import", "pywal"])
+        .output()
+        .unwrap();
+    assert!(!malformed.status.success());
+    assert_eq!(std::fs::read(&active).unwrap(), first);
+
+    std::fs::write(&colors, r##"{"special":{"foreground":"#eeeeee","background":"#111111"},"colors":{"color1":"#dd4444","color2":"#44bb66","color3":"#ddaa44","color4":"#4488dd","color6":"#44aacc","color8":"#777777","color12":"#88aaff"}}"##).unwrap();
+    let imported = sparsh()
+        .env("HOME", home.path())
+        .args(["theme", "import", "pywal"])
+        .output()
+        .unwrap();
+    assert!(
+        imported.status.success(),
+        "{}",
+        String::from_utf8_lossy(&imported.stderr)
+    );
+    assert_ne!(std::fs::read(&active).unwrap(), first);
+    assert!(String::from_utf8_lossy(&imported.stdout).contains("colors.json"));
+}
+
+/// Registered themes live in packages; `theme set` must resolve them with the config's lockfile.
+#[test]
+fn theme_set_resolves_a_theme_from_an_installed_package() {
+    let root = tempfile::tempdir().unwrap();
+    let (home, sdk, themes) = (root.path().join("home"), root.path().join("sdk"), root.path().join("themes"));
+    for dir in [home.join(".sparsh/src"), sdk.join("src"), themes.join("src/themes")] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let package = |name: &str, kind: &str, entry: &str, dependencies: &str| {
+        format!("var sparConfig: Record = {{\n    name: \"{name}\";\n    version: \"0.1.0\";\n    kind: \"{kind}\";\n    entry: \"{entry}\";\n{dependencies}}};\n")
+    };
+    let path = |dir: &Path| format!("\"path:{}\"", dir.display());
+    std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/sparsh_types.spar"), sdk.join("src/lib.spar")).unwrap();
+    std::fs::write(sdk.join("SparManifest.spar"), package("sparsh", "library", "src/lib.spar", "")).unwrap();
+    std::fs::write(themes.join("SparManifest.spar"), package("mythemes", "library", "src/lib.spar", &format!("    dependencies: {{ sparsh: {}; }};\n", path(&sdk)))).unwrap();
+    std::fs::write(themes.join("src/lib.spar"), "export var placeholder: int = 1;\n").unwrap();
+    std::fs::write(
+        themes.join("src/themes/mine.spar"),
+        "use pkg sparsh::{SparshTheme, SparshThemePalette};\nexport var mine: SparshTheme = SparshTheme(palette: some(value: SparshThemePalette(accent: some(value: \"#12dbff\"))));\n",
+    )
+    .unwrap();
+    std::fs::write(
+        home.join(".sparsh/SparManifest.spar"),
+        package("cfg", "config", "src/config.spar", &format!("    dependencies: {{ sparsh: {}; mythemes: {}; }};\n", path(&sdk), path(&themes))),
+    )
+    .unwrap();
+    std::fs::write(
+        home.join(".sparsh/src/config.spar"),
+        "use pkg sparsh::{SparshConfig, SparshThemeKind};\nvar configuration: SparshConfig = SparshConfig(themes: [SparshThemeKind(name: \"mine\", source: some(value: \"mythemes/themes/mine#mine\"))]);\n",
+    )
+    .unwrap();
+    let run = |args: &[&str]| sparsh().env("HOME", &home).args(args).output().unwrap();
+    assert!(run(&["-c", "pkg install"]).status.success());
+    let output = run(&["-c", "theme set mine"]);
+    let text = String::from_utf8_lossy(&[output.stdout.clone(), output.stderr.clone()].concat()).into_owned();
+    assert!(output.status.success() && text.contains("theme: mine"), "{text}");
 }

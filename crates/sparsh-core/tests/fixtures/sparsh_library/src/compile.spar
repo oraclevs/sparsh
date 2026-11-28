@@ -1,0 +1,321 @@
+use mod self::color::{Color, colorToWire};
+use mod self::context::{PromptContext};
+use mod self::scheme::{ColorScheme};
+use mod self::style::{TextStyle};
+use mod self::merge::{mergeTextStyle};
+use mod self::role::{Role, RoleStyle, roleId, defaultRoleStyle, builtinRoles};
+use mod self::layout::{Layout, WireLayoutNode, flattenLayout};
+use mod self::rule::{Rule, WireRule, flattenRules};
+use mod self::outcome::{DetectorOutcome, SkipReason, DetectorError, ErrorKind};
+use mod self::theme::{Theme, ResolvedTheme, PromptStyles, CustomStyle, resolve};
+use mod self::module::{Module, Profile, Segment, Cache, CacheKey, Execution};
+use mod self::config::{PromptConfig, SparshConfig};
+use mod self::shell_wire::{colorField, styleWire, classicPromptStylesWire, syntaxStylesWire, completionStylesWire, dataStylesWire, gitStylesWire, helpStylesWire, editorStylesWire, pagerStylesWire};
+
+fn orFalse(value: Option<bool>) -> bool {
+    if value.isSome() { return value.unwrap(); }
+    return false;
+};
+
+fn orText(value: Option<string>, fallback: string) -> string {
+    if value.isSome() { return value.unwrap(); }
+    return fallback;
+};
+
+// ── shell theme ─────────────────────────────────────────────────────────────
+
+fn paletteWire(scheme: ColorScheme, over: Color) -> Record {
+    return {
+        accent: colorField(color: some(value: scheme.accent), over: over);
+        text: colorField(color: some(value: scheme.text), over: over);
+        muted: colorField(color: some(value: scheme.muted), over: over);
+        success: colorField(color: some(value: scheme.success), over: over);
+        warning: colorField(color: some(value: scheme.warning), over: over);
+        error: colorField(color: some(value: scheme.error), over: over);
+        info: colorField(color: some(value: scheme.info), over: over);
+        selectionFg: colorField(color: some(value: scheme.selectionText), over: over);
+        selectionBg: colorField(color: some(value: scheme.selectionBackground), over: over);
+    };
+};
+
+/// The record the shell reads as a theme: the nine-color palette plus any per-role overrides.
+fn shellThemeWire(theme: ResolvedTheme) -> Record {
+    var over: Color = theme.scheme.background;
+    var palette: Record = paletteWire(scheme: theme.scheme, over: over);
+    if theme.shell.isNone() {
+        return { palette: some<Record>(value: palette); };
+    }
+    var shell = theme.shell.unwrap();
+    return {
+        palette: some<Record>(value: palette);
+        prompt: classicPromptStylesWire(s: shell.classicPrompt, over: over);
+        syntax: syntaxStylesWire(s: shell.syntax, over: over);
+        completion: completionStylesWire(s: shell.completion, over: over);
+        data: dataStylesWire(s: shell.data, over: over);
+        git: gitStylesWire(s: shell.git, over: over);
+        help: helpStylesWire(s: shell.help, over: over);
+        editor: editorStylesWire(s: shell.editor, over: over);
+        pager: pagerStylesWire(s: shell.pager, over: over);
+    };
+};
+
+// ── prompt modules ──────────────────────────────────────────────────────────
+
+fn cacheKeyName(key: CacheKey) -> string {
+    return match key {
+        CacheKey::Status => "status",
+        CacheKey::Duration => "durationMs",
+        CacheKey::Width => "width",
+        CacheKey::Jobs => "jobs",
+        CacheKey::Environment => "environment",
+    };
+};
+
+fn executionName(execution: Execution) -> string {
+    return match execution {
+        Execution::Trusted => "trusted",
+        Execution::Isolated(deadlineMs, allowHostRead, allowedEnvironment) => "isolated",
+    };
+};
+
+fn executionDeadline(execution: Execution) -> int {
+    return match execution {
+        Execution::Trusted => 1500,
+        Execution::Isolated(deadlineMs, allowHostRead, allowedEnvironment) => deadlineMs,
+    };
+};
+
+fn executionHostRead(execution: Execution) -> bool {
+    return match execution {
+        Execution::Trusted => false,
+        Execution::Isolated(deadlineMs, allowHostRead, allowedEnvironment) => allowHostRead,
+    };
+};
+
+fn executionEnvironment(execution: Execution) -> [string] {
+    return match execution {
+        Execution::Trusted => [],
+        Execution::Isolated(deadlineMs, allowHostRead, allowedEnvironment) => allowedEnvironment,
+    };
+};
+
+fn moduleWire(module: Module) -> Record {
+    var detector: Record = {
+        files: [];
+        directories: [];
+        rules: flattenRules(rule: module.detector.rules);
+        outcome: module.detector.run;
+    };
+    return {
+        id: module.id;
+        enabled: module.enabled;
+        apiVersion: 1;
+        detector: detector;
+        render: module.render;
+        cacheMs: module.cache.ms;
+        cacheContext: for key in module.cache.keys { cacheKeyName(key: key) };
+        execution: executionName(execution: module.execution);
+        deadlineMs: executionDeadline(execution: module.execution);
+        allowedEnvironment: executionEnvironment(execution: module.execution);
+        allowHostRead: executionHostRead(execution: module.execution);
+        settings: module.settings;
+    };
+};
+
+// ── prompt theme ────────────────────────────────────────────────────────────
+
+fn hasRole(roles: [Role], role: Role) -> bool {
+    var id: string = roleId(role: role);
+    for known in roles {
+        if roleId(role: known) == id { return true; }
+    }
+    return false;
+};
+
+/// Every role the prompt can draw: the built-ins, each module's declared roles, and custom styles.
+fn promptRoles(modules: [Module], custom: [CustomStyle]) -> [Role] {
+    var mut roles: [Role] = [];
+    for role in builtinRoles() {
+        roles.append(value: role);
+    }
+    for module in modules {
+        for role in module.roles {
+            if !hasRole(roles: roles, role: role) { roles.append(value: role); }
+        }
+    }
+    for entry in custom {
+        var role: Role = Role::Custom(name: entry.name);
+        if !hasRole(roles: roles, role: role) { roles.append(value: role); }
+    }
+    return roles;
+};
+
+fn roleOverride(theme: ResolvedTheme, role: Role) -> Option<TextStyle> {
+    var id: string = roleId(role: role);
+    for entry in theme.prompt.roles {
+        if roleId(role: entry.role) == id { return some<TextStyle>(value: entry.style); }
+    }
+    for entry in theme.custom {
+        if roleId(role: Role::Custom(name: entry.name)) == id { return some<TextStyle>(value: entry.style); }
+    }
+    return none<TextStyle>();
+};
+
+fn styleEntry(id: string, style: TextStyle, over: Color) -> Record {
+    return {
+        id: id;
+        icon: style.icon;
+        extends: none<string>();
+        foreground: colorField(color: style.fg, over: over);
+        background: colorField(color: style.bg, over: over);
+        bold: style.bold;
+        dim: style.dim;
+        italic: style.italic;
+        underline: style.underline;
+    };
+};
+
+fn extraStyle(id: string, style: Option<TextStyle>, over: Color) -> [Record] {
+    if style.isNone() { return []; }
+    return [styleEntry(id: id, style: style.unwrap(), over: over)];
+};
+
+fn styleRef(id: string, style: Option<TextStyle>) -> Option<string> {
+    if style.isNone() { return none<string>(); }
+    return some<string>(value: id);
+};
+
+/// The marker and continuation looks have their own `PromptStyles` fields; when one is set it
+/// supplies that style, so the matching built-in role must not add a second one.
+fn coveredByPromptField(role: Role, p: PromptStyles) -> bool {
+    return match role {
+        Role::Marker => p.markerStyle.isSome(),
+        Role::MarkerFailure => p.markerFailureStyle.isSome(),
+        Role::MarkerNormal => p.markerNormalStyle.isSome(),
+        Role::Continuation => p.continuationStyle.isSome(),
+        Role::Directory => false, Role::DirectoryAnchor => false, Role::DirectoryHome => false,
+        Role::User => false, Role::Hostname => false, Role::Os => false, Role::Jobs => false,
+        Role::EditorMode => false, Role::Time => false, Role::Duration => false,
+        Role::StatusSuccess => false, Role::StatusError => false, Role::Git => false,
+        Role::GitBranch => false, Role::GitDirty => false, Role::GitClean => false,
+        Role::GitStaged => false, Role::GitModified => false, Role::GitUntracked => false,
+        Role::GitConflicted => false, Role::GitAhead => false, Role::GitBehind => false,
+        Role::GitStash => false, Role::Package => false, Role::PackageLabel => false,
+        Role::PackageMark => false, Role::Extra => false, Role::LanguageLabel => false,
+        Role::LanguageDefault => false, Role::Language(name) => false, Role::LanguageMark(name) => false,
+        Role::Cloud(name) => false, Role::Infrastructure(name) => false, Role::Custom(name) => false,
+    };
+};
+
+fn promptThemeWire(theme: ResolvedTheme, modules: [Module]) -> Record {
+    var over: Color = theme.scheme.background;
+    var p: PromptStyles = theme.prompt;
+    var mut styles: [Record] = [];
+    for role in promptRoles(modules: modules, custom: theme.custom) {
+        if coveredByPromptField(role: role, p: p) { continue; }
+        var base: TextStyle = defaultRoleStyle(role: role, scheme: theme.scheme);
+        var merged: Option<TextStyle> = mergeTextStyle(child: roleOverride(theme: theme, role: role), base: some<TextStyle>(value: base));
+        styles.append(value: styleEntry(id: roleId(role: role), style: merged.unwrap(), over: over));
+    }
+    for entry in extraStyle(id: "marker", style: p.markerStyle, over: over) { styles.append(value: entry); }
+    for entry in extraStyle(id: "marker.failure", style: p.markerFailureStyle, over: over) { styles.append(value: entry); }
+    for entry in extraStyle(id: "marker.normal", style: p.markerNormalStyle, over: over) { styles.append(value: entry); }
+    for entry in extraStyle(id: "continuation", style: p.continuationStyle, over: over) { styles.append(value: entry); }
+    return {
+        name: theme.name;
+        palette: [];
+        styles: styles;
+        foreground: colorField(color: p.foreground, over: over);
+        background: colorField(color: p.background, over: over);
+        separator: orText(value: p.separator, fallback: " ");
+        marker: orText(value: p.marker, fallback: "❯ ");
+        continuation: orText(value: p.continuation, fallback: "... ");
+        rightModules: [];
+        multiline: false;
+        layout: [];
+        leftStart: orText(value: p.leftStart, fallback: "");
+        leftEnd: orText(value: p.leftEnd, fallback: "");
+        segmentPadding: orText(value: p.segmentPadding, fallback: "");
+        markerStyle: styleRef(id: "marker", style: p.markerStyle);
+        markerFailure: p.markerFailure;
+        markerFailureStyle: styleRef(id: "marker.failure", style: p.markerFailureStyle);
+        markerNormal: p.markerNormal;
+        markerNormalStyle: styleRef(id: "marker.normal", style: p.markerNormalStyle);
+        continuationStyle: styleRef(id: "continuation", style: p.continuationStyle);
+    };
+};
+
+fn profileWire(profile: Profile, themeName: string) -> Record {
+    var mut layout: Option<[WireLayoutNode]> = none<[WireLayoutNode]>();
+    if profile.layout.isSome() {
+        layout = some<[WireLayoutNode]>(value: flattenLayout(layout: profile.layout.unwrap()));
+    }
+    return {
+        name: profile.name;
+        source: "user";
+        enabled: profile.enabled;
+        theme: themeName;
+        layout: layout;
+        marker: profile.marker;
+        multiline: profile.multiline;
+        rightModules: profile.rightModules;
+    };
+};
+
+fn hasTheme(themes: [Theme], name: string) -> bool {
+    for theme in themes {
+        if theme.name == name { return true; }
+    }
+    return false;
+};
+
+fn promptWire(prompt: PromptConfig, shellTheme: Theme, registered: [Theme]) -> Record {
+    var mut active: Theme = shellTheme;
+    if prompt.theme.isSome() { active = prompt.theme.unwrap(); }
+    var mut all: [Theme] = [active];
+    for theme in registered {
+        if !hasTheme(themes: all, name: theme.name) { all.append(value: theme); }
+    }
+    var resolved: ResolvedTheme = resolve(theme: active);
+    var over: Color = resolved.scheme.background;
+    return {
+        settings: prompt.settings;
+        activeTheme: some<string>(value: active.name);
+        profiles: for profile in prompt.profiles { profileWire(profile: profile, themeName: active.name) };
+        activeProfile: prompt.activeProfile;
+        modules: for module in prompt.modules { moduleWire(module: module) };
+        enabled: prompt.enabled;
+        theme: promptThemeWire(theme: resolved, modules: prompt.modules);
+        themes: for theme in all { promptThemeWire(theme: resolve(theme: theme), modules: prompt.modules) };
+        themeOverrides: {};
+    };
+};
+
+fn themeKindWire(theme: Theme) -> Record {
+    return {
+        name: theme.name;
+        description: none<string>();
+        theme: shellThemeWire(theme: resolve(theme: theme));
+        source: none<string>();
+    };
+};
+
+/// Turns a typed configuration into the record the shell reads. Return it from `configuration()`.
+fn compile(config: SparshConfig) -> Record {
+    var mut prompt: Option<Record> = none<Record>();
+    if config.prompt.isSome() {
+        prompt = some<Record>(value: promptWire(prompt: config.prompt.unwrap(), shellTheme: config.theme, registered: config.themes));
+    }
+    return {
+        aliases: config.aliases;
+        abbreviations: config.abbreviations;
+        environment: config.environment;
+        prompt: prompt;
+        history: config.history;
+        completion: config.completion;
+        themes: for theme in config.themes { themeKindWire(theme: theme) };
+        theme: some<Record>(value: shellThemeWire(theme: resolve(theme: config.theme)));
+        keybindings: config.keybindings;
+        pagerKeybindings: config.pagerKeybindings;
+    };
+};

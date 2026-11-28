@@ -1,0 +1,70 @@
+use mod self::role::{Role, roleId};
+
+/// Where prompt modules and text go. Containers hold their children directly.
+export enum Layout {
+    Module(id: string),
+    Text(value: string, style: Option<Role>),
+    /// A module whose place is kept even when it has no output, drawn with `style`.
+    Slot(id: string, style: Option<Role>),
+    Separator(value: string),
+    Spacer(width: int),
+    Fill,
+    Row(children: [Layout]),
+    Column(children: [Layout]),
+    Left(children: [Layout]),
+    Right(children: [Layout]),
+    /// Shows `child` only when the module has output.
+    Conditional(module: string, child: Layout)
+};
+
+export struct WireLayoutNode {
+    kind: string;
+    value: string = "";
+    children: [int] = [];
+    style: string = "";
+};
+
+fn styleId(style: Option<Role>) -> string {
+    if style.isNone() { return ""; }
+    return roleId(role: style.unwrap());
+};
+
+fn node(kind: string, value: string, style: string) -> [WireLayoutNode] {
+    return [WireLayoutNode(kind: kind, value: value, style: style)];
+};
+
+fn container(kind: string, value: string, parts: [[WireLayoutNode]]) -> [WireLayoutNode] {
+    var mut nodes: [WireLayoutNode] = [];
+    var mut roots: [int] = [];
+    for part in parts {
+        if part.length() == 0 { continue; }
+        var offset: int = nodes.length();
+        for item in part {
+            var mut children: [int] = [];
+            for child in item.children {
+                children.append(value: child + offset);
+            }
+            nodes.append(value: WireLayoutNode(kind: item.kind, value: item.value, children: children, style: item.style));
+        }
+        roots.append(value: nodes.length() - 1);
+    }
+    nodes.append(value: WireLayoutNode(kind: kind, value: value, children: roots));
+    return nodes;
+};
+
+/// The shell's flat, post-order layout list for `layout`.
+fn flattenLayout(layout: Layout) -> [WireLayoutNode] {
+    return match layout {
+        Layout::Module(id) => node(kind: "module", value: id, style: ""),
+        Layout::Text(value, style) => node(kind: "text", value: value, style: styleId(style: style)),
+        Layout::Slot(id, style) => node(kind: "slot", value: id, style: styleId(style: style)),
+        Layout::Separator(value) => node(kind: "separator", value: value, style: ""),
+        Layout::Spacer(width) => node(kind: "spacer", value: width.toString(), style: ""),
+        Layout::Fill => node(kind: "fill", value: "", style: ""),
+        Layout::Row(children) => container(kind: "row", value: "", parts: for child in children { flattenLayout(layout: child) }),
+        Layout::Column(children) => container(kind: "column", value: "", parts: for child in children { flattenLayout(layout: child) }),
+        Layout::Left(children) => container(kind: "left", value: "", parts: for child in children { flattenLayout(layout: child) }),
+        Layout::Right(children) => container(kind: "right", value: "", parts: for child in children { flattenLayout(layout: child) }),
+        Layout::Conditional(module, child) => container(kind: "conditional", value: module, parts: [flattenLayout(layout: child)]),
+    };
+};

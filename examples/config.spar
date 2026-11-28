@@ -1,71 +1,21 @@
-// Copy as ~/.sparsh/src/config.spar and place sparsh-types.spar beside it.
-import type {
-    SparshAlias,
-    SparshEnvironmentVariable,
-    SparshPrompt,
-    SparshHistory,
-    SparshCompletion,
-    SparshKeybinding,
-    SparshPagerKeybinding,
-    SparshConfig
-} from "./sparsh-types";
+// Copy config.spar, sparsh_types.spar, and theme.spar together into ~/.sparsh/src/.
+use mod self::sparsh_types::{SparshAlias, SparshAbbreviation, SparshEnvironmentVariable, SparshPromptPath, SparshPromptGit, SparshPromptTime, SparshPromptSlot, SparshPromptThreshold, SparshPromptThresholds, SparshPromptRight, SparshPromptSettings, SparshPrompt, SparshHistory, SparshCompletion, SparshKeybinding, SparshPagerKeybinding, SparshConfig};
+use mod theme::{ shellTheme };
 
-struct Config: SparshConfig {
-    aliases = [
-        { name: "gs"; command: ["git", "status"]; },
-        { name: "ll"; command: ["eza", "-la", "--icons", "--git"]; }
-    ];
-    environment = [
-        { name: "EDITOR"; value: "nvim"; },
-        {
-            name: "PATH";
-            prepend: [
-                "/opt/android-sdk/platform-tools",
-                "$HOME/DevTools/flutter/bin",
-                "$HOME/.cargo/bin",
-                "$HOME/.local/bin"
-            ];
-            append: ["$HOME/.pub-cache/bin"];
-        }
-    ];
-    prompt = {
-        showStatus: true;
-        path: { enabled: true; };
-        git: { enabled: true; showBranch: true; showAheadBehind: true; };
-        right: {
-            // status (✕ code) is always first and is not configurable.
-            slot1: { text: "{duration}"; color: "yellow"; };
-            // Nerd Font glyphs are pasted straight into the text.
-            slot2: { text: " {cpu}%   {ram}%"; color: "cyan"; };
-            slot3: { text: " {date:%a %d %b}   {time:%I:%M %p}"; };
-            separator: "  ";
-            thresholds: {
-                cpu: { warn: 70; critical: 90; };
-                battery: { warn: 30; critical: 15; };
-            };
-        };
-    };
-    history = { maxEntries: 10000; dedupeConsecutive: true; };
-    completion = { enabled: true; };
-    keybindings: List<SparshKeybinding> = [
-        // Defaults are retained unless the same chord is listed here.
-        // Alt+Shift+Enter inserts a literal newline without submitting.
-        // Bind `insertNewline` to another chord if your terminal cannot distinguish it.
-        { key: "ctrl+r"; action: "historySearch"; },
-        { key: "alt+e"; action: "openEditor"; },
-        // Opens the pager over the last table (same as typing `view`).
-        { key: "alt+v"; action: "pager"; }
-    ];
-    // Pager keys are added to the built-in set (j/k, space/b, g/G, /, q, ...).
-    pagerKeybindings: List<SparshPagerKeybinding> = [
-        { key: "ctrl+n"; action: "lineDown"; },
-        { key: "ctrl+p"; action: "lineUp"; }
-    ];
-};
+var configuration: SparshConfig = SparshConfig(
+    aliases: [SparshAlias(name: "gs", command: ["git", "status"]), SparshAlias(name: "ll", command: ["eza", "-la", "--icons", "--git"])],
+    abbreviations: [SparshAbbreviation(name: "gco", expansion: "git checkout")],
+    environment: [SparshEnvironmentVariable(name: "EDITOR", value: some(value: "nvim")), SparshEnvironmentVariable(name: "PATH", prepend: some(value: ["/opt/android-sdk/platform-tools", "$HOME/DevTools/flutter/bin", "$HOME/.cargo/bin", "$HOME/.local/bin"]), append: some(value: ["$HOME/.pub-cache/bin"]))],
+    prompt: some(value: SparshPrompt(settings: SparshPromptSettings(showStatus: some(value: true), path: some(value: SparshPromptPath(enabled: some(value: true))), git: some(value: SparshPromptGit(enabled: some(value: true), showBranch: some(value: true), showAheadBehind: some(value: true))), right: some(value: SparshPromptRight(slot1: some(value: SparshPromptSlot(text: "{duration}", color: some(value: "yellow"))), slot2: some(value: SparshPromptSlot(text: " {cpu}%   {ram}%", color: some(value: "cyan"))), slot3: some(value: SparshPromptSlot(text: " {date:%a %d %b}   {time:%I:%M %p}")), separator: some(value: "  "), thresholds: some(value: SparshPromptThresholds(cpu: some(value: SparshPromptThreshold(warn: some(value: 70), critical: some(value: 90))), battery: some(value: SparshPromptThreshold(warn: some(value: 30), critical: some(value: 15)))))))))),
+    history: SparshHistory(maxEntries: 10000, dedupeConsecutive: true),
+    completion: SparshCompletion(enabled: true),
+    keybindings: [SparshKeybinding(key: "ctrl+r", action: "historySearch"), SparshKeybinding(key: "alt+e", action: "openEditor"), SparshKeybinding(key: "alt+v", action: "pager")],
+    pagerKeybindings: [SparshPagerKeybinding(key: "ctrl+n", action: "lineDown"), SparshPagerKeybinding(key: "ctrl+p", action: "lineUp")],
+    theme: some(value: shellTheme),
+);
 
-function startup() -> shell {
-    return shell {
-        path append $(npm prefix -g)/bin;
-        nitch;
-    };
+fn startup() -> ShellResult<int, string> {
+    path append $(npm prefix -g)/bin;
+    nitch;
+    return ok(value: 0);
 };

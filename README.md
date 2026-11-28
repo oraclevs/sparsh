@@ -3,8 +3,9 @@
 Sparsh is an interactive Unix shell built on [Spar](https://github.com/oraclevs/spar) — a real typed language for your rc file, functions, and pipelines instead of Bash string-splicing:
 
 ```spar
-function build(profile: str) -> shell {
-    return shell { cargo build --profile "${profile}"; };
+function build(profile: string) -> ShellResult<int, string> {
+    cargo build --profile "${profile}";
+    return ok(value: 0);
 };
 
 build(profile: "release")
@@ -18,6 +19,10 @@ Bare words still run commands like any shell. The difference shows up the moment
 - `sparsh` (this repo) is the interactive shell and persistent Spar session.
 
 Spar never depends on Sparsh. Sparsh uses Spar, `spar-command`, and `spar-process` as libraries — native Spar shell syntax is never silently translated to Bash/Zsh/Fish.
+
+## Beta source installer
+
+The [source installer](install-from-source.sh) checks for Rust, Cargo, Git, and a C compiler, clones the toolchain and [Spar libraries](https://github.com/oraclevs/spar-libraries), then builds and installs the binaries and libraries. See [release instructions](RELEASE.md) for the command and install paths.
 
 ## Build
 
@@ -50,22 +55,23 @@ build()          # Spar function call
 build            # command named "build", never an implicit function call
 ```
 
-A direct Spar expression returning `shell` auto-executes. Assignment stores the
-shell value without executing it:
+A direct Spar call to a function returning `ShellResult<T, E>` runs the
+commands in its body and yields the result:
 
 ```spar
-function build(profile: str) -> shell {
-    return shell { cargo build --profile "${profile}"; };
+function build(profile: string) -> ShellResult<int, string> {
+    cargo build --profile "${profile}";
+    return ok(value: 0);
 };
 
 build(profile: "release")
-var plan: shell = build(profile: "release");
+var result: ShellResult<int, string> = build(profile: "release");
 ```
 
 Spar variables and environment variables remain different namespaces:
 
 ```spar
-var name: str = "OCC";
+var name: string = "OCC";
 echo "${name}";       // Spar expression interpolation
 ```
 
@@ -73,6 +79,44 @@ echo "${name}";       // Spar expression interpolation
 export NAME=OCC
 echo "$NAME"         # shell environment shorthand
 ```
+
+## Mixing commands and Spar
+
+Each statement in a submission is classified on its own, so commands and Spar
+can share a line:
+
+```text
+echo hi; var a: int = 2; a + 1
+```
+
+This runs the command, declares `a` and prints `3`. Commands also run inside
+blocks: `if true { echo yes }` and `for i in [1, 2] { echo n${i} }`.
+
+A variable that shares a name with a command wins. After
+`var ls: List<int> = [1, 2]`, `ls` prints the list. Write `~ ls` to run the
+command. Commands joined with `;`, `&&`, `||` or `|` stay one shell command
+group. `~` followed by a space marks a statement as a shell command anywhere,
+including inside plain Spar functions.
+
+## Command input and redirection
+
+Sparsh accepts backslash-newline continuation, escaped shell arguments, `<`, `>`, `>>`, and here-documents for commands. A here-document is passed to the command on standard input; its body is not parsed as Spar.
+
+```text
+find ~/Pictures -type f \( -iname '*.jpg' -o -iname '*.png' \) | head -n1
+cat <<'END' > sample.txt
+one line
+END
+```
+
+Use a Spar declaration to store a command result:
+
+```spar
+var img: string = $(find ~/Pictures -type f \( -iname '*.jpg' -o -iname '*.png' \) | head -n1);
+echo "${img}";
+```
+
+`IMG=...` on its own is Bash assignment syntax; Sparsh uses `var` for persistent values. Here-document bodies are passed literally, with or without quotes around the marker. An unfinished marker keeps the interactive prompt open for more input.
 
 ## Native Sparsh builtins
 
@@ -84,7 +128,7 @@ alias unalias
 export unset path hash
 type which command builtin
 jobs fg bg wait disown kill
-history
+history stealth
 echo printf read
 umask ulimit
 source . deactivate reload
@@ -117,11 +161,12 @@ interactive session.
 ## Functions in native pipelines
 
 An explicit Spar function call may be a native pipeline stage when it returns
-`shell`:
+`ShellResult<T, E>`:
 
 ```spar
-function readLog(file: str) -> shell {
-    return shell { cat "${file}"; };
+function readLog(file: string) -> ShellResult<int, string> {
+    cat "${file}";
+    return ok(value: 0);
 };
 ```
 
@@ -129,8 +174,41 @@ function readLog(file: str) -> shell {
 readLog(file: "server.log") | grep error | head -n 10
 ```
 
-A non-shell Spar value is rejected as a pipeline stage; Sparsh never silently
-stringifies arbitrary values into commands.
+A function's `println` output also reaches the next pipeline stage. Commands in a
+`ShellResult` function body run as the command stage; neither its return value
+nor its exit status is added to standard output.
+
+For functions that produce pipeline data, return `ShellResult<T, E>`. Bare command
+lines in the body run when the function is called. The value in `ok(value: ...)`
+becomes the pipeline input: strings are sent as text and records are encoded
+as JSON. `err(error: ...)` writes to standard error and stops the pipeline
+with a nonzero status. A `ShellResult` value also supports `Result` methods
+such as `isOk()` and `unwrap()`. Printing inside the function is a side
+effect; it does not supply pipeline input.
+
+```spar
+export struct Data { name: string = "OCC"; age: int = 33; };
+
+fn getProfile() -> ShellResult<Data, string> {
+    echo preparing;
+    return ok(value: Data());
+};
+
+fn missingProfile() -> ShellResult<Data, string> {
+    return err(error: "profile unavailable");
+};
+```
+
+```text
+getProfile() | from json
+_ |> to json
+missingProfile() | cat
+```
+
+A `ShellResult` function is useful when a function runs a command whose output
+should be piped. `from record` is not a codec. Sparsh
+accepts `json`, `jsonl`, `csv`, `tsv`, `lines`, `yaml`,
+`toml`, and `text`.
 
 ## Configuration: `~/.sparsh/src/config.spar`
 
@@ -139,11 +217,11 @@ entry point:
 
 ```text
 ~/.sparsh/
-  spar.package.spar        manifest (name, entry, dependencies)
-  spar.package.lock.spar   generated lockfile
+  SparManifest.spar        manifest (name, entry, dependencies)
+  SparLock.spar   generated lockfile
   src/
     config.spar            loaded automatically
-    sparsh-types.spar
+    sparsh_types.spar
     functions.spar
 ```
 
@@ -171,7 +249,7 @@ pkg remove myTools
 ```
 
 ```spar
-import pkg { dismantler } from "myTools";
+use pkg myTools::{ dismantler };
 ```
 
 Aliases are identifiers (letters, digits, underscores). Requests are
@@ -181,73 +259,20 @@ reloads the running session, so a new dependency can be imported immediately.
 Startup and imports never use the network: they read the lockfile and the
 global package store only. If a locked package is missing, run `pkg install`. Sparsh does not inject a hidden
 configuration type package. Public configuration types are normal Spar source;
-a complete starter model is in `examples/sparsh-types.spar` and is generated by
+a complete starter model is in `examples/sparsh_types.spar` and is generated by
 `../setup-sparsh-config.sh`.
 
-Canonical Spar syntax uses generic list types such as `List<str>`:
+Canonical Spar source uses `string`, `use mod`, and typed configuration values. The complete starter lives in `examples/config.spar`:
 
 ```spar
-import type {
-    SparshAlias,
-    SparshEnvironmentVariable,
-    SparshPrompt,
-    SparshHistory,
-    SparshCompletion,
-    SparshConfig
-} from "./sparsh-types";
+use mod self::sparsh_types::{SparshAlias, SparshConfig};
 
-struct Config: SparshConfig {
-    aliases = [
-        { name: "gs"; command: ["git", "status"]; },
-        { name: "ll"; command: ["eza", "-la", "--icons", "--git"]; }
-    ];
-
-    environment = [
-        { name: "EDITOR"; value: "nvim"; },
-        {
-            name: "PATH";
-            prepend: [
-                "/opt/android-sdk/platform-tools",
-                "$HOME/DevTools/flutter/bin",
-                "$HOME/.cargo/bin",
-                "$HOME/.local/bin"
-            ];
-            append: ["$HOME/.pub-cache/bin"];
-        }
-    ];
-
-    prompt = {
-        showStatus: true;
-        showDuration: true;
-        path: { enabled: true; };
-        git: {
-            enabled: true;
-            showBranch: true;
-            showAheadBehind: true;
-            showStaged: true;
-            showModified: true;
-            showUntracked: true;
-            showConflicts: true;
-        };
-        time: { enabled: true; format: "HH:mm:ss"; };
-    };
-
-    history = { maxEntries: 10000; dedupeConsecutive: true; };
-    completion = { enabled: true; };
-};
-
-function startup() -> shell {
-    return shell {
-        path append $(npm prefix -g)/bin;
-        nitch;
-    };
-};
+var configuration: SparshConfig = SparshConfig(
+    aliases: [SparshAlias(name: "gs", command: ["git", "status"])],
+);
 ```
 
-Spar validates the declared types first. Sparsh then independently validates the
-evaluated `Config` section, including rejecting fields that Sparsh does not
-implement. Editing `sparsh-types.spar` therefore cannot silently enable a fake
-setting.
+Spar checks the declaration, then Sparsh validates the resulting configuration fields. The helper types are in `sparsh_types.spar`.
 
 The rc file is ordinary Spar. Normal functions can live in `functions.spar` and
 be selectively imported. `reload` builds a candidate session/configuration and
@@ -261,17 +286,19 @@ shell plan executes in the same persistent `ShellSession` as commands entered
 later. For example:
 
 ```spar
-function startup() -> shell {
-    return shell {
-        nitch;
-    };
+function startup() -> ShellResult<int, string> {
+    nitch;
+    return ok(value: 0);
 };
 ```
 
 There is intentionally no `startup.commands` config field. Static environment
 configuration belongs in `environment`; imperative or dynamically computed
 startup work belongs in `startup()`. The startup hook is not run for `sparsh -c`, remote commands, or piped
-noninteractive stdin.
+noninteractive stdin. Each new interactive process runs its own hook once.
+Configuration compilation, prompt redraws, theme/profile switching, and `reload`
+do not run it again. Keep required startup work lightweight: long-running
+commands delay the first prompt.
 
 `environment` entries use `value` for fixed variables. `PATH` additionally
 supports `prepend` and `append`, which preserve the inherited PATH, expand
@@ -288,12 +315,12 @@ constrained. Explicit `parentLength`, `maxLastLength`, and `maxWidth` settings
 override that default behavior.
 
 A ready-to-copy starting pair lives at `examples/config.spar` and
-`examples/sparsh-types.spar`:
+`examples/sparsh_types.spar`:
 
 ```sh
 mkdir -p ~/.sparsh/src
 cp examples/config.spar ~/.sparsh/src/
-cp examples/sparsh-types.spar ~/.sparsh/src/
+cp examples/sparsh_types.spar ~/.sparsh/src/
 ```
 
 Launch Sparsh and it migrates that into a proper package (manifest and lockfile) on first run.
@@ -459,11 +486,54 @@ or:
 $HOME/.local/state/sparsh/history
 ```
 
+Use `stealth on` to stop saving submitted lines to Sparsh history. The prompt
+shows `🔒 stealth` while it is active. `stealth status` checks the mode and
+`stealth off` resumes recording. Private commands are not written to a second
+history file. Alt+E is unavailable while stealth is on because its editor
+uses a temporary file. External programs and editors may still write their own files.
+
+Use `history --search TEXT` to find line numbers, `history --delete LINE` to
+remove one entry, `history --delete-matching TEXT` to remove every entry
+containing a string, `history --delete-exact COMMAND` for exact matches, or
+`history --clear` to clear all entries (`history -c` still works). History
+management commands are not saved. The normal history file is owner-readable
+only on Unix. Search results appear in terminal scrollback; deleting a file
+entry cannot erase copies in backups, snapshots, or another running shell.
+
 Completion combines builtins, aliases, cached PATH executables, filesystem
 paths, and identifiers from the persistent Spar session. Filesystem completion
 works in ordinary command arguments (`ls Pro<Tab>`), `cd`, after pipelines, and
 for `~/...` paths. Quoted/spaced directory completion remains open so deeper
 components can continue completing.
+
+### Completion
+
+Completion depends on the command and on the Spar code around the cursor.
+
+- Argument kinds are per command. `cat`, `less` and `head` offer files only.
+  `cd`, `pushd` and `rmdir` offer directories only. `cp`, `mv`, `rm`, `ls` and
+  unknown commands offer both. `echo`, `printf`, `kill`, `which` and `type`
+  offer nothing. Command-specific options come from built-in, user, or cached manual-page specifications. The context restarts after
+  `;`, `&&`, `|`, `~ ` and `{`. `VAR=val cmd` and `/bin/cat` work, and
+  redirections offer files and directories.
+- `use mod file::{ | }` and `use pkg std::fs::{ | }` list the
+  exported names of the target. Private and already-listed names are left out.
+  Results are cached, and a lookup that takes over 500 ms gives an empty list.
+- After `value.` you get the struct fields and methods of the value.
+- In Spar code you get the names in scope: locals, parameters, loop variables,
+  functions, constructors and keywords.
+- While the cursor is inside a call, the signature is shown after the buffer,
+  with the active parameter in bold (`build(profile: string, release: bool =
+  false)`). Tab inside the call offers named parameters with types and
+  defaults. The hint only shows when the cursor is at the end of the buffer
+  (reedline calls the hinter only then); inside a Spar call it replaces the
+  history hint, and it is never inserted.
+- The menu shows a short kind tag and the detail, colored by kind.
+
+Limits: the command table is built in and has no user overrides. `sudo cat`
+and `command cat` use the default kind. Only `.` triggers member completion,
+not `::`. Signature and member lookups use the declarations already committed
+in the session. The menu colors have not been checked in a live terminal yet.
 
 Use `hash -r` after installing a new executable into an already scanned PATH
 directory.
@@ -551,12 +621,23 @@ before selecting Sparsh as a login shell.
 `await` is a shell keyword. Async functions return a promise; put `await` in front of the call to wait for it:
 
 ```
-import pkg { get } from "std/http";
+use pkg std::http::{ get };
 await get(url: "https://pokeapi.co/api/v2/pokemon/ditto")
 _.json()
 ```
 
-The response is shown as a status line and the body: JSON becomes a table or tree, HTML/XML/text is shown as text. `_` holds the response, so `_.status`, `_.body`, `_.contentType` and `_.json()` work. `await` cannot be used inside a declaration; see `spar/docs/async-await.md`.
+The response is shown as a status line and the body: JSON becomes a table or tree, HTML/XML/text is shown as text. `_` holds the response, so `_.status`, `_.body`, `_.contentType` and `_.json()` work.
+
+You can also keep an HTTP response for later prompt lines:
+
+```spar
+use pkg std::http::{ get };
+var res: HttpResponse = await get(url: "https://pokeapi.co/api/v2/pokemon/ditto");
+res.status
+res.json()
+```
+
+Sparsh makes this request once and stores the response data in the session. Other awaited declarations should go inside an async function.
 
 The `std/data` functions (`where`, `map`, `take`, ...) are available at the interactive prompt without an import. Scripts still import them.
 
@@ -577,12 +658,239 @@ sparsh -c 'git status'
 printf 'pwd\n' | sparsh
 sparsh --login
 sparsh --remote-command 'pwd'
+sparsh --safe            # also --no-config, or SPARSH_SAFE=1
 ```
 
-`--help` and `--version` do not initialize a shell session.
+`--help` and `--version` do not initialize a shell session. `--safe` skips all user configuration, packages, the startup hook and prompt callbacks; see [Recovery](#recovery-safe-mode-and-configuration-rollback). A login shell started by `sshd` (`argv[0]` of `-sparsh`) is treated as `--login`.
 
 ## Verification status
 
-The current assembly environment cannot run Rust. Before treating a generated
-patch as verified, run the exact compiler/test/build/PTy checklist in the
-project-root `VERIFY.md` on a machine with the pinned Rust toolchain.
+The source tree can be built and tested with the pinned Rust toolchain. See
+`VERIFY.md` for the full release checklist.
+
+### Native SPA prompt
+
+Sparsh reads `configuration() -> SparshConfig` from `~/.sparsh/src/config.spar`. Put modules, profiles, themes, and prompt settings in its `prompt: SparshPrompt(...)` field. These are values from the public `sparsh` SDK. If the native configuration cannot load, Sparsh uses its built-in prompt.
+
+The [Phase 4 profile example](examples/prompt-profiles-phase4.spar) defines Minimal, Powerline, Developer, Gruvbox, and Modern Minimal profiles. Copy it into your configuration package, import `shellPromptConfig`, and use its result as `SparshConfig(prompt: some(value: shellPromptConfig()))`. The official `sparsh-detectors` package supplies Git, language, directory, status, duration, time, and environment modules. Register its path dependency with `spar add sparshDetectors path:/path/to/sparsh-detectors`.
+
+Use `prompt profile list` to see profiles, `prompt profile current` for the active name, and `prompt profile use NAME` to switch for the current session. `prompt profile save NAME` also stores the choice in `~/.sparsh/.compiled/prompt-profile`. Queries and diagnostics (`prompt profile list`, `prompt theme list`, `prompt module list`, `prompt status`, `prompt doctor`, `prompt module inspect ID`) also work under `sparsh -c` and over `ssh host sparsh -c ...`: JSON lines on stdout without escape codes, problems as diagnostics on stderr, and `|> stages` after them. `preview`, `use`, `enable` and `disable` need a running interactive shell and say so with exit status 2; `prompt` must be the whole command line there (no `;`, `&&`, shell pipes or redirection). A saved choice takes precedence over `activeProfile` in SPA. `prompt profile preview NAME [THEME]` renders the current directory and status without changing the active profile. `reload` reads edited SPA files and rebuilds the prompt. A saved choice still applies after reload when that profile exists.
+
+Use `prompt timings` for module times and cache hits. The [native prompt API](PROMPT_API.md) describes module callbacks, layouts, themes, and limits.
+
+### Abbreviations
+
+Abbreviations change the visible edit buffer on Space or Enter. They do not
+change command resolution like aliases: an alias is replaced when the command runs, an abbreviation is replaced in the editor and history stores the expanded command. For example, run
+`abbr add gco 'git checkout'`, then type `gco `: the editor displays
+`git checkout ` before execution. `abbr list|show NAME|remove NAME|rename OLD NEW`
+and `abbr set NAME EXPANSION` manage definitions. `abbr add --command git co checkout` expands `co` only after `git`. `--anywhere` on `add` or
+`set` also expands outside command positions. Tab expands an exact match at
+once (a second Tab completes normally). Ctrl+Space inserts a literal
+space without expanding. Undo can restore the typed abbreviation. Literal rules are supported; cursor markers and regex rules are not yet available.
+
+Definitions persist as SPA in `~/.sparsh/src/abbreviations.spar`. They may also
+be supplied through `configuration.abbreviations` with `name`,
+`expansion`, and optional `anywhere` or `command` fields. A managed-file definition wins
+when names match. Quoted strings, comments, and noninteractive scripts do not
+expand. `abbr` refuses to rewrite a custom SPA file, so custom expressions
+remain intact.
+
+In SPA, `abbreviations: [abbr(name: "cbr", expansion: "cargo build --release"), abbrAfter(command: "git", name: "co", expansion: "checkout"), abbrAnywhere(name: "L", expansion: "| less")]` uses the SDK builders; `sparshDefaultAbbreviations()` is a starter set.
+
+### Builtin output is data
+
+A builtin that has something to show produces a typed value (table, record, scalar), not drawn text. At a terminal tables and records are drawn with the theme's colors and the terminal width (`NO_COLOR` turns colors off). In scripts and `-c` they are JSON lines or JSON, and piping to an external program (`abbr | cat`) gives plain text. The same value feeds a pipeline:
+
+```text
+jobs |> where(predicate: |job| job.state == "Running")
+prompt profile list |> where(predicate: |p| p.active.asBool()) |> map(transform: |p| p.name.asStr())
+config generations |> take(count: 2)
+help abbr |> to json
+```
+
+Closure parameters can have any name. Fields of an untyped row (`Record`) need `.asBool()`, `.asStr()`, `.asInt()` before a typed use. Sources: `alias`, `abbr`, `config`, `completions doctor|list`, `dirs`, `export`, `hash`, `help [NAME]`, `history`, `jobs`, `ls`/`ll`, `path`, `prompt ...`, `pwd`, `theme`, `type`, `which`, `z --list`. `output::BUILTIN_OUTPUT` in `sparsh-core` lists every builtin with its shape, error style and script behavior, and a test keeps it complete. Problems from `config` and `prompt` are typed diagnostics (`error[config.rollback]: ...` with the command, context and a `help:` line).
+
+### Recovery: safe mode and configuration rollback
+
+Sparsh keeps the three newest validated compiled configurations. `config generations`, `config rollback [ID]`, `config disable|enable`, `config status` and `config doctor` work in every mode. A failed load falls back to the newest other generation that loads, then to built-in defaults; a start that died while loading configuration is bypassed once. A configuration that hangs or crashes while compiling is stopped at a deadline (`SPARSH_CONFIG_TIMEOUT_SECS`, default 20 s; the compile runs in a worker process that is killed) and is not retried until its sources change or you run `reload`. A rollback stays in effect for later starts; `config status` shows `pinned (rolled back)` and whether the source has changed since the active generation. Compiled generations stay valid across a reinstall of the same Spar runtime and are refused, never decoded, when the runtime differs. Rollback changes only the compiled generation, never your `.spar` files; `reload` recompiles the source. Details, the trust model (native code is not sandboxed) and the SSH checklist are in [SPARSH_V1_RECOVERY_DESIGN.md](SPARSH_V1_RECOVERY_DESIGN.md). Before making Sparsh a login shell, keep an independent way in and test `ssh -t host sparsh --safe`.
+
+### Command completion and interactive history
+
+Tab opens the completion menu; Shift+Tab moves backward, arrows select, Enter
+inserts, and Escape cancels. Bundled command specifications cover common tools.
+Write native SPA completion records in `~/.sparsh/src/completions.spar`. These take
+priority over bundled specifications and generated manual-page completions.
+The file can use SPA imports and variables. For example:
+
+```spar
+var flag: string = "--region";
+var completions: Record = {
+    mytool: {
+        options: [{ name: flag; description: "Deployment region"; takes_value: true; values: ["east", "west"]; }];
+        subcommands: [{ name: "deploy"; description: "Deploy the project"; }];
+    };
+    "mytool.deploy": { options: [{ name: "--dry-run"; }]; };
+};
+var sparOutput: Record = { completions: completions; };
+```
+
+The command name is the record key; use `command.subcommand` for nested flags.
+Changes are picked up automatically. `completions update` validates the SPA
+source and reports errors. Existing JSON specifications can still go in
+`$XDG_CONFIG_HOME/sparsh/completions/COMMAND.json` with `options` and
+`subcommands` arrays. Each option has a `name` and optional `description`,
+`takes_value`, and `values`. For example:
+
+```json
+{"options":[{"name":"--color","description":"Color output","takes_value":true,"values":["auto","always","never"]}],"subcommands":[{"name":"build"}]}
+```
+
+Run `completions update` inside Sparsh to regenerate every installed command's
+completion specification after installing binaries. Run `completions update docker`
+to refresh just Docker. Specifications live in
+`~/.sparsh/.compiled/completions/COMMAND.json`. The same update publishes
+manual pages for `spar`, `sparsh`, and `spar-ls` in
+`~/.sparsh/.compiled/man/man1/`. Sparsh adds that manual directory to
+`MANPATH` in interactive sessions, so `man sparsh` works there.
+`completions rebuild` repeats the scan. Companion pages such as `docker-run` supply
+subcommands and their flags. `list`, `inspect COMMAND`, and `clear-cache` manage
+the cache. A command without an installed manual may need a JSON specification.
+
+#### Typed arguments
+
+A specification can say what a value is, so the right candidates appear and unrelated ones do not.
+`adb -s <Tab>` lists device serials, never local files; `adb push` offers local files first and
+remote roots second; `git checkout <Tab>` lists branches, tags and remotes; `git remote show <Tab>`
+lists remotes; `ssh <Tab>` lists hosts from `~/.ssh/config` and `known_hosts`;
+`systemctl status <Tab>` lists units; `journalctl -p <Tab>` lists priorities; `cd` lists directories.
+Where nothing is known about a position, Sparsh falls back to files, and says so in
+`completions debug`.
+
+Where specifications come from, highest priority first:
+
+1. Your `~/.sparsh/src/completions.spar` (below).
+2. Typed knowledge bundled with Sparsh (adb, git refs and remotes, ssh, systemctl, journalctl, rustup,
+   and every Sparsh builtin, which is read from its own `help` page so the two cannot drift).
+3. The manual-page cache from `completions update`. Subcommands are taken only from command
+   definition lines, never from running text; an option is typed only from an unambiguous placeholder
+   (`FILE`, `DIR`, `COMMAND`, `N`, `{a,b,c}`); anything else stays untyped.
+4. `--help` output, learned by `completions update` for tools without a manual page (rustup, spar,
+   sparsh).
+5. The generic file fallback.
+
+Bundled and cached information are merged, so typed positionals add to, not replace, the manual's flags.
+
+#### Writing completions in SPA
+
+With the SDK package (`use pkg sparsh::{...}`) describe a command with typed constructors:
+
+```spar
+fn targets(context: SparshCompletionContext) -> List<SparshCandidate> {
+    return [
+        SparshCandidate(text: "${context.command}-alpha", description: "built from ${context.cwd}"),
+        SparshCandidate(text: "${context.command}-beta", category: SparshCandidateKind::Branch),
+    ];
+};
+
+var completions: Record = {
+    mytool: SparshCommandCompletion(
+        options: [
+            SparshCompletionOption(name: "--target", takesValue: true,
+                kind: SparshValueKind::Callback, callback: SparshCallback(name: "targets")),
+            SparshCompletionOption(name: "--mode", takesValue: true, choices: ["fast", "safe"]),
+        ],
+        subcommands: [SparshSubcommand(name: "deploy", description: "Ship it")],
+        positionals: [SparshCompletionArgument(kind: SparshValueKind::Files, extensions: [".zip"])],
+    );
+};
+var sparOutput: Record = { completions: completions; };
+```
+
+`SparshValueKind` is `Unknown` (the generic fallback applies), `Nothing` (offer nothing), `Files`
+(optionally only some extensions; directories stay for navigation), `Directory`, `Executable`,
+`RemotePath` (never local files), `Command` or `Callback`.
+
+* **Callback** runs the named function from `completions.spar` and receives a
+  `SparshCompletionContext`: `input`, `cursor`, `command`, `subcommand`, `option` (the option whose value
+  is being completed), `position` (index of the positional argument), `token`, `prefix`, `cwd`, `home`
+  and `words`. It returns `List<SparshCandidate>` (`text`, `label`, `description`, `category`,
+  optional `replaceStart` and `replaceEnd`). The shell still filters and ranks what comes back. Environment
+  variables are not passed in.
+* The function runs in a separate `sparsh --completion-worker` process that is started on the first
+  callback and reused afterwards (about 100 ms the first time, about 1 ms after). Each callback has
+  `timeoutMs` (default 800), `cacheSeconds` (default 2) and `limit` (default 200). A callback that
+  does not return is killed at its deadline and the next request starts a fresh worker. After a
+  failure the function is paused for 2 s, then 4, 8… up to 32 s, and the reason is kept for
+  `completions debug`. Editing `completions.spar` restarts the worker on the next Tab. The worker is an
+  ordinary child process with your privileges: it is isolated so it cannot hang the shell, it is not a
+  sandbox.
+* **Command** providers run a program (one second deadline, at most 500 lines and 256 KiB, current
+  directory, three second cache) and use the first word of each output line after `commandSkip`
+  lines. Neither kind runs while you only type: the inline hint reads caches and never starts a
+  process.
+
+Changes to `completions.spar` are picked up automatically. `completions update` validates the file.
+
+#### Matching
+
+`completion.matchMode` in `config.spar` picks how typed text meets candidates:
+
+| Mode | Matches |
+|---|---|
+| `Exact` | the whole candidate equals the text |
+| `Prefix` | the candidate starts with the text |
+| `Fuzzy` | the text's characters appear in order, anywhere |
+| `Smart` (default) | ranked: exact, prefix, case-insensitive prefix, word start (`switchWorker` for `wo`), substring, fuzzy; a single character matches prefixes only |
+
+```spar
+completion: SparshCompletion = SparshCompletion(matchMode: SparshMatchMode::Smart);
+```
+
+Candidates are filtered by argument validity first (a directory-only position never sees files), then
+matched and ranked. Ranking 10,000 candidates takes a few milliseconds.
+
+**History in Smart ranking.** For commands and subcommands, words you have used after the same
+typed words rank first inside their match tier: `git ch` offers the one you use more often and more
+recently first. The score is capped at 600 against a gap of 100,000 between tiers, so history never
+outranks a better match. It is computed from the shell's own history store at the time of the Tab, from
+the last 2,000 entries, and only for plain words that directly follow the typed words (never for the
+value of an option, a quoted string or a path). Nothing is persisted: there is no separate index, so
+anything in stealth mode, deleted from history or cleared is not used. `history --delete-matching`
+takes effect at the next prompt.
+
+#### Inline suggestions
+
+The dim text after the cursor is the most recent history entry that starts with what you typed. When
+history has none, it is the rest of the single best completion. Right arrow or End accepts it. Stealth
+mode suppresses history suggestions as before. Inside a Spar call the hint is the function signature.
+
+#### Why did Tab do that?
+
+```text
+completions doctor
+completions debug "adb -s "
+```
+
+`doctor` reports the running binary and whether it is the one installed on `PATH` (a shell opened
+before an upgrade keeps running the old program until you start a new one), the match mode, the
+specification cache and the state of your `completions.spar` and its callbacks. `debug INPUT [CURSOR]`
+shows the command, subcommand, argument index, expected value type, the specification and its source,
+the provider and its status, whether files were allowed, candidate counts before and after matching,
+and the time. It runs the same read-only providers a Tab would, nothing else. `completion` is an alias
+of `completions`.
+
+#### Prompt module timeouts and backoff
+
+A prompt module that fails or exceeds its `deadlineMs` is skipped for 2 s, then 4, 8, … up to 64 s,
+per module and per project (repository, project or directory). One success resets it; it is a pause,
+never a permanent disable. Re-enabling a module with `prompt module enable` clears it. Another project
+is unaffected. Set `SPARSH_PROMPT_PROFILE=1` to print the per-phase timings (`pre_read`, `engine`,
+`submit`) to stderr. `tests/tty/bench_latency.py` turns them into median and p95 tables. Prompt
+refreshes stay synchronous: the pinned Reedline 0.49 has no way to repaint the prompt from another
+thread (`repaint_signal` arrived in 0.50), and the measured prompt build is a few milliseconds.
+
+Ctrl+R opens Sparsh’s bordered, searchable history menu. Type to filter, use Up/Down to select,
+and press Enter to insert a command for editing without executing it. Escape
+restores the original buffer and cursor. History uses the existing store;
+`stealth on` continues to suppress new history entries and suggestions.

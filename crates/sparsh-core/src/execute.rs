@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -12,6 +13,8 @@ use crate::services::ShellServices;
 use crate::session::{CommandDiagnostic, SessionMode, ShellError, ShellResult};
 
 enum PreparedCommand {
+    CapturedOutput(crate::function_pipeline::FunctionOutput),
+    Decoder(String),
     Builtin {
         name: String,
         plan: CommandPlan,
@@ -31,7 +34,78 @@ pub(crate) fn execute_plan(
     last_status: i32,
     mode: SessionMode,
 ) -> Result<ShellResult, ShellError> {
+    execute_plan_with_input(plan, registry, services, last_status, mode, None)
+}
+
+pub(crate) fn execute_plan_with_input(
+    plan: &ShellPlan,
+    registry: &BuiltinRegistry,
+    services: &mut ShellServices,
+    last_status: i32,
+    mode: SessionMode,
+    input: Option<Vec<u8>>,
+) -> Result<ShellResult, ShellError> {
+    execute_plan_with_captured(
+        plan,
+        registry,
+        services,
+        last_status,
+        mode,
+        input,
+        Vec::new(),
+    )
+}
+
+pub(crate) fn execute_plan_with_captured(
+    plan: &ShellPlan,
+    registry: &BuiltinRegistry,
+    services: &mut ShellServices,
+    last_status: i32,
+    mode: SessionMode,
+    input: Option<Vec<u8>>,
+    captured_outputs: Vec<crate::function_pipeline::FunctionOutput>,
+) -> Result<ShellResult, ShellError> {
+    let (result, rest) = execute_plan_resumable(
+        plan,
+        registry,
+        services,
+        last_status,
+        true,
+        mode,
+        input,
+        captured_outputs,
+    )?;
+    match rest {
+        // Callers that cannot apply the request in the middle of a list must not lose the rest silently.
+        Some(rest) => Err(ShellError::Process {
+            message: format!(
+                "{} command(s) after this configuration change were not run; run it as its own command",
+                rest.steps.len()
+            ),
+            status: 2,
+        }),
+        None => Ok(result),
+    }
+}
+
+/// Runs `plan` until a command asks the session to change itself (`reload`, `source`, `theme`,
+/// `exec`). Those need the session, so the executor stops there and returns the steps that
+/// follow; the session applies the request and runs them. `initial_success` is the status the
+/// first step's `&&`/`||` join sees.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_plan_resumable(
+    plan: &ShellPlan,
+    registry: &BuiltinRegistry,
+    services: &mut ShellServices,
+    last_status: i32,
+    initial_success: bool,
+    mode: SessionMode,
+    input: Option<Vec<u8>>,
+    captured_outputs: Vec<crate::function_pipeline::FunctionOutput>,
+) -> Result<(ShellResult, Option<ShellPlan>), ShellError> {
     let mut executor = SparshExecutor {
+        captured_outputs: captured_outputs.into(),
+        pending_stdin: input,
         registry,
         services,
         last_status,
@@ -41,46 +115,101 @@ pub(crate) fn execute_plan(
         requested_reload_config: false,
         requested_exec: None,
         requested_source: None,
+        requested_theme: None,
         last_result: None,
+        deferred_error: None,
     };
-    let outcome = spar_process::run_plan(plan, &mut executor)?;
+    let mut outcome = spar_process::PlanOutcome {
+        success: initial_success,
+        exit_code: if initial_success { 0 } else { last_status },
+    };
+    let mut rest = None;
+    for (index, (join, step)) in plan.steps.iter().enumerate() {
+        let should_run = match join {
+            spar_command::Join::Always => true,
+            spar_command::Join::OnSuccess => outcome.success,
+            spar_command::Join::OnFailure => !outcome.success,
+        };
+        if !should_run {
+            continue;
+        }
+        let status = match step {
+            spar_command::Step::Command(command) => {
+                spar_process::StepExecutor::run_command(&mut executor, command)?
+            }
+            spar_command::Step::Pipeline(pipeline) => {
+                spar_process::StepExecutor::run_pipeline(&mut executor, pipeline)?
+            }
+        };
+        outcome = spar_process::PlanOutcome {
+            success: status.success,
+            exit_code: status.code.unwrap_or(if status.success { 0 } else { 1 }),
+        };
+        if spar_process::StepExecutor::should_stop(&executor) {
+            if index + 1 < plan.steps.len() {
+                rest = Some(ShellPlan {
+                    steps: plan.steps[index + 1..].to_vec(),
+                });
+            }
+            break;
+        }
+    }
+    if let Some(error) = executor.deferred_error.take() {
+        return Err(ShellError::Builtin(error));
+    }
     if let Some(status) = executor.requested_exit {
-        return Ok(ShellResult::Exit(status));
+        // `echo a; exit` must still print `a`.
+        executor.flush_previous_builtin_output();
+        return Ok((ShellResult::Exit(status), None));
     }
     if let Some(mode) = executor.requested_editor_mode {
-        return Ok(ShellResult::EditorMode(mode));
+        return Ok((ShellResult::EditorMode(mode), rest));
     }
     if executor.requested_reload_config {
-        return Ok(match executor.last_result {
+        let result = match executor.last_result {
             Some(ShellResult::Builtin(output))
                 if !output.stdout.is_empty() || !output.stderr.is_empty() =>
             {
                 ShellResult::ReloadConfigWith(output)
             }
             _ => ShellResult::ReloadConfig,
-        });
+        };
+        return Ok((result, rest));
     }
-    if let Some((words, template)) = executor.requested_exec {
-        return Ok(ShellResult::ExecRequest {
-            words,
-            template: Box::new(template),
-        });
+    if let Some((words, template)) = executor.requested_exec.take() {
+        // A successful exec never returns, so earlier output must be written first.
+        executor.flush_previous_builtin_output();
+        return Ok((
+            ShellResult::ExecRequest {
+                words,
+                template: Box::new(template),
+            },
+            rest,
+        ));
     }
     if let Some(request) = executor.requested_source {
-        return Ok(ShellResult::SourceRequest(request));
+        return Ok((ShellResult::SourceRequest(request), rest));
     }
-    Ok(executor.last_result.unwrap_or({
-        ShellResult::Process(spar::ShellPlanOutcome {
-            success: outcome.success,
-            exit_code: outcome.exit_code,
-            signal: None,
-            pid: 0,
-            pipeline: Vec::new(),
-        })
-    }))
+    if let Some(args) = executor.requested_theme {
+        return Ok((ShellResult::ThemeRequest(args), rest));
+    }
+    Ok((
+        executor.last_result.unwrap_or({
+            ShellResult::Process(spar::ShellPlanOutcome {
+                success: outcome.success,
+                exit_code: outcome.exit_code,
+                signal: None,
+                pid: 0,
+                pipeline: Vec::new(),
+            })
+        }),
+        None,
+    ))
 }
 
 struct SparshExecutor<'a> {
+    captured_outputs: VecDeque<crate::function_pipeline::FunctionOutput>,
+    pending_stdin: Option<Vec<u8>>,
     registry: &'a BuiltinRegistry,
     services: &'a mut ShellServices,
     last_status: i32,
@@ -90,7 +219,31 @@ struct SparshExecutor<'a> {
     requested_reload_config: bool,
     requested_exec: Option<(Vec<String>, CommandPlan)>,
     requested_source: Option<crate::builtin::SourceRequest>,
+    requested_theme: Option<Vec<String>>,
     last_result: Option<ShellResult>,
+    /// A builtin failed but later steps of the chain (`||`, `;`) may still
+    /// run. Reported before the next command, or returned if none follows.
+    deferred_error: Option<crate::builtin::BuiltinError>,
+}
+
+impl SparshExecutor<'_> {
+    fn report_deferred_error(&mut self) {
+        if let Some(error) = self.deferred_error.take() {
+            self.flush_previous_builtin_output();
+            let _ = writeln!(io::stderr(), "error: {}", error.message);
+        }
+    }
+
+    /// A non-builtin command is about to run (or write to the terminal), so
+    /// anything an earlier builtin in the chain produced must reach the
+    /// terminal first to keep output in command order.
+    fn flush_previous_builtin_output(&mut self) {
+        if let Some(ShellResult::Builtin(previous)) = self.last_result.take() {
+            let _ = io::stdout().write_all(&previous.stdout);
+            let _ = io::stdout().flush();
+            let _ = io::stderr().write_all(&previous.stderr);
+        }
+    }
 }
 
 impl spar_process::StepExecutor for SparshExecutor<'_> {
@@ -100,6 +253,7 @@ impl spar_process::StepExecutor for SparshExecutor<'_> {
         &mut self,
         command: &CommandPlan,
     ) -> Result<spar_process::ExitStatus, Self::Error> {
+        self.report_deferred_error();
         let command_text = render_command_for_job(command);
         match prepare_command(
             command,
@@ -108,12 +262,24 @@ impl spar_process::StepExecutor for SparshExecutor<'_> {
             self.services,
         )? {
             PreparedCommand::Builtin { name, plan } => self.run_builtin(&name, &plan),
-            PreparedCommand::SparScript(plan) => self.run_spar_script(&plan),
-            PreparedCommand::External(plan) => self.run_external(&plan, command_text),
+            PreparedCommand::SparScript(plan) => {
+                self.flush_previous_builtin_output();
+                self.run_spar_script(&plan)
+            }
+            PreparedCommand::External(plan) => {
+                self.flush_previous_builtin_output();
+                self.run_external(&plan, command_text)
+            }
+            PreparedCommand::CapturedOutput(_) | PreparedCommand::Decoder(_) => {
+                unreachable!("virtual pipeline stage cannot run alone")
+            }
             PreparedCommand::Missing {
                 program,
                 suggestions,
-            } => self.run_missing(program, suggestions),
+            } => {
+                self.flush_previous_builtin_output();
+                self.run_missing(program, suggestions)
+            }
         }
     }
 
@@ -121,8 +287,27 @@ impl spar_process::StepExecutor for SparshExecutor<'_> {
         &mut self,
         pipeline: &PipelinePlan,
     ) -> Result<spar_process::ExitStatus, Self::Error> {
+        self.report_deferred_error();
+        self.flush_previous_builtin_output();
         let mut prepared = Vec::with_capacity(pipeline.commands.len());
         for command in &pipeline.commands {
+            if command.program == crate::function_pipeline::CAPTURED_OUTPUT_PROGRAM {
+                let bytes =
+                    self.captured_outputs
+                        .pop_front()
+                        .ok_or_else(|| ShellError::Process {
+                            message: "function pipeline output is unavailable".into(),
+                            status: 2,
+                        })?;
+                prepared.push(PreparedCommand::CapturedOutput(bytes));
+                continue;
+            }
+            if command.program == crate::function_pipeline::DECODER_PROGRAM {
+                prepared.push(PreparedCommand::Decoder(
+                    command.args.first().cloned().unwrap_or_default(),
+                ));
+                continue;
+            }
             prepared.push(prepare_command(
                 command,
                 ResolutionMode::Normal,
@@ -149,13 +334,27 @@ impl spar_process::StepExecutor for SparshExecutor<'_> {
                 .last()
                 .is_some_and(|command| command.background)
             {
+                if self.pending_stdin.is_some() {
+                    return Err(ShellError::Process {
+                        message: "background here-documents are not supported".into(),
+                        status: 2,
+                    });
+                }
                 return self.run_background_pipeline(&pipeline, command_text);
             }
-            if self.mode == SessionMode::InteractiveTty && spar_process::stdin_is_tty() {
+            if self.pending_stdin.is_none()
+                && self.mode == SessionMode::InteractiveTty
+                && spar_process::stdin_is_tty()
+            {
                 return self.run_foreground_pipeline(&pipeline, command_text);
             }
             let options = execution_options(self.services);
-            let output = spar_process::run_pipeline(&pipeline, &options).map_err(process_error)?;
+            let output = spar_process::run_pipeline_with_input(
+                &pipeline,
+                &options,
+                self.pending_stdin.take(),
+            )
+            .map_err(process_error)?;
             let outcome = shell_outcome_from_pipeline(&output);
             self.last_status = outcome.exit_code;
             self.last_result = Some(ShellResult::Process(outcome));
@@ -180,6 +379,7 @@ impl spar_process::StepExecutor for SparshExecutor<'_> {
         self.requested_exit.is_some()
             || self.requested_exec.is_some()
             || self.requested_source.is_some()
+            || self.requested_theme.is_some()
             || self.requested_reload_config
     }
 }
@@ -210,12 +410,81 @@ impl SparshExecutor<'_> {
         stages: Vec<PreparedCommand>,
     ) -> Result<spar_process::ExitStatus, ShellError> {
         let mut statuses = Vec::new();
-        let mut input = None;
+        let mut input = self.pending_stdin.take();
         let mut index = 0usize;
         let mut final_in_process = None;
 
         while index < stages.len() {
             match &stages[index] {
+                PreparedCommand::CapturedOutput(captured) => {
+                    let mut bytes = input.take().unwrap_or_default();
+                    bytes.extend_from_slice(&captured.stdout);
+                    if !captured.stderr.is_empty() {
+                        io::stderr()
+                            .lock()
+                            .write_all(&captured.stderr)
+                            .map_err(process_error)?;
+                    }
+                    statuses.push(spar_process::ExitStatus {
+                        success: captured.status == 0,
+                        code: Some(captured.status),
+                    });
+                    if captured.status != 0 {
+                        self.last_status = captured.status;
+                        self.last_result = Some(ShellResult::CommandStatus {
+                            status: captured.status,
+                            diagnostic: None,
+                        });
+                        return Ok(spar_process::ExitStatus {
+                            success: false,
+                            code: Some(captured.status),
+                        });
+                    }
+                    if index + 1 == stages.len() {
+                        final_in_process = Some(crate::builtin::BuiltinOutput {
+                            status: captured.status,
+                            stdout: bytes,
+                            stderr: Vec::new(),
+                        });
+                    } else {
+                        input = Some(bytes);
+                    }
+                    index += 1;
+                }
+                PreparedCommand::Decoder(format) => {
+                    if index + 1 != stages.len() {
+                        return Err(ShellError::Process {
+                            message: "from FORMAT must end a function pipeline".into(),
+                            status: 2,
+                        });
+                    }
+                    let bytes = input.take().unwrap_or_default();
+                    let values = spar::StructuredFormatRegistry::builtin()
+                        .decode_bytes(format, &bytes)
+                        .map_err(|error| ShellError::Process {
+                            message: format!("cannot decode {format}: {error}; use a supported format such as json, jsonl, csv, or lines"),
+                            status: 2,
+                        })?;
+                    let value = if values.len() == 1 {
+                        values.into_iter().next().unwrap()
+                    } else {
+                        spar::Value::List(spar::Shared::from(values))
+                    };
+                    statuses.push(spar_process::ExitStatus {
+                        success: true,
+                        code: Some(0),
+                    });
+                    let status = aggregate_pipeline_status(&statuses);
+                    self.last_status = status.code.unwrap_or(0);
+                    self.last_result =
+                        Some(ShellResult::Structured(spar::InteractiveRuntimeValue {
+                            value,
+                            stream_preview: false,
+                            truncated: false,
+                            presentation: spar::InteractivePresentation::Pipeline,
+                        }));
+                    return Ok(status);
+                }
                 PreparedCommand::Builtin { name, plan } => {
                     let mut output = run_isolated_builtin_stage(
                         self.registry,
@@ -345,7 +614,8 @@ impl SparshExecutor<'_> {
                 status: 2,
             });
         }
-        let mut output = run_spar_script_stage(self.services, plan, None, true)?;
+        let mut output =
+            run_spar_script_stage(self.services, plan, self.pending_stdin.take(), true)?;
         if !output.stdout.is_empty() {
             io::stdout()
                 .lock()
@@ -375,13 +645,33 @@ impl SparshExecutor<'_> {
         command_text: String,
     ) -> Result<spar_process::ExitStatus, ShellError> {
         if plan.background {
+            if self.pending_stdin.is_some() {
+                return Err(ShellError::Process {
+                    message: "background here-documents are not supported".into(),
+                    status: 2,
+                });
+            }
             return self.run_background_command(plan, command_text);
         }
-        if self.mode == SessionMode::InteractiveTty && spar_process::stdin_is_tty() {
+        if self.pending_stdin.is_none()
+            && self.mode == SessionMode::InteractiveTty
+            && spar_process::stdin_is_tty()
+        {
             return self.run_foreground_command(plan, command_text);
         }
         let options = execution_options(self.services);
-        let output = spar_process::run_command(plan, &options).map_err(process_error)?;
+        let output = if self.pending_stdin.is_some() {
+            spar_process::run_pipeline_with_input(
+                &PipelinePlan {
+                    commands: vec![plan.clone()],
+                },
+                &options,
+                self.pending_stdin.take(),
+            )
+        } else {
+            spar_process::run_command(plan, &options)
+        }
+        .map_err(process_error)?;
         let outcome = shell_outcome_from_command(&output);
         self.last_status = outcome.exit_code;
         self.last_result = Some(ShellResult::Process(outcome));
@@ -488,7 +778,14 @@ impl SparshExecutor<'_> {
         // A failed open therefore cannot leave cd/export/alias half-applied.
         let cwd = self.services.directories.current().to_path_buf();
         let mut streams = BuiltinStreams::prepare(plan, &cwd).map_err(redirection_error)?;
-        let (stdin, stdin_available) = read_builtin_stdin(plan, &cwd).map_err(redirection_error)?;
+        let (mut stdin, mut stdin_available) =
+            read_builtin_stdin(plan, &cwd).map_err(redirection_error)?;
+        if !stdin_available {
+            if let Some(bytes) = self.pending_stdin.take() {
+                stdin = bytes;
+                stdin_available = true;
+            }
+        }
         let login_shell = self.services.login_shell;
         let mut context = BuiltinContext {
             services: self.services,
@@ -498,22 +795,43 @@ impl SparshExecutor<'_> {
             requested_reload_config: false,
             requested_exec: None,
             requested_source: None,
+            requested_theme: None,
             stdin,
             stdin_available,
             login_shell,
             resolution_mode: ResolutionMode::Normal,
             session_mode: self.mode,
         };
-        let output = self
-            .registry
-            .execute(name, &plan.args, &mut context)
-            .map_err(ShellError::Builtin)?;
-        let visible = streams.route(output).map_err(process_error)?;
+        let output = match self.registry.execute(name, &plan.args, &mut context) {
+            Ok(output) => output,
+            Err(error) => {
+                // Not fatal for the chain: `cd missing || echo recovered`.
+                self.last_status = error.status;
+                let status = spar_process::ExitStatus {
+                    success: false,
+                    code: Some(error.status),
+                };
+                self.deferred_error = Some(error);
+                return Ok(status);
+            }
+        };
+        let mut visible = streams.route(output).map_err(process_error)?;
+        // An earlier builtin in the same chain already ran; keep its output
+        // in front of this one instead of letting `last_result` drop it.
+        if let Some(ShellResult::Builtin(previous)) = self.last_result.take() {
+            let mut stdout = previous.stdout;
+            stdout.extend_from_slice(&visible.stdout);
+            let mut stderr = previous.stderr;
+            stderr.extend_from_slice(&visible.stderr);
+            visible.stdout = stdout;
+            visible.stderr = stderr;
+        }
         self.requested_exit = context.requested_exit;
         self.requested_editor_mode = context.requested_editor_mode;
         self.requested_reload_config = context.requested_reload_config;
         self.requested_exec = context.requested_exec.map(|words| (words, plan.clone()));
         self.requested_source = context.requested_source;
+        self.requested_theme = context.requested_theme;
         self.last_status = visible.status;
         let status = spar_process::ExitStatus {
             success: visible.status == 0,
@@ -547,6 +865,7 @@ pub(crate) fn replace_with_external_command(
             let error = spar_process::replace_process(&plan, &execution_options(services));
             Err(process_error(error))
         }
+        PreparedCommand::CapturedOutput(_) | PreparedCommand::Decoder(_) => unreachable!("virtual stage cannot replace a process"),
         PreparedCommand::SparScript(_) => Err(ShellError::Process {
             message: "exec: in-process .spar execution cannot replace Sparsh; use 'spar file.spar' for process replacement".into(),
             status: 2,
@@ -683,6 +1002,14 @@ fn run_spar_script_stage(
     streams.route(output).map_err(process_error)
 }
 
+/// `ls`/`ll` are builtins only for the arguments the native listing supports;
+/// anything else (`ls -S`, `ls *.rs` before expansion, ...) runs the real binary.
+fn native_listing_accepts(plan: &CommandPlan) -> bool {
+    !crate::listing::NATIVE_COMMANDS.contains(&plan.program.as_str())
+        || crate::listing::parse_words(&plan.program, plan.args.iter().map(String::as_str))
+            .is_some()
+}
+
 fn prepare_command(
     original: &CommandPlan,
     mode: ResolutionMode,
@@ -710,6 +1037,10 @@ fn prepare_command(
 
     let home = services.environment.get("HOME").map(PathBuf::from);
     expand_tilde_in_plan(&mut plan, home.as_deref())?;
+    // Globs expand now, against the session directory as it is after any
+    // earlier `cd` in the same line, and for builtins as well as externals.
+    let glob_base = services.directories.current().to_path_buf();
+    plan.expand_globs(&glob_base);
 
     if mode != ResolutionMode::BuiltinOnly && matches!(plan.program.as_str(), "command" | "builtin")
     {
@@ -729,7 +1060,10 @@ fn prepare_command(
         return prepare_command(&plan, next_mode, registry, services);
     }
 
-    if mode != ResolutionMode::ExternalOnly && registry.find(&plan.program).is_some() {
+    if mode != ResolutionMode::ExternalOnly
+        && registry.find(&plan.program).is_some()
+        && native_listing_accepts(&plan)
+    {
         return Ok(PreparedCommand::Builtin {
             name: plan.program.clone(),
             plan,
@@ -861,6 +1195,7 @@ fn run_isolated_builtin_stage(
         requested_reload_config: false,
         requested_exec: None,
         requested_source: None,
+        requested_theme: None,
         stdin,
         stdin_available: true,
         login_shell,
@@ -1080,7 +1415,7 @@ fn render_pipeline_for_job(pipeline: &PipelinePlan) -> String {
         .join(" | ")
 }
 
-fn shell_quote(value: &str) -> String {
+pub(crate) fn shell_quote(value: &str) -> String {
     if !value.is_empty()
         && value
             .chars()

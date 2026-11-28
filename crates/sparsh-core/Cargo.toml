@@ -8,11 +8,19 @@ description = "Session, config and structured-command engine behind the Sparsh s
 repository = "https://github.com/oraclevs/sparsh"
 
 [dependencies]
+bitcode = { version = "0.6.9", features = ["serde"] }
 indexmap = "2"
+libc = "0.2"
 rayon = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
 spar = { path = "../../../spar", version = "0.6.0" }
 spar-command = { path = "../../../spar-command", version = "0.1.0" }
 spar-process = { path = "../../../spar-process", version = "0.1.0" }
+
+[build-dependencies]
+sha2 = "0.10"
 
 [dev-dependencies]
 tempfile = "3"

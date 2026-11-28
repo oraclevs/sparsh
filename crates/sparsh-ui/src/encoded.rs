@@ -19,14 +19,14 @@ pub(crate) fn render_encoded(
 ) -> String {
     let elements = match value {
         Value::Table(table) => table.rows().to_vec(),
-        Value::List(items) => items.clone(),
+        Value::List(items) => items.to_vec(),
         other => vec![other.clone()],
     };
     let (lines, total) = match format {
         "json" => {
             let document = match elements.len() {
                 1 => elements[0].clone(),
-                _ => Value::List(elements),
+                _ => Value::List(elements.into()),
             };
             let mut emitter = Emitter::new(true, options.max_lines);
             emitter.write_value(&document, 0);
@@ -224,7 +224,7 @@ impl Emitter {
             Value::Object(fields) => {
                 let mut entries = fields
                     .iter()
-                    .map(|(key, value)| (key.clone(), value))
+                    .map(|(key, value)| (key.to_string(), value))
                     .collect::<Vec<_>>();
                 entries.sort_by(|left, right| left.0.cmp(&right.0));
                 self.object(entries, depth);
@@ -232,13 +232,15 @@ impl Emitter {
             Value::Map(entries) => {
                 let entries = entries
                     .iter()
-                    .map(|(key, value)| (crate::structured::plain_text(key), value))
+                    .map(|(key, value)| (crate::structured::plain_text(&key), value))
                     .collect();
                 self.object(entries, depth);
             }
             Value::List(items) => self.array(items, depth),
             Value::Table(table) => self.array(table.rows(), depth),
             Value::Int(value) => self.scalar(Some(SemanticRole::DataNumber), value.to_string()),
+            Value::UInt(value) => self.scalar(Some(SemanticRole::DataNumber), value.to_string()),
+            Value::Fixed(value) => self.scalar(Some(SemanticRole::DataNumber), value.display()),
             Value::Float(value) if value.is_finite() => {
                 self.scalar(Some(SemanticRole::DataNumber), value.to_string());
             }
@@ -249,8 +251,11 @@ impl Emitter {
             Value::String(text) => {
                 self.scalar(Some(SemanticRole::DataString), json_string(text));
             }
-            Value::Option(Some(inner)) | Value::Result(Ok(inner)) => {
+            Value::Option(Some(inner)) => {
                 self.write_value(inner, depth);
+            }
+            Value::Result(Ok(inner)) => {
+                self.write_value(&inner.value, depth);
             }
             other => self.scalar(
                 Some(SemanticRole::DataString),
@@ -420,20 +425,26 @@ mod tests {
     use crate::{SemanticRole, Theme};
 
     fn record(name: &str, age: i64) -> Value {
-        Value::Object(IndexMap::from([
-            ("name".into(), Value::String(name.into())),
-            ("age".into(), Value::Int(age)),
-        ]))
+        Value::Object(
+            IndexMap::from([
+                ("name".into(), Value::String(name.into())),
+                ("age".into(), Value::Int(age)),
+            ])
+            .into(),
+        )
     }
 
     #[test]
     fn json_is_pretty_and_semantically_colored() {
-        let value = Value::Object(IndexMap::from([
-            ("name".into(), Value::String("Obi".into())),
-            ("age".into(), Value::Int(24)),
-            ("active".into(), Value::Bool(true)),
-            ("missing".into(), Value::Option(None)),
-        ]));
+        let value = Value::Object(
+            IndexMap::from([
+                ("name".into(), Value::String("Obi".into())),
+                ("age".into(), Value::Int(24)),
+                ("active".into(), Value::Bool(true)),
+                ("missing".into(), Value::Option(None)),
+            ])
+            .into(),
+        );
         let options = RenderOptions::new(100);
 
         let plain = render_encoded("json", &value, &Theme::plain(), &options);
@@ -467,7 +478,7 @@ mod tests {
 
     #[test]
     fn jsonl_stays_one_json_value_per_physical_line() {
-        let value = Value::List(vec![record("Obi", 24), record("Ada", 31)]);
+        let value = Value::List(vec![record("Obi", 24), record("Ada", 31)].into());
         let output = render_encoded("jsonl", &value, &Theme::plain(), &RenderOptions::new(100));
         let lines = output.lines().collect::<Vec<_>>();
         assert_eq!(lines.len(), 2, "{output}");
@@ -481,11 +492,14 @@ mod tests {
 
     #[test]
     fn yaml_and_toml_color_keys_and_typed_scalars() {
-        let value = Value::Object(IndexMap::from([
-            ("active".into(), Value::Bool(true)),
-            ("age".into(), Value::Int(24)),
-            ("name".into(), Value::String("Obi".into())),
-        ]));
+        let value = Value::Object(
+            IndexMap::from([
+                ("active".into(), Value::Bool(true)),
+                ("age".into(), Value::Int(24)),
+                ("name".into(), Value::String("Obi".into())),
+            ])
+            .into(),
+        );
         let options = RenderOptions::new(100);
 
         for format in ["yaml", "toml"] {
@@ -508,18 +522,27 @@ mod tests {
 
     #[test]
     fn csv_and_tsv_color_headers_and_keep_delimiters_visible() {
-        let value = Value::List(vec![
-            Value::Object(IndexMap::from([
-                ("age".into(), Value::Int(24)),
-                ("name".into(), Value::String("Obi".into())),
-                ("team".into(), Value::String("core".into())),
-            ])),
-            Value::Object(IndexMap::from([
-                ("age".into(), Value::Int(31)),
-                ("name".into(), Value::String("Ada".into())),
-                ("team".into(), Value::String("ops".into())),
-            ])),
-        ]);
+        let value = Value::List(
+            vec![
+                Value::Object(
+                    IndexMap::from([
+                        ("age".into(), Value::Int(24)),
+                        ("name".into(), Value::String("Obi".into())),
+                        ("team".into(), Value::String("core".into())),
+                    ])
+                    .into(),
+                ),
+                Value::Object(
+                    IndexMap::from([
+                        ("age".into(), Value::Int(31)),
+                        ("name".into(), Value::String("Ada".into())),
+                        ("team".into(), Value::String("ops".into())),
+                    ])
+                    .into(),
+                ),
+            ]
+            .into(),
+        );
         let options = RenderOptions::new(100);
 
         for (format, delimiter) in [("csv", ','), ("tsv", '\t')] {
@@ -551,7 +574,7 @@ mod tests {
     fn default_preview_bounds_a_two_hundred_line_json_document() {
         let value = Value::List(
             (0..75)
-                .map(|n| Value::Object(IndexMap::from([("n".into(), Value::Int(n))])))
+                .map(|n| Value::Object(IndexMap::from([("n".into(), Value::Int(n))]).into()))
                 .collect(),
         );
         let options = RenderOptions::new(100);
@@ -566,7 +589,7 @@ mod tests {
     fn encoded_document_has_a_bounded_line_preview() {
         let value = Value::List(
             (0..200)
-                .map(|n| Value::Object(IndexMap::from([("n".into(), Value::Int(n))])))
+                .map(|n| Value::Object(IndexMap::from([("n".into(), Value::Int(n))]).into()))
                 .collect(),
         );
         let output = render_encoded(

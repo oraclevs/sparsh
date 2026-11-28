@@ -1,0 +1,162 @@
+use mod self::color::{Color, colorToWire};
+use mod self::style::{TextStyle, ShellStyles, ClassicPromptStyles, SyntaxStyles, CompletionStyles, DataStyles, GitStyles, HelpStyles, EditorStyles, PagerStyles};
+
+fn colorField(color: Option<Color>, over: Color) -> Option<string> {
+    if color.isNone() { return none(); }
+    var text: string = colorToWire(color: color.unwrap(), over: over);
+    if text == "" { return none(); }
+    return some(value: text);
+};
+
+/// The record shape the shell's theme loader reads (`foreground`, `background`, `bold`, ...).
+fn styleWire(style: Option<TextStyle>, over: Color) -> Option<Record> {
+    if style.isNone() { return none(); }
+    var s: TextStyle = style.unwrap();
+    return some(value: {
+        foreground: colorField(color: s.fg, over: over);
+        background: colorField(color: s.bg, over: over);
+        bold: s.bold;
+        dim: s.dim;
+        italic: s.italic;
+        underline: s.underline;
+    });
+};
+
+fn classicPromptStylesWire(s: Option<ClassicPromptStyles>, over: Color) -> Option<Record> {
+    if s.isNone() { return none(); }
+    var v: ClassicPromptStyles = s.unwrap();
+    return some<Record>(value: {
+        cwd: styleWire(style: v.cwd, over: over);
+        success: styleWire(style: v.success, over: over);
+        time: styleWire(style: v.time, over: over);
+        failure: styleWire(style: v.failure, over: over);
+        duration: styleWire(style: v.duration, over: over);
+        promptMarker: styleWire(style: v.promptMarker, over: over);
+        secondary: styleWire(style: v.secondary, over: over);
+        virtualEnvironment: styleWire(style: v.virtualEnvironment, over: over);
+        projectPython: styleWire(style: v.projectPython, over: over);
+        projectRust: styleWire(style: v.projectRust, over: over);
+        projectFlutter: styleWire(style: v.projectFlutter, over: over);
+        projectDart: styleWire(style: v.projectDart, over: over);
+        projectNode: styleWire(style: v.projectNode, over: over);
+        projectGo: styleWire(style: v.projectGo, over: over);
+    });
+};
+
+fn syntaxStylesWire(s: Option<SyntaxStyles>, over: Color) -> Option<Record> {
+    if s.isNone() { return none(); }
+    var v: SyntaxStyles = s.unwrap();
+    return some<Record>(value: {
+        warning: styleWire(style: v.warning, over: over);
+        error: styleWire(style: v.error, over: over);
+        builtin: styleWire(style: v.builtin, over: over);
+        alias: styleWire(style: v.alias, over: over);
+        externalCommand: styleWire(style: v.externalCommand, over: over);
+        unknownCommand: styleWire(style: v.unknownCommand, over: over);
+        argument: styleWire(style: v.argument, over: over);
+        path: styleWire(style: v.path, over: over);
+        functionName: styleWire(style: v.functionName, over: over);
+        parameter: styleWire(style: v.parameter, over: over);
+        option: styleWire(style: v.option, over: over);
+        quotedString: styleWire(style: v.quotedString, over: over);
+        operator: styleWire(style: v.operator, over: over);
+        sparSyntax: styleWire(style: v.sparSyntax, over: over);
+        comment: styleWire(style: v.comment, over: over);
+        typeName: styleWire(style: v.typeName, over: over);
+    });
+};
+
+fn completionStylesWire(s: Option<CompletionStyles>, over: Color) -> Option<Record> {
+    if s.isNone() { return none(); }
+    var v: CompletionStyles = s.unwrap();
+    return some<Record>(value: {
+        completionFunction: styleWire(style: v.completionFunction, over: over);
+        completionVariable: styleWire(style: v.completionVariable, over: over);
+        completionType: styleWire(style: v.completionType, over: over);
+        completionKeyword: styleWire(style: v.completionKeyword, over: over);
+        completionPath: styleWire(style: v.completionPath, over: over);
+        completionDirectory: styleWire(style: v.completionDirectory, over: over);
+        completionCommand: styleWire(style: v.completionCommand, over: over);
+        menuBorder: styleWire(style: v.menuBorder, over: over);
+        menuText: styleWire(style: v.menuText, over: over);
+        menuSelected: styleWire(style: v.menuSelected, over: over);
+        menuDetail: styleWire(style: v.menuDetail, over: over);
+        menuFooter: styleWire(style: v.menuFooter, over: over);
+        menuCount: styleWire(style: v.menuCount, over: over);
+        menuMatch: styleWire(style: v.menuMatch, over: over);
+        hintHistory: styleWire(style: v.hintHistory, over: over);
+        hintSignature: styleWire(style: v.hintSignature, over: over);
+        hintActive: styleWire(style: v.hintActive, over: over);
+    });
+};
+
+fn dataStylesWire(s: Option<DataStyles>, over: Color) -> Option<Record> {
+    if s.isNone() { return none(); }
+    var v: DataStyles = s.unwrap();
+    return some<Record>(value: {
+        dataKey: styleWire(style: v.dataKey, over: over);
+        dataString: styleWire(style: v.dataString, over: over);
+        dataNumber: styleWire(style: v.dataNumber, over: over);
+        dataBool: styleWire(style: v.dataBool, over: over);
+        dataNull: styleWire(style: v.dataNull, over: over);
+        dataPunct: styleWire(style: v.dataPunct, over: over);
+        tableHeader: styleWire(style: v.tableHeader, over: over);
+        tableIndex: styleWire(style: v.tableIndex, over: over);
+        tableBorder: styleWire(style: v.tableBorder, over: over);
+        fileDirectory: styleWire(style: v.fileDirectory, over: over);
+        fileExecutable: styleWire(style: v.fileExecutable, over: over);
+        fileSymlink: styleWire(style: v.fileSymlink, over: over);
+        fileSpecial: styleWire(style: v.fileSpecial, over: over);
+    });
+};
+
+fn gitStylesWire(s: Option<GitStyles>, over: Color) -> Option<Record> {
+    if s.isNone() { return none(); }
+    var v: GitStyles = s.unwrap();
+    return some<Record>(value: {
+        gitBranch: styleWire(style: v.gitBranch, over: over);
+        gitDirty: styleWire(style: v.gitDirty, over: over);
+        gitClean: styleWire(style: v.gitClean, over: over);
+        gitStaged: styleWire(style: v.gitStaged, over: over);
+        gitModified: styleWire(style: v.gitModified, over: over);
+        gitUntracked: styleWire(style: v.gitUntracked, over: over);
+        gitConflict: styleWire(style: v.gitConflict, over: over);
+        gitAhead: styleWire(style: v.gitAhead, over: over);
+        gitBehind: styleWire(style: v.gitBehind, over: over);
+    });
+};
+
+fn helpStylesWire(s: Option<HelpStyles>, over: Color) -> Option<Record> {
+    if s.isNone() { return none(); }
+    var v: HelpStyles = s.unwrap();
+    return some<Record>(value: {
+        title: styleWire(style: v.title, over: over);
+        heading: styleWire(style: v.heading, over: over);
+        body: styleWire(style: v.body, over: over);
+        option: styleWire(style: v.option, over: over);
+        example: styleWire(style: v.example, over: over);
+        crossReference: styleWire(style: v.crossReference, over: over);
+    });
+};
+
+fn editorStylesWire(s: Option<EditorStyles>, over: Color) -> Option<Record> {
+    if s.isNone() { return none(); }
+    var v: EditorStyles = s.unwrap();
+    return some<Record>(value: {
+        header: styleWire(style: v.header, over: over);
+        position: styleWire(style: v.position, over: over);
+        status: styleWire(style: v.status, over: over);
+        selection: styleWire(style: v.selection, over: over);
+    });
+};
+
+fn pagerStylesWire(s: Option<PagerStyles>, over: Color) -> Option<Record> {
+    if s.isNone() { return none(); }
+    var v: PagerStyles = s.unwrap();
+    return some<Record>(value: {
+        status: styleWire(style: v.status, over: over);
+        search: styleWire(style: v.search, over: over);
+        selected: styleWire(style: v.selected, over: over);
+    });
+};
+

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::{self, Write};
 use std::process::Command;
 use std::sync::{
@@ -6,35 +7,46 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-use nu_ansi_term::{Color, Style};
 use reedline::{
-    default_emacs_keybindings, ColumnarMenu, DefaultHinter, EditCommand, EditMode, Emacs,
-    FileBackedHistory, KeyCode, KeyModifiers, Keybindings, ListMenu, MenuBuilder, MenuTextStyle,
-    OutputMode, PromptEditMode, Reedline, ReedlineEvent, ReedlineMenu, ReedlineRawEvent, Signal,
+    default_emacs_keybindings, EditCommand, EditMode, Emacs, KeyCode, KeyModifiers, Keybindings,
+    MenuTextStyle, PromptEditMode, Reedline, ReedlineEvent, ReedlineMenu, ReedlineRawEvent, Signal,
 };
 use sparsh_core::{
-    CompletionSnapshot, EditorMode, KeybindingAction, KeybindingConfig, KeybindingKey, ShellResult,
-    ShellSession, ShellUiSnapshot,
+    CompletionSnapshot, EditorMode, KeybindingAction, KeybindingConfig, KeybindingKey,
+    PromptBackend, ShellResult, ShellSession, ShellUiSnapshot,
 };
 
-use crate::history::{SharedHistory, SparshHistory};
+use crate::bordered_menu::BorderedMenu;
+use crate::history::{interactive_history_menu, HistoryMenuState, SharedHistory, SparshHistory};
 use crate::{
     active_python_environment, detect_projects, is_multiline_paste_candidate,
     multiline_submissions, render_command_diagnostic, render_error, render_prompt_issues,
     render_result, review_multiline_paste, ColorPolicy, GitProbe, LocalTime, PromptData,
-    PromptState, SparshCompleter, SparshHighlighter, SparshValidator, SystemSampler, Theme,
+    PromptState, SemanticRole, SparshCompleter, SparshHighlighter, SparshHinter, SparshValidator,
+    SystemSampler, Theme,
 };
+
+const PRIVATE_EDITOR_BLOCKED: &str = "sparsh:private-editor-blocked";
 
 struct PasteTrackingEmacs {
     inner: Emacs,
     multiline_paste_seen: Arc<AtomicBool>,
+    history: SharedHistory,
+    history_menu_state: HistoryMenuState,
 }
 
 impl PasteTrackingEmacs {
-    fn new(keybindings: Keybindings, multiline_paste_seen: Arc<AtomicBool>) -> Self {
+    fn new(
+        keybindings: Keybindings,
+        multiline_paste_seen: Arc<AtomicBool>,
+        history: SharedHistory,
+        history_menu_state: HistoryMenuState,
+    ) -> Self {
         Self {
             inner: Emacs::new(keybindings),
             multiline_paste_seen,
+            history,
+            history_menu_state,
         }
     }
 }
@@ -42,8 +54,37 @@ impl PasteTrackingEmacs {
 impl EditMode for PasteTrackingEmacs {
     fn parse_event(&mut self, raw: ReedlineRawEvent) -> ReedlineEvent {
         let event = self.inner.parse_event(raw);
+        match &event {
+            ReedlineEvent::Menu(name) if name == "history_menu" => {
+                self.history_menu_state.arm();
+                return ReedlineEvent::Multiple(vec![
+                    ReedlineEvent::Edit(vec![EditCommand::SelectAll, EditCommand::Backspace]),
+                    ReedlineEvent::Menu("history_menu".into()),
+                ]);
+            }
+            ReedlineEvent::Esc => {
+                if let Some(cancel) = self.history_menu_state.cancel_event() {
+                    return cancel;
+                }
+            }
+            ReedlineEvent::CtrlC | ReedlineEvent::Submit | ReedlineEvent::SubmitOrNewline => {
+                self.history_menu_state.disarm();
+            }
+            _ => {}
+        }
+        if matches!(event, ReedlineEvent::OpenEditor)
+            && sparsh_core::HistoryAccess::stealth_mode(&self.history).unwrap_or(true)
+        {
+            return ReedlineEvent::ExecuteHostCommand(PRIVATE_EDITOR_BLOCKED.into());
+        }
         if event_contains_multiline_paste_insert(&event) {
             self.multiline_paste_seen.store(true, Ordering::Release);
+        }
+        // Reedline fuses adjacent Edit events. Keep Space separate so its
+        // abbreviation hook sees InsertChar(' ') as the first command.
+        if matches!(&event, ReedlineEvent::Edit(commands) if commands.as_slice() == [EditCommand::InsertChar(' ')])
+        {
+            return ReedlineEvent::Multiple(vec![event]);
         }
         event
     }
@@ -74,6 +115,11 @@ fn should_review_multiline_submission(
 }
 
 const VIEW_COMMAND: &str = "view";
+const REPO_COMMAND: &str = "repl";
+
+/// Commands the run loop handles itself instead of the shell session. They
+/// are valid commands, so the prompt must color them like builtins.
+pub(crate) const HOST_COMMANDS: &[&str] = &[VIEW_COMMAND, REPO_COMMAND, "prompt"];
 
 fn sparsh_emacs_keybindings(overrides: &[KeybindingConfig]) -> Keybindings {
     let mut keybindings = default_emacs_keybindings();
@@ -82,7 +128,22 @@ fn sparsh_emacs_keybindings(overrides: &[KeybindingConfig]) -> Keybindings {
         KeyCode::Char('e'),
         ReedlineEvent::OpenEditor,
     );
+    keybindings.add_binding(
+        KeyModifiers::CONTROL,
+        KeyCode::Char('r'),
+        ReedlineEvent::Menu("history_menu".into()),
+    );
     keybindings.add_binding(KeyModifiers::NONE, KeyCode::Tab, completion_event());
+    keybindings.add_binding(
+        KeyModifiers::CONTROL,
+        KeyCode::Char(' '),
+        ReedlineEvent::Edit(vec![EditCommand::InsertString(" ".into())]),
+    );
+    keybindings.add_binding(
+        KeyModifiers::SHIFT,
+        KeyCode::BackTab,
+        ReedlineEvent::MenuPrevious,
+    );
     keybindings.add_binding(KeyModifiers::ALT, KeyCode::Char('v'), pager_event());
     keybindings.add_binding(
         KeyModifiers::ALT | KeyModifiers::SHIFT,
@@ -148,7 +209,7 @@ fn reedline_action(action: KeybindingAction) -> ReedlineEvent {
     match action {
         KeybindingAction::Completion => completion_event(),
         KeybindingAction::HistoryMenu => ReedlineEvent::Menu("history_menu".to_string()),
-        KeybindingAction::HistorySearch => ReedlineEvent::SearchHistory,
+        KeybindingAction::HistorySearch => ReedlineEvent::Menu("history_menu".into()),
         KeybindingAction::OpenEditor => ReedlineEvent::OpenEditor,
         KeybindingAction::ClearScreen => ReedlineEvent::ClearScreen,
         KeybindingAction::InsertNewline => ReedlineEvent::Edit(vec![EditCommand::InsertNewline]),
@@ -167,26 +228,81 @@ fn reedline_action(action: KeybindingAction) -> ReedlineEvent {
     }
 }
 
-fn completion_menu_text_style() -> MenuTextStyle {
-    let selected = Style::new().fg(Color::Black).on(Color::LightCyan).bold();
+fn completion_menu_text_style(theme: &Theme) -> MenuTextStyle {
+    let selected = theme.style(SemanticRole::MenuSelected);
     MenuTextStyle {
-        text_style: Style::new().fg(Color::White),
+        text_style: theme.style(SemanticRole::MenuText),
         selected_text_style: selected,
-        description_style: Style::new().fg(Color::LightBlue),
-        match_style: Style::new().fg(Color::LightYellow).bold(),
+        description_style: theme.style(SemanticRole::MenuFooter),
+        match_style: theme.style(SemanticRole::MenuMatch),
         selected_match_style: selected,
     }
 }
 
-fn completion_menu() -> ColumnarMenu {
-    let styles = completion_menu_text_style();
-    ColumnarMenu::default()
-        .with_name("completion_menu")
-        .with_text_style(styles.text_style)
-        .with_selected_text_style(styles.selected_text_style)
-        .with_description_text_style(styles.description_style)
-        .with_match_text_style(styles.match_style)
-        .with_selected_match_text_style(styles.selected_match_style)
+fn completion_menu(theme: &Theme) -> BorderedMenu {
+    BorderedMenu::new(
+        "completion_menu",
+        &crate::prompt::prompt_indicator(theme),
+        completion_menu_text_style(theme),
+        theme.clone(),
+    )
+}
+
+fn secure_editor_buffer(path: &std::path::Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut options = std::fs::OpenOptions::new();
+        options
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW);
+        let file = options.open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::other("editor buffer path is not a regular file"));
+        }
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)?;
+    }
+    Ok(())
+}
+
+fn secure_history_file(path: &std::path::Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut options = std::fs::OpenOptions::new();
+        options
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW);
+        let file = options.open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::other("history path is not a regular file"));
+        }
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::other("history path is not a regular file"));
+        }
+    }
+    Ok(())
 }
 
 fn build_editor(
@@ -197,44 +313,58 @@ fn build_editor(
     completion_snapshot: Arc<RwLock<CompletionSnapshot>>,
     editor_mode: Arc<RwLock<EditorMode>>,
     multiline_paste_seen: Arc<AtomicBool>,
+    buffer_file: &std::path::Path,
 ) -> io::Result<Reedline> {
     let history_settings = session.history_settings();
+    let was_stealth = session.stealth_mode();
     if let Some(parent) = history_settings.path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let history =
-        FileBackedHistory::with_file(history_settings.max_entries, history_settings.path.clone())
-            .map_err(|error| io::Error::other(error.to_string()))?;
-    let history = SharedHistory::new(SparshHistory::new(
-        history,
+    secure_history_file(&history_settings.path)?;
+    let history = SharedHistory::new(SparshHistory::open(
+        history_settings.path.clone(),
+        history_settings.max_entries,
         history_settings.ignore_consecutive_duplicates,
-    ));
+    )?);
+    sparsh_core::HistoryAccess::set_stealth_mode(&history, was_stealth)
+        .map_err(io::Error::other)?;
     session.set_history_access(Arc::new(history.clone()));
 
-    let highlighter = SparshHighlighter::new(snapshot, theme.clone());
-    let completer = SparshCompleter::new(completion_snapshot);
+    let history_menu_state = HistoryMenuState::default();
+    let highlighter = SparshHighlighter::new(snapshot, theme.clone())
+        .with_abbreviations(session.abbreviations().to_vec())
+        .with_history_menu_state(history_menu_state.clone());
+    let abbreviations: HashMap<String, String> = session
+        .abbreviations()
+        .iter()
+        .map(|item| (item.name.clone(), item.expansion.clone()))
+        .collect();
+    let hinter = SparshHinter::new(Arc::clone(&completion_snapshot), theme.clone());
+    let completer = SparshCompleter::new(completion_snapshot).with_theme(theme.clone());
     let mut buffer_editor = Command::new(std::env::current_exe()?);
     buffer_editor.arg("--edit-buffer");
-    let buffer_file =
-        std::env::temp_dir().join(format!("sparsh-buffer-{}.spar", std::process::id()));
+    secure_editor_buffer(buffer_file)?;
     Ok(Reedline::create()
-        .with_history(Box::new(history))
+        .with_history(Box::new(history.clone()))
         .with_history_exclusion_prefix(Some(" ".into()))
+        .with_abbreviations(abbreviations)
         .with_completer(Box::new(completer))
-        .with_menu(ReedlineMenu::EngineCompleter(Box::new(completion_menu())))
+        .with_menu(ReedlineMenu::EngineCompleter(Box::new(completion_menu(
+            theme,
+        ))))
         .with_menu(ReedlineMenu::HistoryMenu(Box::new(
-            ListMenu::default()
-                .with_name("history_menu")
-                .with_output_mode(OutputMode::FullBuffer),
+            interactive_history_menu(theme),
         )))
-        .with_hinter(Box::new(DefaultHinter::default()))
+        .with_hinter(Box::new(hinter))
         .with_quick_completions(true)
         .with_partial_completions(true)
         .with_edit_mode(Box::new(PasteTrackingEmacs::new(
             sparsh_emacs_keybindings(session.keybindings()),
             multiline_paste_seen,
+            history,
+            history_menu_state,
         )))
-        .with_buffer_editor(buffer_editor, buffer_file)
+        .with_buffer_editor(buffer_editor, buffer_file.to_path_buf())
         .use_bracketed_paste(true)
         .with_validator(Box::new(SparshValidator::new(editor_mode)))
         .with_ansi_colors(color == ColorPolicy::Auto)
@@ -242,7 +372,10 @@ fn build_editor(
 }
 
 fn run_interactive_startup(session: &mut ShellSession, theme: &Theme) -> io::Result<Option<i32>> {
-    match session.run_startup_hook() {
+    let outcome = session.run_startup_hook();
+    // Configuration and the startup hook are done: the start has finished.
+    session.finish_startup();
+    match outcome {
         Ok(result) => {
             let exit_status = match &result {
                 ShellResult::Exit(status) => Some(*status),
@@ -279,7 +412,23 @@ fn open_pager(
         &crate::data_view::RenderOptions::unbounded(),
     );
     let lines = text.lines().map(str::to_string).collect::<Vec<_>>();
-    crate::pager::run(&lines, &session.pager_keybindings())
+    crate::pager::run(&lines, &session.pager_keybindings(), theme)
+}
+
+pub(crate) fn git_repository_root(cwd: &std::path::Path) -> Option<&std::path::Path> {
+    cwd.ancestors().find(|path| {
+        if path.join(".git").exists() {
+            return true;
+        }
+        path.join("HEAD").is_file()
+            && path.join("objects").is_dir()
+            && path.join("refs").is_dir()
+            && std::fs::read_to_string(path.join("config")).is_ok_and(|config| {
+                config
+                    .lines()
+                    .any(|line| line.trim().replace(' ', "") == "bare=true")
+            })
+    })
 }
 
 pub(crate) fn terminal_width() -> usize {
@@ -299,12 +448,124 @@ pub(crate) fn terminal_width() -> usize {
         .unwrap_or(80)
 }
 
+/// Treats "unknown prompt profile/theme" as success: a saved choice can outlive the profile it named.
+trait StaleName {
+    fn filter_stale_name(self) -> Self;
+}
+
+impl StaleName for Result<(), String> {
+    fn filter_stale_name(self) -> Self {
+        match self {
+            Err(error) if error.starts_with("unknown prompt profile") || error.starts_with("unknown prompt theme") => Ok(()),
+            other => other,
+        }
+    }
+}
+
+/// Applies what `prompt set`, `prompt theme set` and `prompt module enable/disable` saved: the profile, then the
+/// theme, then the disabled modules. Names that no longer exist are skipped; anything else is returned as a message.
+pub(crate) fn apply_saved_state(engine: &mut sparsh_core::NativePromptEngine, home: &std::path::Path) -> Vec<String> {
+    let mut problems = Vec::new();
+    if let Ok(saved) = std::fs::read_to_string(profile_preference(home)) {
+        if let Err(error) = engine.select_profile(saved.trim()).filter_stale_name() {
+            problems.push(format!("saved profile: {error}"));
+        }
+    }
+    if let Ok(saved) = std::fs::read_to_string(theme_preference(home)) {
+        if let Err(error) = engine.select_theme(saved.trim()).filter_stale_name() {
+            problems.push(format!("saved theme: {error}"));
+        }
+    }
+    if let Ok(saved) = std::fs::read_to_string(disabled_modules_preference(home)) {
+        for id in saved.lines().map(str::trim).filter(|id| !id.is_empty()) {
+            // a module the active profile does not use is simply not part of this prompt
+            let _ = engine.set_module_enabled(id, false);
+        }
+    }
+    problems
+}
+
+pub(crate) fn disabled_modules_preference(home: &std::path::Path) -> std::path::PathBuf {
+    preference_path(home, "prompt-modules-disabled")
+}
+
+fn profile_preference(home: &std::path::Path) -> std::path::PathBuf {
+    preference_path(home, "prompt-profile")
+}
+
+fn theme_preference(home: &std::path::Path) -> std::path::PathBuf {
+    preference_path(home, "prompt-theme")
+}
+
+pub(crate) fn preference_path(home: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let path = home.join(".sparsh/.compiled").join(name);
+    let old = home.join(".sparsh/src/.generated").join(name);
+    if !path.exists() && old.is_file() && !old.is_symlink() {
+        if let Some(parent) = path.parent() {
+            if std::fs::create_dir_all(parent).is_ok() && !parent.is_symlink() {
+                let _ = std::fs::copy(old, &path);
+            }
+        }
+    }
+    path
+}
+
+pub(crate) fn save_selection(path: &std::path::Path, name: &str) -> io::Result<()> {
+    std::fs::create_dir_all(path.parent().expect("profile parent"))?;
+    let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
+    std::fs::write(&temporary, format!("{name}\n"))?;
+    std::fs::rename(temporary, path)
+}
+
+
+/// Draws a `prompt` reply at the terminal: messages as written, tables and
+/// records through the shared renderer (and remembered as `_` and for `view`),
+/// problems as typed diagnostics.
+fn show_prompt_reply(
+    reply: crate::prompt_cmd::PromptReply,
+    command: &str,
+    session: &mut ShellSession,
+    theme: &Theme,
+    last_view: &mut Option<spar::InteractiveRuntimeValue>,
+) -> io::Result<()> {
+    use crate::prompt_cmd::PromptReply;
+    match reply {
+        PromptReply::Message(text) => write!(io::stdout().lock(), "{text}"),
+        PromptReply::Value(value) => {
+            session.set_last_value(value.clone());
+            let structured = spar::InteractiveRuntimeValue {
+                value,
+                stream_preview: false,
+                truncated: false,
+                presentation: spar::InteractivePresentation::Pipeline,
+            };
+            render_result(&ShellResult::Structured(structured.clone()), theme, true, &mut io::stdout().lock())?;
+            *last_view = Some(structured);
+            Ok(())
+        }
+        PromptReply::Error(diagnostic) => {
+            session.set_last_status(diagnostic.status);
+            render_error(&sparsh_core::ShellError::from(diagnostic), Some(command), theme, &mut io::stderr().lock())
+        }
+    }
+}
+
 pub fn run_interactive(session: &mut ShellSession, color: ColorPolicy) -> io::Result<i32> {
-    let theme = color.theme();
+    let initial_refresh = session.refresh_theme(false);
+    if let Some(notice) = initial_refresh.notice {
+        writeln!(io::stderr().lock(), "theme: {notice}")?;
+    }
+    let mut theme = Theme::from_layers(
+        color == ColorPolicy::Auto,
+        session.theme_file_layer(),
+        session.config_theme_layer(),
+    );
     let snapshot = Arc::new(RwLock::new(session.ui_snapshot()));
     let completion_snapshot = Arc::new(RwLock::new(session.completion_snapshot()));
     let editor_mode = Arc::new(RwLock::new(EditorMode::Normal));
     let multiline_paste_seen = Arc::new(AtomicBool::new(false));
+    let private_buffer_dir = tempfile::tempdir()?;
+    let buffer_file = private_buffer_dir.path().join("buffer.spar");
     let mut editor = build_editor(
         session,
         color,
@@ -313,17 +574,25 @@ pub fn run_interactive(session: &mut ShellSession, color: ColorPolicy) -> io::Re
         Arc::clone(&completion_snapshot),
         Arc::clone(&editor_mode),
         Arc::clone(&multiline_paste_seen),
+        &buffer_file,
     )?;
     let mut active_config_generation = session.config_generation();
+    let mut active_theme_generation = session.theme_generation();
     let mut git = GitProbe::new();
     // Lives across prompts: `cpu` needs the previous sample to compute a delta.
     let mut sampler = SystemSampler::new();
     // Prompt config problems are announced once per loaded config (startup and
     // each `reload`); the red slot marker in the prompt is the persistent hint.
     let mut reported_generation = None::<u64>;
-    let mut previous_duration = None;
+    let mut previous_duration: Option<Duration> = None;
+    let mut last_native_error: Option<String> = None;
+    let mut native_prompt: Option<sparsh_core::NativePromptEngine> = None;
+    let mut native_prompt_generation = None::<u64>;
+    let mut native_timings = Vec::<sparsh_core::NativePromptTiming>::new();
     // The last structured result, so `view` can page through all of it.
     let mut last_view: Option<spar::InteractiveRuntimeValue> = None;
+    // Stealth state and declarations to restore when the private REPL ends.
+    let mut srepl_saved: Option<(bool, String)> = None;
 
     // Initialize the interactive editor/terminal first, then invoke the single
     // canonical Spar startup() hook before the first prompt. Terminal-aware
@@ -333,7 +602,20 @@ pub fn run_interactive(session: &mut ShellSession, color: ColorPolicy) -> io::Re
     }
 
     loop {
-        if active_config_generation != session.config_generation() {
+        let profile = std::env::var_os("SPARSH_PROMPT_PROFILE").is_some();
+        let loop_started = Instant::now();
+        let refresh = session.refresh_theme(false);
+        if let Some(notice) = refresh.notice {
+            writeln!(io::stderr().lock(), "theme: {notice}")?;
+        }
+        if active_config_generation != session.config_generation()
+            || active_theme_generation != session.theme_generation()
+        {
+            theme = Theme::from_layers(
+                color == ColorPolicy::Auto,
+                session.theme_file_layer(),
+                session.config_theme_layer(),
+            );
             editor = build_editor(
                 session,
                 color,
@@ -342,8 +624,10 @@ pub fn run_interactive(session: &mut ShellSession, color: ColorPolicy) -> io::Re
                 Arc::clone(&completion_snapshot),
                 Arc::clone(&editor_mode),
                 Arc::clone(&multiline_paste_seen),
+                &buffer_file,
             )?;
             active_config_generation = session.config_generation();
+            active_theme_generation = session.theme_generation();
         }
 
         if reported_generation != Some(session.config_generation()) {
@@ -367,6 +651,7 @@ pub fn run_interactive(session: &mut ShellSession, color: ColorPolicy) -> io::Re
             }
         }
         let current = session.ui_snapshot();
+        let before_context = Instant::now();
         if let Ok(mut shared) = snapshot.write() {
             *shared = current.clone();
         }
@@ -374,33 +659,172 @@ pub fn run_interactive(session: &mut ShellSession, color: ColorPolicy) -> io::Re
             *shared = session.completion_snapshot();
         }
         let prompt_config = session.prompt_config();
+        let backend_kind = prompt_config.backend;
         let prompt_state =
             PromptState::new(Duration::from_millis(prompt_config.duration_threshold_ms));
-        let prompt = prompt_state.prompt(
-            &PromptData {
-                cwd: current.cwd().to_path_buf(),
-                home: current.home().map(ToOwned::to_owned),
-                git: prompt_config
-                    .git
-                    .enabled
-                    .then(|| git.state(current.cwd()))
-                    .flatten(),
-                projects: detect_projects(current.cwd()),
-                python_environment: active_python_environment(&current),
-                previous_status: session.last_status(),
-                previous_duration,
-                terminal_width: terminal_width(),
-                now: LocalTime::now(),
-                jobs: session.jobs_snapshot().len(),
-                system: sampler.sample(&prompt_config.right.needed_widgets(), current.cwd()),
-            },
-            prompt_config,
-            &theme,
-        );
-
-        let signal = editor
-            .read_line(&prompt)
-            .map_err(|error| io::Error::other(error.to_string()))?;
+        let mut prompt = None;
+        let environment = session.environment_snapshot();
+        let before_native = Instant::now();
+        let mut active_backend = "builtin";
+        let mut native_context = None;
+        let bypass = session.config_bypass_reason().map(|reason| {
+            if session.is_safe_mode() { "safe" } else if reason.starts_with("configuration disabled") { "disabled" } else { "no-config" }
+        });
+        if bypass.is_none() && prompt_config.backend == PromptBackend::Native {
+            if native_prompt_generation != Some(session.config_generation()) {
+                let loading = Instant::now();
+                match session.load_native_prompt() {
+                    Ok(Some(mut engine)) => {
+                        if let Some(home) = current.home() {
+                            for problem in apply_saved_state(&mut engine, home) {
+                                writeln!(io::stderr().lock(), "prompt: {problem}")?;
+                            }
+                        }
+                        native_prompt = Some(engine);
+                        last_native_error = None;
+                    }
+                    Ok(None) => { native_prompt = None; last_native_error = None; }
+                    Err(message) if last_native_error.as_deref() != Some(&message) => {
+                        writeln!(io::stderr().lock(), "prompt: {message}")?;
+                        last_native_error = Some(message);
+                    }
+                    Err(_) => {}
+                }
+                native_prompt_generation = Some(session.config_generation());
+                if profile {
+                    eprintln!("PROFILE load={:?}", loading.elapsed());
+                }
+            }
+            if let Some(engine) = &mut native_prompt {
+                let context_started = Instant::now();
+                let env_value = |name: &str| {
+                    environment
+                        .iter()
+                        .find(|(key, _)| key == name)
+                        .map(|(_, value)| value.to_string_lossy().into_owned())
+                };
+                let context = sparsh_core::NativePromptContext {
+                    cwd: current.cwd().to_path_buf(),
+                    previous_cwd: env_value("OLDPWD").map(Into::into),
+                    status: session.last_status(),
+                    duration_ms: previous_duration
+                        .map(|duration| duration.as_millis() as u64)
+                        .unwrap_or(0),
+                    width: terminal_width(),
+                    height: crossterm::terminal::size()
+                        .map(|(_, height)| usize::from(height))
+                        .unwrap_or(0),
+                    jobs: session.jobs_snapshot().len(),
+                    user: env_value("USER").or_else(|| env_value("USERNAME")),
+                    hostname: env_value("HOSTNAME"),
+                    editor_mode: match editor_mode
+                        .read()
+                        .map(|mode| *mode)
+                        .unwrap_or(EditorMode::Normal)
+                    {
+                        EditorMode::Normal => "normal",
+                        EditorMode::Repl => "repl",
+                    }
+                    .into(),
+                    ssh: env_value("SSH_CONNECTION").is_some() || env_value("SSH_TTY").is_some(),
+                    home: current.home().map(ToOwned::to_owned),
+                    path: env_value("PATH"),
+                    repository_root: git_repository_root(current.cwd()).map(ToOwned::to_owned),
+                    project_root: crate::project::project_root(current.cwd())
+                        .map(ToOwned::to_owned),
+                    environment: environment
+                        .iter()
+                        .map(|(key, value)| {
+                            (
+                                key.to_string_lossy().into_owned(),
+                                value.to_string_lossy().into_owned(),
+                            )
+                        })
+                        .collect(),
+                };
+                native_context = Some(context.clone());
+                let output = engine.render(&context);
+                let engine_done = Instant::now();
+                native_timings = output.timings.clone();
+                for timing in &output.timings {
+                    if let Some(message) = &timing.error {
+                        let message = format!("{}: {message}", timing.module);
+                        if last_native_error.as_deref() != Some(&message) {
+                            writeln!(io::stderr().lock(), "prompt: {message}")?;
+                            last_native_error = Some(message);
+                        }
+                    }
+                }
+                let ascii = environment.iter().any(|(key, value)| {
+                    (key == "LC_ALL" || key == "LANG") && (value == "C" || value == "POSIX")
+                });
+                match crate::native_prompt::render_output_with(&output, &theme, terminal_width(), ascii)
+                {
+                    Ok((rendered, markers)) => {
+                        prompt = Some(crate::SparshPrompt::native(rendered, markers, session.last_status()));
+                        active_backend = "native";
+                    }
+                    Err(message) if last_native_error.as_deref() != Some(&message) => {
+                        writeln!(io::stderr().lock(), "prompt: {message}")?;
+                        last_native_error = Some(message);
+                    }
+                    Err(_) => {}
+                }
+                if profile {
+                    eprintln!(
+                        "PROFILE before_context={:?} context_prep={:?} engine={:?} output={:?}",
+                        before_context.duration_since(loop_started),
+                        context_started.duration_since(before_native),
+                        engine_done.duration_since(context_started),
+                        Instant::now().duration_since(engine_done)
+                    );
+                }
+            }
+        }
+        let prompt = prompt.or_else(|| bypass.map(|label| {
+            crate::SparshPrompt::minimal(label, current.cwd(), current.home(), session.last_status())
+        }));
+        let prompt = prompt.unwrap_or_else(|| {
+            prompt_state.prompt(
+                &PromptData {
+                    cwd: current.cwd().to_path_buf(),
+                    home: current.home().map(ToOwned::to_owned),
+                    git: prompt_config
+                        .git
+                        .enabled
+                        .then(|| git.state(current.cwd()))
+                        .flatten(),
+                    projects: detect_projects(current.cwd()),
+                    python_environment: active_python_environment(&current),
+                    stealth: session.stealth_mode(),
+                    previous_status: session.last_status(),
+                    previous_duration,
+                    terminal_width: terminal_width(),
+                    now: LocalTime::now(),
+                    jobs: session.jobs_snapshot().len(),
+                    system: sampler.sample(&prompt_config.right.needed_widgets(), current.cwd()),
+                },
+                prompt_config,
+                &theme,
+            )
+        });
+        if profile {
+            eprintln!(
+                "PROFILE pre_read={:?} before_native={:?}",
+                loop_started.elapsed(),
+                before_native.duration_since(before_context)
+            );
+        }
+        if let (Some(engine), Ok(mut shared)) = (native_prompt.as_ref(), completion_snapshot.write()) {
+            shared.set_prompt_catalog(
+                engine.profiles().iter().map(|profile| profile.name.clone()).collect(),
+                engine.available_themes().to_vec(),
+                engine.modules().iter().map(|module| module.id.clone()).collect(),
+            );
+        }
+        let signal = editor.read_line(&prompt);
+        let _ = std::fs::remove_file(&buffer_file);
+        let signal = signal.map_err(|error| io::Error::other(error.to_string()))?;
         let saw_multiline_paste = multiline_paste_seen.swap(false, Ordering::AcqRel);
         match signal {
             Signal::Success(source) => {
@@ -411,53 +835,190 @@ pub fn run_interactive(session: &mut ShellSession, color: ColorPolicy) -> io::Re
                 let reviewed_paste =
                     should_review_multiline_submission(mode, &source, saw_multiline_paste);
                 let source = if reviewed_paste {
-                    match review_multiline_paste(&source, &current)? {
+                    match review_multiline_paste(&source, &current, session)? {
                         Some(source) => source,
                         None => continue,
                     }
                 } else {
                     source
                 };
-                let submissions = if reviewed_paste {
+                let mut submissions = if reviewed_paste {
                     multiline_submissions(&source)
                 } else {
                     vec![source]
                 };
 
+                if mode == EditorMode::Normal && submissions.len() == 1 {
+                    let command = submissions[0].trim();
+                    if command == "prompt reload" {
+                        match session.reload_config() {
+                            Ok(()) => {
+                                writeln!(io::stdout().lock(), "prompt: configuration reloaded")?
+                            }
+                            Err(error) => writeln!(io::stdout().lock(), "prompt: {error}")?,
+                        }
+                        continue;
+                    }
+                    if let Some(args) = command.strip_prefix("prompt preview ").or_else(|| command.strip_prefix("prompt profile preview ")) {
+                        let words = args.split_whitespace().collect::<Vec<_>>();
+                        let result = match (words.as_slice(), native_prompt.as_mut(), native_context.as_ref()) {
+                            ([name], Some(engine), Some(context)) => engine.preview_profile(name, None, context),
+                            ([name, theme], Some(engine), Some(context)) => engine.preview_profile(name, Some(theme), context),
+                            _ => Err("usage: prompt preview <name> [theme]".into()),
+                        }.and_then(|output| {
+                            let ascii = environment.iter().any(|(key, value)|
+                                (key == "LC_ALL" || key == "LANG") && (value == "C" || value == "POSIX"));
+                            crate::native_prompt::preview_live(&output, &theme, terminal_width(), ascii)
+                        });
+                        match result {
+                            Ok(preview) => write!(io::stdout().lock(), "{preview}")?,
+                            Err(error) => writeln!(io::stdout().lock(), "prompt: {error}")?,
+                        }
+                        continue;
+                    }
+                    if let Some(name) = command.strip_prefix("prompt theme preview ") {
+                        let name = name.trim();
+                        let result = native_prompt
+                            .as_ref()
+                            .ok_or_else(|| "no native configuration loaded".to_string())
+                            .and_then(|engine| {
+                                engine.resolve_named_theme(name)
+                            })
+                            .and_then(|selected| {
+                                let ascii = environment.iter().any(|(key, value)| {
+                                    (key == "LC_ALL" || key == "LANG")
+                                        && (value == "C" || value == "POSIX")
+                                });
+                                crate::native_prompt::preview_theme(
+                                    &selected,
+                                    &theme,
+                                    terminal_width(),
+                                    ascii,
+                                )
+                            });
+                        match result {
+                            Ok(preview) => write!(io::stdout().lock(), "{preview}")?,
+                            Err(error) => writeln!(io::stdout().lock(), "prompt: {error}")?,
+                        }
+                        continue;
+                    }
+                    // `prompt profile list |> where(...)`: the left side is data, the rest is an ordinary pipeline.
+                    if let Some((left, stages)) = command.split_once("|>") {
+                        if left.trim_start().starts_with("prompt ") && !stages.trim().is_empty() {
+                            let context = crate::prompt_cmd::PromptContext {
+                                backend: backend_kind,
+                                active_backend,
+                                cache_status: &session.compiled_config_status(),
+                                timings: &native_timings,
+                                last_error: last_native_error.as_deref(),
+                                home: current.home(),
+                            };
+                            match crate::prompt_cmd::run(left, &mut native_prompt, &context) {
+                                Some(crate::prompt_cmd::PromptReply::Value(value)) => {
+                                    session.set_last_value(value);
+                                    submissions = vec![format!("_ |> {}", stages.trim())];
+                                }
+                                Some(reply) => {
+                                    show_prompt_reply(reply, left, session, &theme, &mut last_view)?;
+                                    continue;
+                                }
+                                None => {}
+                            }
+                        }
+                    }
+                    let context = crate::prompt_cmd::PromptContext {
+                        backend: backend_kind,
+                        active_backend,
+                        cache_status: &session.compiled_config_status(),
+                        timings: &native_timings,
+                        last_error: last_native_error.as_deref(),
+                        home: current.home(),
+                    };
+                    if let Some(reply) = crate::prompt_cmd::run(&submissions[0], &mut native_prompt, &context) {
+                        show_prompt_reply(reply, &submissions[0], session, &theme, &mut last_view)?;
+                        continue;
+                    }
+                }
+
                 let started = Instant::now();
                 let mut editor_mode_changed = false;
                 for submission in submissions {
+                    if mode == EditorMode::Normal {
+                        let words: Vec<&str> = submission
+                            .trim()
+                            .trim_end_matches(';')
+                            .split_whitespace()
+                            .collect();
+                        if words.first() == Some(&REPO_COMMAND)
+                            && (words.len() == 1 || words[1..] == ["--editor"])
+                        {
+                            crate::repo_view::run_repo(session, &theme, words.len() == 2)?;
+                            continue;
+                        }
+                    }
                     if mode == EditorMode::Normal && submission.trim() == VIEW_COMMAND {
                         open_pager(last_view.as_ref(), session, &theme)?;
                         continue;
                     }
-                    let result = if mode == EditorMode::Repl {
+                    let stealth_control = matches!(
+                        submission.trim().trim_end_matches(';').trim(),
+                        "stealth" | "stealth on" | "stealth off" | "stealth status"
+                    );
+                    let result = if mode == EditorMode::Repl && !stealth_control {
                         session.submit_spar(&submission)
                     } else {
-                        session.submit(&submission)
+                        let stdout = io::stdout();
+                        let mut out = stdout.lock();
+                        let mut err = io::stderr().lock();
+                        let mut stream_failure = None;
+                        let result = session.submit_streaming(&submission, &mut |outcome| {
+                            if let Err(error) =
+                                crate::render_outcome(outcome, &theme, true, &mut out, &mut err)
+                            {
+                                stream_failure.get_or_insert(error);
+                            }
+                        });
+                        if let Some(error) = stream_failure {
+                            return Err(error.into());
+                        }
+                        result
                     };
+                    if profile {
+                        eprintln!("PROFILE submit={:?}", started.elapsed());
+                    }
                     match result {
                         Ok(result) => {
-                            let exit_status = match &result {
-                                ShellResult::Exit(status) => Some(*status),
+                            let exit_status = match result.leaf() {
+                                Some(ShellResult::Exit(status)) => Some(*status),
                                 _ => None,
                             };
-                            if let ShellResult::EditorMode(requested) = &result {
+                            if let Some(ShellResult::EditorMode(requested)) = result.leaf() {
                                 if let Ok(mut mode) = editor_mode.write() {
                                     *mode = *requested;
                                 }
                                 if *requested == EditorMode::Repl {
+                                    // Private: nothing typed here reaches history, and
+                                    // every declaration is dropped when you leave.
+                                    srepl_saved = Some((
+                                        session.stealth_mode(),
+                                        session.declarations_snapshot(),
+                                    ));
+                                    session.set_stealth_mode(true);
                                     writeln!(
                                         io::stderr().lock(),
-                                        "Spar REPL mode: use an empty line to submit a block; Ctrl-D returns to command mode."
+                                        "Private Spar REPL: nothing is saved to history and everything declared here is discarded when you leave. Empty line submits a block; Ctrl-D leaves."
                                     )?;
                                 }
                                 editor_mode_changed = true;
                                 break;
                             }
                             let stdout = io::stdout();
-                            render_result(&result, &theme, true, &mut stdout.lock())?;
-                            if let ShellResult::Structured(value) = &result {
+                            if let ShellResult::Sequence(_) = &result {
+                                // Rendered per statement while it ran.
+                            } else {
+                                render_result(&result, &theme, true, &mut stdout.lock())?;
+                            }
+                            if let Some(ShellResult::Structured(value)) = result.leaf() {
                                 last_view = Some(value.clone());
                             }
                             if let ShellResult::CommandStatus {
@@ -492,6 +1053,11 @@ pub fn run_interactive(session: &mut ShellSession, color: ColorPolicy) -> io::Re
                 // Key bindings such as `alt+v` arrive here, not as a submission.
                 if command == VIEW_COMMAND {
                     open_pager(last_view.as_ref(), session, &theme)?;
+                } else if command == PRIVATE_EDITOR_BLOCKED {
+                    writeln!(
+                        io::stderr().lock(),
+                        "Alt+E is unavailable while stealth is on"
+                    )?;
                 }
             }
             Signal::CtrlC | Signal::ExternalBreak(_) => {
@@ -506,7 +1072,14 @@ pub fn run_interactive(session: &mut ShellSession, color: ColorPolicy) -> io::Re
                     if let Ok(mut mode) = editor_mode.write() {
                         *mode = EditorMode::Normal;
                     }
-                    writeln!(io::stderr().lock(), "returned to Sparsh command mode")?;
+                    if let Some((was_stealth, declarations)) = srepl_saved.take() {
+                        let _ = session.apply_repo_source(&declarations);
+                        session.set_stealth_mode(was_stealth);
+                    }
+                    writeln!(
+                        io::stderr().lock(),
+                        "left the private REPL: session and history are as they were"
+                    )?;
                     continue;
                 }
                 return Ok(session.last_status());
@@ -519,12 +1092,117 @@ pub fn run_interactive(session: &mut ShellSession, color: ColorPolicy) -> io::Re
 #[cfg(test)]
 mod tests {
     use super::{
-        completion_menu_text_style, event_contains_multiline_paste_insert,
-        should_review_multiline_submission, sparsh_emacs_keybindings,
+        completion_menu_text_style, event_contains_multiline_paste_insert, secure_editor_buffer,
+        secure_history_file, should_review_multiline_submission, sparsh_emacs_keybindings,
+        PasteTrackingEmacs, PRIVATE_EDITOR_BLOCKED,
     };
+    use crate::history::{SharedHistory, SparshHistory};
+    use crossterm::event::{Event, KeyEvent};
     use nu_ansi_term::{Color, Style};
-    use reedline::{EditCommand, KeyCode, KeyModifiers, ReedlineEvent};
+    use reedline::{EditCommand, EditMode, KeyCode, KeyModifiers, ReedlineEvent, ReedlineRawEvent};
     use sparsh_core::{EditorMode, KeyChord, KeybindingAction, KeybindingConfig};
+    use std::sync::{atomic::AtomicBool, Arc};
+
+    #[test]
+    fn prompt_commands_answer_with_typed_replies() {
+        use crate::prompt_cmd::{run, PromptContext, PromptReply};
+        let mut engine = None;
+        let call = |source: &str, engine: &mut Option<sparsh_core::NativePromptEngine>| {
+            let context = PromptContext {
+                backend: sparsh_core::PromptBackend::Native,
+                active_backend: "builtin",
+                cache_status: "cache: test\n",
+                timings: &[],
+                last_error: None,
+                home: None,
+            };
+            run(source, engine, &context).expect("a prompt command")
+        };
+        let code = |reply: PromptReply| match reply {
+            PromptReply::Error(diagnostic) => diagnostic.code,
+            PromptReply::Message(_) => "message".into(),
+            PromptReply::Value(_) => "value".into(),
+        };
+        let message = |reply: PromptReply| match reply {
+            PromptReply::Message(text) => text,
+            _ => panic!("expected a message"),
+        };
+        assert!(message(call("prompt", &mut engine)).contains("usage"));
+        for source in ["prompt --help", "prompt profile --help", "prompt theme --help", "prompt module --help"] {
+            assert!(message(call(source, &mut engine)).contains("usage"), "{source}");
+        }
+        // Everything that needs the native engine reports one typed problem when none is loaded.
+        for source in ["prompt profile list", "prompt cache clear", "prompt module disable rust", "prompt theme list", "prompt theme set missing"] {
+            assert_eq!(code(call(source, &mut engine)), "prompt.no-configuration", "{source}");
+        }
+        let unknown = match call("prompt profil list", &mut engine) {
+            PromptReply::Error(diagnostic) => diagnostic,
+            _ => panic!("expected a diagnostic"),
+        };
+        assert_eq!(unknown.code, "prompt.unknown-command");
+        assert_eq!(unknown.suggestion.as_deref(), Some("did you mean `profile`?"));
+        assert_eq!(code(call("prompt profile set", &mut engine)), "prompt.usage");
+        assert_eq!(code(call("prompt theme set", &mut engine)), "prompt.usage");
+        assert_eq!(code(call("prompt theme save x", &mut engine)), "prompt.removed");
+        assert_eq!(code(call("prompt module disable", &mut engine)), "prompt.usage");
+        assert_eq!(code(call("prompt inspect missing", &mut engine)), "prompt.unknown-module");
+        // Status and doctor are records, so they can be queried instead of parsed.
+        for (source, field) in [("prompt status", "active backend"), ("prompt doctor", "native configuration")] {
+            match call(source, &mut engine) {
+                PromptReply::Value(spar::Value::Object(fields)) => {
+                    assert!(fields.get(field).is_some(), "{source}: {fields:?}");
+                    assert_eq!(fields.get("backend"), Some(&spar::Value::String("native".into())), "{source}");
+                }
+                _ => panic!("{source} should be a record"),
+            }
+        }
+    }
+
+
+    #[test]
+    fn git_repository_root_accepts_worktrees_and_bare_repositories() {
+        let temp = tempfile::tempdir().unwrap();
+        let worktree = temp.path().join("worktree");
+        std::fs::create_dir(&worktree).unwrap();
+        std::fs::write(
+            worktree.join(".git"),
+            "gitdir: ../main/.git/worktrees/worktree\n",
+        )
+        .unwrap();
+        assert_eq!(
+            super::git_repository_root(&worktree),
+            Some(worktree.as_path())
+        );
+
+        let bare = temp.path().join("bare.git");
+        std::fs::create_dir_all(bare.join("objects")).unwrap();
+        std::fs::create_dir_all(bare.join("refs")).unwrap();
+        std::fs::write(bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(bare.join("config"), "[core]\n bare = true\n").unwrap();
+        assert_eq!(super::git_repository_root(&bare), Some(bare.as_path()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn history_file_is_private_and_symlinks_are_rejected() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("history");
+        secure_history_file(&path).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+        secure_history_file(&path).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let link = temp.path().join("history-link");
+        symlink(&path, &link).unwrap();
+        assert!(secure_history_file(&link).is_err());
+    }
 
     #[test]
     fn alt_e_opens_the_sparsh_owned_buffer_editor() {
@@ -533,6 +1211,58 @@ mod tests {
         assert_eq!(
             keybindings.find_binding(KeyModifiers::ALT, KeyCode::Char('e')),
             Some(ReedlineEvent::OpenEditor)
+        );
+    }
+
+    #[test]
+    fn stealth_blocks_disk_backed_editor_without_changing_normal_binding() {
+        let directory = tempfile::tempdir().unwrap();
+        let history = SharedHistory::new(
+            SparshHistory::open(directory.path().join("history"), 10, false).unwrap(),
+        );
+        let mut editor = PasteTrackingEmacs::new(
+            sparsh_emacs_keybindings(&[]),
+            Arc::new(AtomicBool::new(false)),
+            history.clone(),
+            crate::history::HistoryMenuState::default(),
+        );
+        let key = || {
+            ReedlineRawEvent::try_from(Event::Key(KeyEvent::new(
+                KeyCode::Char('e'),
+                KeyModifiers::ALT,
+            )))
+            .unwrap()
+        };
+        assert!(matches!(
+            editor.parse_event(key()),
+            ReedlineEvent::OpenEditor
+        ));
+        sparsh_core::HistoryAccess::set_stealth_mode(&history, true).unwrap();
+        assert!(matches!(editor.parse_event(key()),
+            ReedlineEvent::ExecuteHostCommand(command) if command == PRIVATE_EDITOR_BLOCKED));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn editor_buffer_is_private_and_truncated_before_use() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("buffer");
+        std::fs::write(&path, b"old-secret").unwrap();
+        secure_editor_buffer(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn shift_tab_moves_back_in_the_completion_menu() {
+        let keybindings = sparsh_emacs_keybindings(&[]);
+        assert_eq!(
+            keybindings.find_binding(KeyModifiers::SHIFT, KeyCode::BackTab),
+            Some(ReedlineEvent::MenuPrevious)
         );
     }
 
@@ -629,7 +1359,7 @@ mod tests {
         );
         assert_eq!(
             keybindings.find_binding(KeyModifiers::CONTROL, KeyCode::Char('r')),
-            Some(ReedlineEvent::SearchHistory)
+            Some(ReedlineEvent::Menu("history_menu".into()))
         );
         assert_eq!(
             keybindings.find_binding(KeyModifiers::NONE, KeyCode::Tab),
@@ -642,7 +1372,7 @@ mod tests {
 
     #[test]
     fn completion_menu_uses_high_contrast_option_styles() {
-        let styles = completion_menu_text_style();
+        let styles = completion_menu_text_style(&crate::Theme::colored());
 
         assert_eq!(styles.text_style, Style::new().fg(Color::White));
         assert_eq!(styles.description_style, Style::new().fg(Color::LightBlue));

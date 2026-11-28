@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use spar::ConfigValue;
 
 use crate::template::{suggest, Piece, Template, WidgetKind};
-use crate::PromptConfig;
+use crate::{PromptBackend, PromptConfig};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColorSpec {
@@ -196,7 +196,7 @@ impl Issues {
 
 fn as_section<'a>(value: &'a ConfigValue, path: &str, issues: &mut Issues) -> Option<&'a Section> {
     match value {
-        ConfigValue::Section(section) => Some(section),
+        ConfigValue::Object(section) => Some(section),
         other => {
             issues.push(
                 path,
@@ -285,6 +285,8 @@ pub(crate) fn parse_prompt(value: &ConfigValue) -> (PromptConfig, Vec<PromptIssu
         section,
         path,
         &[
+            "backend",
+            "nativeFactory",
             "showStatus",
             "showDuration",
             "durationThresholdMs",
@@ -296,6 +298,30 @@ pub(crate) fn parse_prompt(value: &ConfigValue) -> (PromptConfig, Vec<PromptIssu
         &mut issues,
     );
 
+    if let Some(value) = section.get("backend") {
+        prompt.backend = match value {
+            ConfigValue::Str(name) if name == "builtin" => PromptBackend::Builtin,
+            ConfigValue::Str(name) if name == "native" => PromptBackend::Native,
+            ConfigValue::Str(name) if name == "auto" => PromptBackend::Native,
+            _ => {
+                issues.push(
+                    "config.prompt.backend",
+                    "expected builtin or native (using native)",
+                    None,
+                );
+                PromptBackend::Native
+            }
+        };
+    }
+    if let Some(value) = section.get("nativeFactory") {
+        match value {
+            ConfigValue::Str(name) if !name.is_empty()
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') => {
+                prompt.native_factory = Some(name.clone());
+            }
+            _ => issues.push("config.prompt.nativeFactory", "must be a function name (ignored)", None),
+        }
+    }
     prompt.show_status = get_bool(section, "showStatus", path, prompt.show_status, &mut issues);
     if let Some(ms) = get_uint(
         section,
@@ -553,7 +579,7 @@ fn parse_slot(value: &ConfigValue, number: u8, issues: &mut Issues) -> SlotConfi
         SlotConfig::Broken { message }
     };
 
-    let ConfigValue::Section(section) = value else {
+    let ConfigValue::Object(section) = value else {
         return broken(
             issues,
             path,
@@ -640,7 +666,7 @@ mod tests {
     use super::*;
 
     fn sec(entries: &[(&str, ConfigValue)]) -> ConfigValue {
-        ConfigValue::Section(
+        ConfigValue::Object(
             entries
                 .iter()
                 .map(|(key, value)| (key.to_string(), value.clone()))
@@ -658,6 +684,28 @@ mod tests {
     }
     fn list(items: &[ConfigValue]) -> ConfigValue {
         ConfigValue::List(items.to_vec())
+    }
+
+    #[test]
+    fn root_prompt_selects_native_factory() {
+        let (prompt, issues) = parse_prompt(&sec(&[("nativeFactory", s("shellPromptConfig"))]));
+        assert!(issues.is_empty());
+        assert_eq!(prompt.native_factory.as_deref(), Some("shellPromptConfig"));
+        let (prompt, issues) = parse_prompt(&sec(&[("nativeFactory", s("bad/name"))]));
+        assert!(prompt.native_factory.is_none());
+        assert_eq!(issues.len(), 1);
+    }
+
+    #[test]
+    fn prompt_backend_selection_is_validated() {
+        let (prompt, issues) = parse_prompt(&sec(&[("backend", s("native"))]));
+        assert_eq!(prompt.backend, PromptBackend::Native);
+        assert!(issues.is_empty());
+        let (prompt, issues) = parse_prompt(&sec(&[("backend", s("unknown"))]));
+        assert_eq!(prompt.backend, PromptBackend::Native);
+        assert!(issues
+            .iter()
+            .any(|issue| issue.path == "config.prompt.backend"));
     }
 
     #[test]

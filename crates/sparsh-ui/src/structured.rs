@@ -164,8 +164,11 @@ fn render_inspect(value: &Value, theme: &Theme, options: &RenderOptions) -> Stri
 /// nested summaries, error fallbacks).
 pub(crate) fn plain_text(value: &Value) -> String {
     match value {
+        Value::Args(_) => value.render_display(),
         Value::Void => "void".into(),
         Value::Int(value) => value.to_string(),
+        Value::UInt(value) => value.to_string(),
+        Value::Fixed(value) => value.display(),
         Value::Float(value) => value.to_string(),
         Value::Bool(value) => value.to_string(),
         Value::String(value) => value.clone(),
@@ -190,7 +193,7 @@ pub(crate) fn plain_text(value: &Value) -> String {
             "Map{{{}}}",
             entries
                 .iter()
-                .map(|(key, value)| format!("{}: {}", plain_text(key), plain_text(value)))
+                .map(|(key, value)| format!("{}: {}", plain_text(&key), plain_text(value)))
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
@@ -213,12 +216,7 @@ pub(crate) fn plain_text(value: &Value) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
-        Value::Error {
-            message,
-            kind,
-            code,
-            ..
-        } => format!("error[{kind}:{code}] {message}"),
+        Value::Error(error) => format!("error[{}:{}] {}", error.kind, error.code, error.message),
         Value::Shell(_) => "<shell plan>".into(),
         Value::MixedShell(_) => "<mixed shell plan>".into(),
         Value::ShellProgram(_) => "<shell program>".into(),

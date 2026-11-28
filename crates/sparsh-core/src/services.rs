@@ -63,6 +63,7 @@ impl ShellServices {
     }
 
     pub(crate) fn apply_config(&mut self, config: &SparshConfig) -> Result<(), String> {
+        crate::set_match_mode(config.completion.match_mode);
         config.validate()?;
 
         let mut aliases = self.aliases.clone();
