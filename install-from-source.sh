@@ -48,7 +48,7 @@ done
 
 if [ "${SPAR_SKIP_NATIVE_BUILD:-0}" != 1 ]; then
   echo "Building the TCP native package for this host"
-  env -u CARGO_TARGET_DIR bash "$source_root/spar-libraries/packages/spar-tcp/build-package.sh"
+  CARGO_TARGET_DIR="$source_root/native-target" bash "$source_root/spar-libraries/packages/spar-tcp/build-package.sh"
 fi
 
 bin_dir=${SPAR_BIN_DIR:-"${HOME:?}/.local/bin"}
