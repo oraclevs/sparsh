@@ -18,6 +18,11 @@ jobs:
           path: spar
       - uses: actions/checkout@v4
         with:
+          repository: oraclevs/spar-ls
+          ref: beta-2026-12
+          path: spar-ls
+      - uses: actions/checkout@v4
+        with:
           repository: oraclevs/spar-command
           ref: main
           path: spar-command
