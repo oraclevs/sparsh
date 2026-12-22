@@ -1,8 +1,8 @@
 # Native prompt API (legacy v1 reference)
 
 This page records the earlier v1 prompt API and its `~/.sparsh` configuration.
-For the current typed V1 configuration and XDG paths, use the
-[Sparsh V1 configuration guide](README.md).
+For the current typed configuration and XDG paths, use the
+[Sparsh README](README.md).
 
 ## Select a prompt
 
@@ -82,7 +82,7 @@ The official `sparsh-themes` package exports `promptMinimal`, `promptGruvbox`, `
 
 [examples/native-prompt-phase2.spar](examples/native-prompt-phase2.spar) combines official directory, Git, and Rust modules with the standalone [community detector](examples/community-detector/README.md). It imports a child theme, registers its parent, applies a user override, and defines a nested left and right layout. Install the four packages under the aliases used by the example before loading it.
 
-In one PTY run with a fake `rustc`, `prompt timings` reported 28.689 ms for the cold Rust module and 0.030 ms for a cache hit. These are module timings, not shell startup or total redraw time. Startup and redraw PTY measurements are in [PROMPT_PHASE25_PERFORMANCE.md](PROMPT_PHASE25_PERFORMANCE.md). Large repository and theme-switch timing measurements remain open. Phase 3 release and debug redraw measurements are in [PROMPT_PHASE3_PERFORMANCE.md](PROMPT_PHASE3_PERFORMANCE.md).
+These timing observations describe the legacy prompt API. Use `prompt timings` with the current beta build to inspect module timings in your own configuration.
 
 ## Runtime and remaining limits
 
