@@ -26,13 +26,13 @@ clone() {
   echo "Unable to clone $name from $url at $ref" >&2
   return 1
 }
-clone spar "${SPAR_SOURCE_URL:-https://github.com/oraclevs/spar.git}" "${SPAR_SOURCE_REF:-beta}"
+clone spar "${SPAR_SOURCE_URL:-https://github.com/oraclevs/spar.git}" "${SPAR_SOURCE_REF:-beta-2026-12}"
 clone spar-command "${SPAR_COMMAND_SOURCE_URL:-https://github.com/oraclevs/spar-command.git}" "${SPAR_COMMAND_SOURCE_REF:-main}"
-clone spar-process "${SPAR_PROCESS_SOURCE_URL:-https://github.com/oraclevs/spar-process.git}" "${SPAR_PROCESS_SOURCE_REF:-beta}"
+clone spar-process "${SPAR_PROCESS_SOURCE_URL:-https://github.com/oraclevs/spar-process.git}" "${SPAR_PROCESS_SOURCE_REF:-beta-2026-12}"
 clone scoc "${SCOC_SOURCE_URL:-https://github.com/oraclevs/scoc.git}" "${SCOC_SOURCE_REF:-main}"
-clone spar-ls "${SPAR_LS_SOURCE_URL:-https://github.com/oraclevs/spar-ls.git}" "${SPAR_LS_SOURCE_REF:-beta}"
-clone sparsh "${SPARSH_SOURCE_URL:-https://github.com/oraclevs/sparsh.git}" "${SPARSH_SOURCE_REF:-beta}"
-clone spar-libraries "${SPAR_LIBRARIES_SOURCE_URL:-https://github.com/oraclevs/spar-libraries.git}" "${SPAR_LIBRARIES_SOURCE_REF:-beta}"
+clone spar-ls "${SPAR_LS_SOURCE_URL:-https://github.com/oraclevs/spar-ls.git}" "${SPAR_LS_SOURCE_REF:-beta-2026-12}"
+clone sparsh "${SPARSH_SOURCE_URL:-https://github.com/oraclevs/sparsh.git}" "${SPARSH_SOURCE_REF:-beta-2026-12}"
+clone spar-libraries "${SPAR_LIBRARIES_SOURCE_URL:-https://github.com/oraclevs/spar-libraries.git}" "${SPAR_LIBRARIES_SOURCE_REF:-beta-2026-12}"
 
 if ! diff -qr "$source_root/spar/stdlib" "$source_root/spar-libraries/stdlib" >/dev/null; then
   echo "Spar and spar-libraries contain different standard library sources; install matching beta revisions." >&2

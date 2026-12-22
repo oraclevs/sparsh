@@ -41,7 +41,7 @@ project/
   sparsh/
 ```
 
-Use the matching `beta` source for Spar, Sparsh, spar-ls, spar-process, and spar-libraries; use `main` for spar-command and SCOC. Copy `spar-libraries/sdk/spar-native-sys` to the sibling `spar-native-sys/` directory. The [source installer](install-from-source.sh) performs those steps.
+Use the matching `beta-2026-12` source for Spar, Sparsh, spar-ls, spar-process, and spar-libraries; use `main` for spar-command and SCOC. Copy `spar-libraries/sdk/spar-native-sys` to the sibling `spar-native-sys/` directory. The [source installer](install-from-source.sh) performs those steps.
 
 Then:
 

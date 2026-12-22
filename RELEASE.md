@@ -3,13 +3,13 @@
 The source installer checks for Git, Rust, Cargo, and a C compiler before downloading anything. It clones the Spar compiler, language server, shell, their local Rust dependencies, and `oraclevs/spar-libraries`. It builds `spar`, `spar-ls`, `sparsh`, and the TCP native module for the host, then installs the binaries, standard library sources, and the one first-party `sparsh` package.
 
 ```sh
-curl -fsSLo install-spar-beta.sh https://raw.githubusercontent.com/oraclevs/sparsh/beta/install-from-source.sh
+curl -fsSLo install-spar-beta.sh https://raw.githubusercontent.com/oraclevs/sparsh/beta-2026-12/install-from-source.sh
 bash install-spar-beta.sh
 ```
 
 The default binary directory is `~/.local/bin`. Set `SPAR_BIN_DIR` to choose another directory. Standard library and package sources go under `$SPA_HOME` when it is set, or `$XDG_DATA_HOME/spar` (`~/.local/share/spar` by default). The installers save any existing binaries as `NAME.backup.TIMESTAMP.PID` before replacing them. The source installer also backs up a previous `stdlib/` or `libraries/` directory.
 
-The installer uses the `beta` branches of Spar, Sparsh, spar-ls, spar-process, and spar-libraries; it uses `main` for spar-command and SCOC. Set `SPAR_SOURCE_REF`, `SPARSH_SOURCE_REF`, `SPAR_LS_SOURCE_REF`, `SPAR_PROCESS_SOURCE_REF`, or `SPAR_LIBRARIES_SOURCE_REF` to test another revision. The matching standard library check stops installation if Spar and spar-libraries disagree.
+The installer uses the `beta-2026-12` branches of Spar, Sparsh, spar-ls, spar-process, and spar-libraries; it uses `main` for spar-command and SCOC. Set `SPAR_SOURCE_REF`, `SPARSH_SOURCE_REF`, `SPAR_LS_SOURCE_REF`, `SPAR_PROCESS_SOURCE_REF`, or `SPAR_LIBRARIES_SOURCE_REF` to test another revision. The matching standard library check stops installation if Spar and spar-libraries disagree.
 
 Package sources are available locally under the Spar data directory. Spar's package manager still owns project dependencies and its global store. To use a package from GitHub, run `spar add` in a project, for example:
 
