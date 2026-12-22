@@ -111,8 +111,8 @@ impl TextBuffer {
             return String::new();
         };
         let mut text = String::new();
-        for row in start_row..=end_row {
-            let line = &self.lines[row];
+        for (offset, line) in self.lines[start_row..=end_row].iter().enumerate() {
+            let row = start_row + offset;
             let from = if row == start_row { start_column } else { 0 };
             let to = if row == end_row {
                 end_column

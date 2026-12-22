@@ -76,13 +76,20 @@ impl Completer for SparshCompleter {
                 }
             }
         }
-        if ACTIVE_COMPLETION_WORKERS
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                (count < MAX_COMPLETION_WORKERS).then_some(count + 1)
-            })
-            .is_err()
-        {
-            return Vec::new();
+        let mut count = ACTIVE_COMPLETION_WORKERS.load(Ordering::Acquire);
+        loop {
+            if count >= MAX_COMPLETION_WORKERS {
+                return Vec::new();
+            }
+            match ACTIVE_COMPLETION_WORKERS.compare_exchange_weak(
+                count,
+                count + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(observed) => count = observed,
+            }
         }
         let Ok(snapshot) = self.snapshot.read() else {
             ACTIVE_COMPLETION_WORKERS.fetch_sub(1, Ordering::AcqRel);
