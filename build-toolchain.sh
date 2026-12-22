@@ -8,6 +8,8 @@ case "$host" in
   *-unknown-linux-*|*-apple-darwin) ;;
   *) echo "sparsh toolchain archive is not supported on $host" >&2; exit 2 ;;
 esac
+target_dir=${CARGO_TARGET_DIR:-"$root/sparsh/target"}
+export CARGO_TARGET_DIR="$target_dir"
 for crate in spar spar-ls sparsh; do
   cargo build --release --locked --manifest-path "$root/$crate/Cargo.toml"
 done
@@ -17,9 +19,9 @@ mkdir -p "$root/sparsh/dist"
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/$name/bin" "$stage/$name/licenses" "$stage/$name/share/spar" "$stage/$name/share/sparsh/packages"
-cp "$root/spar/target/release/spar" "$stage/$name/bin/"
-cp "$root/spar-ls/target/release/spar-ls" "$stage/$name/bin/"
-cp "$root/sparsh/target/release/sparsh" "$stage/$name/bin/"
+cp "$target_dir/release/spar" "$stage/$name/bin/"
+cp "$target_dir/release/spar-ls" "$stage/$name/bin/"
+cp "$target_dir/release/sparsh" "$stage/$name/bin/"
 cp -R "$root/spar/stdlib" "$stage/$name/share/spar/stdlib"
 cp -R "$root/sparsh/packages/sparsh" "$stage/$name/share/sparsh/packages/sparsh"
 for crate in spar spar-ls sparsh; do
