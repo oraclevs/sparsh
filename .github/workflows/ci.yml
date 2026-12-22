@@ -44,8 +44,12 @@ jobs:
         working-directory: sparsh
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
         working-directory: sparsh
+      - run: cargo build --locked
+        working-directory: spar
       - run: cargo test --locked --workspace -- --test-threads=4
         working-directory: sparsh
+        env:
+          SPAR_BIN: ${{ github.workspace }}/spar/target/debug/spar
       - run: bash build-toolchain.sh
         working-directory: sparsh
       - run: sha256sum -c *.sha256

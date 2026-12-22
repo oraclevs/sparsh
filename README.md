@@ -36,18 +36,20 @@ project/
   spar-process/
   scoc/
   spar-native-sys/
+  spar-native-macros/
+  spar-native/
   spar-ls/
   spar-libraries/
   sparsh/
 ```
 
-Use the matching `beta-2026-12` source for Spar, Sparsh, spar-ls, spar-process, and spar-libraries; use `main` for spar-command and SCOC. Copy `spar-libraries/sdk/spar-native-sys` to the sibling `spar-native-sys/` directory. The [source installer](install-from-source.sh) performs those steps.
+Use the matching public `beta-2026-12` source for Spar, Sparsh, spar-ls, spar-process, and spar-libraries; the source installer currently uses `main` for spar-command and SCOC. Copy all three crates from `spar-libraries/sdk/` to sibling directories when running the full Spar test suite. The [source installer](install-from-source.sh) builds the binaries and copies the SDK crate needed for the build.
 
 Then:
 
 ```sh
 cd sparsh
-cargo build --release
+cargo build --release --locked
 ./target/release/sparsh --version
 ```
 

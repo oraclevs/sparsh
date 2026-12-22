@@ -14,6 +14,10 @@ fn sparsh() -> Command {
     command
 }
 
+fn spar() -> Command {
+    Command::new(std::env::var_os("SPAR_BIN").unwrap_or_else(|| "spar".into()))
+}
+
 fn write_source(home: &Path, source: &str) {
     let directory = home.join(".config/sparsh");
     std::fs::create_dir_all(&directory).unwrap();
@@ -1612,7 +1616,7 @@ fn theme_export_can_be_reimported_without_original_layers() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let checked = Command::new("spar")
+    let checked = spar()
         .args(["check", exported.to_str().unwrap()])
         .output()
         .unwrap();
@@ -1655,7 +1659,7 @@ fn theme_accent_and_pywal_errors_preserve_active_file() {
     );
     let first = std::fs::read(&active).unwrap();
     assert!(String::from_utf8_lossy(&first).contains("accent:"));
-    let checked = Command::new("spar")
+    let checked = spar()
         .args(["check", active.to_str().unwrap()])
         .output()
         .unwrap();
