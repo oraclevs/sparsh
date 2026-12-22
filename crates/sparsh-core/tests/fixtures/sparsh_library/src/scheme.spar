@@ -1,0 +1,21 @@
+use mod self::color::{Color, Ansi};
+
+/// The colors a theme is built from, by role. Your palette struct supplies the values:
+/// `ColorScheme(primary: Gruvbox().yellow, error: Gruvbox().red)`. Every field has a terminal-palette
+/// default, so a scheme may set only what it cares about.
+export struct ColorScheme {
+    primary: Color = Color.ansi(color: Ansi::BrightCyan);
+    secondary: Color = Color.ansi(color: Ansi::BrightBlue);
+    accent: Color = Color.ansi(color: Ansi::BrightMagenta);
+    background: Color = Color.terminal();
+    surface: Color = Color.terminal();
+    text: Color = Color.terminal();
+    muted: Color = Color.ansi(color: Ansi::BrightBlack);
+    border: Color = Color.ansi(color: Ansi::BrightBlack);
+    success: Color = Color.ansi(color: Ansi::BrightGreen);
+    warning: Color = Color.ansi(color: Ansi::BrightYellow);
+    error: Color = Color.ansi(color: Ansi::BrightRed);
+    info: Color = Color.ansi(color: Ansi::Cyan);
+    selectionText: Color = Color.terminal();
+    selectionBackground: Color = Color.ansi(color: Ansi::BrightBlack);
+};

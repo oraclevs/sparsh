@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: sparsh
+      - uses: actions/checkout@v4
+        with:
+          repository: oraclevs/spar
+          ref: beta
+          path: spar
+      - uses: actions/checkout@v4
+        with:
+          repository: oraclevs/spar-command
+          ref: main
+          path: spar-command
+      - uses: actions/checkout@v4
+        with:
+          repository: oraclevs/spar-process
+          ref: beta
+          path: spar-process
+      - uses: actions/checkout@v4
+        with:
+          repository: oraclevs/scoc
+          ref: main
+          path: scoc
+      - uses: actions/checkout@v4
+        with:
+          repository: oraclevs/spar-libraries
+          ref: beta
+          path: spar-libraries
+      - run: cp -R spar-libraries/sdk/spar-native-sys spar-native-sys
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --all -- --check
+        working-directory: sparsh
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+        working-directory: sparsh
+      - run: cargo test --locked --workspace -- --test-threads=4
+        working-directory: sparsh
+      - run: cargo build --locked --release
+        working-directory: sparsh

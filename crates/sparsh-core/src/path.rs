@@ -2,11 +2,15 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const EXECUTABLE_NAME_CACHE_TTL: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone)]
 struct ExecutableNameCache {
     generation: u64,
     cwd: PathBuf,
+    refreshed_at: Instant,
     names: BTreeSet<String>,
 }
 
@@ -112,8 +116,15 @@ impl PathService {
     }
 
     pub(crate) fn executable_names(&self, cwd: &Path) -> BTreeSet<String> {
+        let cwd_sensitive = self
+            .directories
+            .iter()
+            .any(|directory| !directory.is_absolute());
         if let Some(cached) = self.executable_names.borrow().as_ref() {
-            if cached.generation == self.generation && cached.cwd == cwd {
+            if cached.generation == self.generation
+                && (!cwd_sensitive || cached.cwd == cwd)
+                && cached.refreshed_at.elapsed() < EXECUTABLE_NAME_CACHE_TTL
+            {
                 return cached.names.clone();
             }
         }
@@ -141,6 +152,7 @@ impl PathService {
         *self.executable_names.borrow_mut() = Some(ExecutableNameCache {
             generation: self.generation,
             cwd: cwd.to_path_buf(),
+            refreshed_at: Instant::now(),
             names: names.clone(),
         });
         names
@@ -205,8 +217,12 @@ fn lexical_normalize(path: &Path) -> PathBuf {
 mod tests {
     use std::ffi::OsStr;
     use std::path::{Path, PathBuf};
+    #[cfg(unix)]
+    use std::time::Instant;
 
     use super::PathService;
+    #[cfg(unix)]
+    use super::EXECUTABLE_NAME_CACHE_TTL;
 
     #[test]
     fn mutation_preserves_order_and_changes_generation() {
@@ -288,12 +304,73 @@ mod tests {
         fs::set_permissions(&executable, permissions).unwrap();
 
         assert!(!path
-            .executable_names(Path::new("/"))
+            .executable_names(Path::new("/another-cwd"))
             .contains("new-command"));
         path.invalidate_executable_cache();
         assert!(path
             .executable_names(Path::new("/"))
             .contains("new-command"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn executable_names_refresh_after_external_add_and_remove() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = PathService::from_directories([temp.path()]);
+        assert!(path.executable_names(Path::new("/")).is_empty());
+
+        let executable = temp.path().join("external-command");
+        fs::write(&executable, "#!/bin/sh\n").unwrap();
+        let mut permissions = fs::metadata(&executable).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&executable, permissions).unwrap();
+
+        assert!(!path
+            .executable_names(Path::new("/"))
+            .contains("external-command"));
+        path.executable_names
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .refreshed_at = Instant::now() - EXECUTABLE_NAME_CACHE_TTL;
+        assert!(path
+            .executable_names(Path::new("/"))
+            .contains("external-command"));
+
+        fs::remove_file(&executable).unwrap();
+        path.executable_names
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .refreshed_at = Instant::now() - EXECUTABLE_NAME_CACHE_TTL;
+        assert!(!path
+            .executable_names(Path::new("/"))
+            .contains("external-command"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_path_entries_rescan_after_cwd_changes() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        fs::create_dir_all(first.join("bin")).unwrap();
+        fs::create_dir_all(second.join("bin")).unwrap();
+        let executable = first.join("bin/first-command");
+        fs::write(&executable, "#!/bin/sh\n").unwrap();
+        let mut permissions = fs::metadata(&executable).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&executable, permissions).unwrap();
+
+        let path = PathService::from_directories(["bin"]);
+        assert!(path.executable_names(&first).contains("first-command"));
+        assert!(!path.executable_names(&second).contains("first-command"));
     }
 
     #[test]

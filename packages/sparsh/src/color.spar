@@ -1,0 +1,16 @@
+fn hexDigit(value: string, index: int) -> int {
+    var digits: string = "0123456789abcdef";
+    var ch: string = value
+        .substring(start: index, end: some<int>(value: index + 1))
+        .toLowerCase();
+    return digits.indexOf(needle: ch).unwrapOr(fallback: -1);
+};
+
+export fn hexPair(value: string, index: int) -> int {
+    var high: int = hexDigit(value: value, index: index);
+    var low: int = hexDigit(value: value, index: index + 1);
+    if high < 0 || low < 0 {
+        return -1;
+    }
+    return high * 16 + low;
+};

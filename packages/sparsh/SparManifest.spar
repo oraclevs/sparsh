@@ -1,0 +1,1 @@
+var sparConfig: Record = { name: "sparsh"; version: "1.0.0"; kind: "library"; entry: "src/lib.spar"; };

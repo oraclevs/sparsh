@@ -1,0 +1,36 @@
+export enum SkipReason {
+    NotGitRepository,
+    NotRustProject,
+    NotFlutterProject,
+    NoActiveContext,
+    Disabled,
+    RuleMismatch,
+    NoProjectMarker
+};
+
+export enum ErrorKind {
+    ExecutableMissing,
+    Timeout,
+    PermissionDenied,
+    CommandFailed,
+    InvalidOutput,
+    UnsupportedPlatform,
+    Internal
+};
+
+export struct DetectorError {
+    kind: ErrorKind;
+    message: string;
+    detectorId: string;
+    command: Option<string> = none();
+    exitCode: Option<int> = none();
+    retryable: bool = false;
+    sourceContext: Option<string> = none();
+};
+
+/// What a detector found: data for the renderer, "does not apply here", or a failure.
+export enum DetectorOutcome {
+    Detected(data: Record),
+    NotApplicable(reason: SkipReason),
+    Failed(error: DetectorError)
+};

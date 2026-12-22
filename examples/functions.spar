@@ -1,15 +1,13 @@
-export function greet(prefix: str, name: str) -> str {
+fn greet(prefix: string, name: string) -> string {
     return "${prefix}, ${name}";
 };
 
-export function build(profile: str) -> shell {
-    return shell {
-        cargo build --profile "${profile}";
-    };
+fn build(profile: string) -> ShellResult<int, string> {
+    cargo build --profile "${profile}";
+    return ok(value: 0);
 };
 
-export function showFile(file: str) -> shell {
-    return shell {
-        cat "${file}";
-    };
+fn showFile(file: string) -> ShellResult<int, string> {
+    cat "${file}";
+    return ok(value: 0);
 };

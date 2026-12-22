@@ -1,0 +1,65 @@
+export fn shortenPath(
+    path: string,
+    home: string,
+    middle: bool,
+    maxColumns: int,
+    measureColumns: fn(text: string) -> int,
+) -> string {
+    if maxColumns <= 0 {
+        return "";
+    }
+    var mut shown: string = path;
+    if !home.isEmpty() {
+        if path == home {
+            shown = "~";
+        } else if path.startsWith(prefix: "${home}/") {
+            var suffix: string = path.substring(
+                start: home.length(),
+                end: none<int>(),
+            );
+            shown = "~${suffix}";
+        }
+    }
+    if measureColumns(text: shown) <= maxColumns {
+        return shown;
+    }
+    var mut leaf: string = "";
+    var mut parent: string = "";
+    for part in shown.split(separator: "/") {
+        if !part.isEmpty() {
+            parent = leaf;
+            leaf = part;
+        }
+    }
+    if middle && !leaf.isEmpty() {
+        var mut prefix: string = "…/";
+        if shown.startsWith(prefix: "~/") {
+            prefix = "~/…/";
+        }
+        var mut candidate: string = "${prefix}${parent}/${leaf}";
+        if !parent.isEmpty() && measureColumns(text: candidate) <= maxColumns {
+            return candidate;
+        }
+        candidate = "${prefix}${leaf}";
+        if measureColumns(text: candidate) <= maxColumns {
+            return candidate;
+        }
+    }
+    if measureColumns(text: leaf) <= maxColumns {
+        return leaf;
+    }
+    var mut clipped: string = "";
+    var mut index: int = 0;
+    while index < leaf.length() {
+        var character: string = leaf.substring(
+            start: index,
+            end: some<int>(value: index + 1),
+        );
+        if measureColumns(text: "${clipped}${character}…") > maxColumns {
+            break;
+        }
+        clipped = "${clipped}${character}";
+        index = index + 1;
+    }
+    return "${clipped}…";
+};

@@ -1,0 +1,38 @@
+use pkg sparsh::{
+    SparshConfig,
+    SparshPrompt,
+    SparshPromptLayoutNode,
+    SparshPromptThemeOverrides
+};
+use pkg sparshThemes::{ promptMinimal, promptGruvbox, promptCatppuccin, promptMonochrome, promptPowerline };
+use pkg sparshDetectors::{ directoryModule, gitModule, rustModule };
+use pkg communityDetector::{ justModule };
+
+fn configuration() -> SparshConfig {
+    return SparshConfig(prompt: some(value: SparshPrompt(
+        modules: [directoryModule(), gitModule(), rustModule(), justModule()],
+        enabled: [
+            "sparsh-detectors/directory",
+            "sparsh-detectors/git",
+            "sparsh-detectors/rust",
+            "community-example/just",
+        ],
+        theme: promptCatppuccin,
+        themes: [promptMinimal, promptGruvbox, promptMonochrome, promptPowerline],
+        themeOverrides: SparshPromptThemeOverrides(
+            marker: some(value: "> "),
+            layout: some(value: [
+                SparshPromptLayoutNode(kind: "module", value: "sparsh-detectors/directory"),
+                SparshPromptLayoutNode(kind: "module", value: "sparsh-detectors/git"),
+                SparshPromptLayoutNode(kind: "conditional", value: "sparsh-detectors/git", children: [1]),
+                SparshPromptLayoutNode(kind: "row", children: [0, 2]),
+                SparshPromptLayoutNode(kind: "left", children: [3]),
+                SparshPromptLayoutNode(kind: "module", value: "sparsh-detectors/rust"),
+                SparshPromptLayoutNode(kind: "module", value: "community-example/just"),
+                SparshPromptLayoutNode(kind: "row", children: [5, 6]),
+                SparshPromptLayoutNode(kind: "right", children: [7]),
+                SparshPromptLayoutNode(kind: "row", children: [4, 8]),
+            ]),
+        ),
+    )));
+};

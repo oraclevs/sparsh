@@ -24,6 +24,27 @@ pub fn is_multiline_paste_candidate(source: &str) -> bool {
     source.contains('\n') || source.contains('\r')
 }
 
+fn safe_paste_preview(source: &str) -> String {
+    let mut preview = String::with_capacity(source.len());
+    for character in source.chars() {
+        match character {
+            '\n' => preview.push('\n'),
+            '\\' => preview.push_str("\\\\"),
+            '\t' => preview.push_str("\\t"),
+            '\r' => preview.push_str("\\r"),
+            character
+                if character.is_control()
+                    || matches!(character, '\u{200e}' | '\u{200f}' | '\u{2028}' | '\u{2029}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') =>
+            {
+                preview.push_str(&format!("\\u{{{:x}}}", character as u32));
+            }
+            character => preview.push(character),
+        }
+    }
+    preview
+}
+
 /// Break a reviewed multiline paste into the submissions Sparsh would have
 /// received if the user entered the same text interactively line by line.
 /// Structurally incomplete Spar constructs remain grouped until they become
@@ -58,6 +79,7 @@ pub fn multiline_submissions(source: &str) -> Vec<String> {
 pub fn review_multiline_paste(
     source: &str,
     snapshot: &ShellUiSnapshot,
+    session: &sparsh_core::ShellSession,
 ) -> io::Result<Option<String>> {
     let stderr = io::stderr();
     let mut err = stderr.lock();
@@ -67,7 +89,7 @@ pub fn review_multiline_paste(
         source.lines().count().max(1)
     )?;
     writeln!(err, "---")?;
-    writeln!(err, "{source}")?;
+    writeln!(err, "{}", safe_paste_preview(source))?;
     writeln!(err, "---")?;
     write!(err, "[e]xecute, [d]edit, [c]ancel: ")?;
     err.flush()?;
@@ -78,7 +100,7 @@ pub fn review_multiline_paste(
     match parse_decision(&answer) {
         PasteDecision::Execute => Ok(Some(source.to_string())),
         PasteDecision::Cancel => Ok(None),
-        PasteDecision::Edit => match edit_paste(source, snapshot)? {
+        PasteDecision::Edit => match edit_paste(source, snapshot, session)? {
             PasteEditOutcome::Execute(source) => Ok(Some(source)),
             PasteEditOutcome::Save(source) => {
                 let path = save_paste_draft(&source)?;
@@ -102,8 +124,14 @@ fn parse_decision(input: &str) -> PasteDecision {
     }
 }
 
-fn edit_paste(source: &str, snapshot: &ShellUiSnapshot) -> io::Result<PasteEditOutcome> {
-    Ok(classify_editor_result(edit_text(source, true, snapshot)?))
+fn edit_paste(
+    source: &str,
+    snapshot: &ShellUiSnapshot,
+    session: &sparsh_core::ShellSession,
+) -> io::Result<PasteEditOutcome> {
+    Ok(classify_editor_result(edit_text(
+        source, true, snapshot, session,
+    )?))
 }
 
 fn classify_editor_result(result: Option<EditorResult>) -> PasteEditOutcome {
@@ -125,10 +153,16 @@ fn classify_editor_result(result: Option<EditorResult>) -> PasteEditOutcome {
 }
 
 fn save_paste_draft(source: &str) -> io::Result<PathBuf> {
-    let path = std::env::var_os("HOME")
+    let path = std::env::var_os("XDG_STATE_HOME")
+        .filter(|path| PathBuf::from(path).is_absolute())
         .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join(".sparsh")
+        .unwrap_or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir)
+                .join(".local/state")
+        })
+        .join("sparsh")
         .join("drafts")
         .join("last-paste.spar");
     if let Some(parent) = path.parent() {
@@ -154,6 +188,19 @@ mod tests {
         assert_eq!(parse_decision("execute"), PasteDecision::Execute);
         assert_eq!(parse_decision("edit"), PasteDecision::Edit);
         assert_eq!(parse_decision("anything else"), PasteDecision::Cancel);
+    }
+
+    #[test]
+    fn preview_escapes_terminal_controls_without_changing_execution_text() {
+        let source = "echo ok\x1b[2J\rhidden\t\u{202e}\\literal\nnext";
+        let preview = safe_paste_preview(source);
+        assert_eq!(
+            preview,
+            "echo ok\\u{1b}[2J\\rhidden\\t\\u{202e}\\\\literal\nnext"
+        );
+        assert!(!preview.contains('\x1b'));
+        assert!(!preview.contains('\r'));
+        assert_eq!(source.as_bytes()[7], 0x1b);
     }
 
     #[test]
@@ -185,22 +232,46 @@ mod tests {
     }
 
     #[test]
+    fn native_head_structured_pipeline_stays_one_pasted_submission() {
+        let source = "git log | from git-log | where(\n    predicate: |g| g.keys().contains(value: \"merge\"),\n);";
+        assert_eq!(multiline_submissions(source), vec![source.to_string()]);
+    }
+
+    #[test]
     fn structured_pipeline_stays_grouped_by_parser_completeness() {
-        let source = "users |>\n    take(2) |>\n    inspect()";
+        let source = "users |\n    take(count: 2) |\n    inspect()";
 
         assert_eq!(multiline_submissions(source), vec![source.to_string()]);
     }
 
     #[test]
     fn shell_block_stays_grouped_inside_multiline_paste() {
-        let source = "shell {\n    echo one;\n    echo two;\n}\npwd";
+        let source = "__shell {\n    echo one;\n    echo two;\n}\npwd";
 
         assert_eq!(
             multiline_submissions(source),
             vec![
-                "shell {\n    echo one;\n    echo two;\n}".to_string(),
+                "__shell {\n    echo one;\n    echo two;\n}".to_string(),
                 "pwd".to_string(),
             ]
+        );
+    }
+
+    #[test]
+    fn here_document_stays_grouped_inside_multiline_paste() {
+        let source = "cat <<'END'\nfirst line\nEND\necho done";
+        assert_eq!(
+            multiline_submissions(source),
+            vec!["cat <<'END'\nfirst line\nEND", "echo done"]
+        );
+    }
+
+    #[test]
+    fn backslash_continuation_stays_grouped_inside_multiline_paste() {
+        let source = "printf '%s' \\\nhello\necho done";
+        assert_eq!(
+            multiline_submissions(source),
+            vec!["printf '%s' \\\nhello", "echo done"]
         );
     }
 

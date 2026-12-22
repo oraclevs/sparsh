@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use spar::package::{commands, GitCommandProvider, NetworkPolicy, PackageProvider, PackageStore};
 
@@ -19,10 +19,8 @@ pub(super) fn pkg(
     context: &mut BuiltinContext<'_>,
     _: &BuiltinRegistry,
 ) -> BuiltinResult {
-    let Some(home) = context.services.environment.get("HOME").map(PathBuf::from) else {
-        return Err(error("pkg: HOME is not set"));
-    };
-    let root = crate::config_home::root_for_home(&home);
+    let root = crate::config_home::root_for(&context.services.environment)
+        .ok_or_else(|| error("pkg: XDG_CONFIG_HOME and HOME are not set"))?;
     let store = crate::config_home::store_for(&context.services.environment);
     let outcome = run(args, &root, &store, &GitCommandProvider::default())?;
     if outcome.changed {
@@ -112,8 +110,8 @@ mod tests {
         let tools = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tools.path().join("src")).unwrap();
         std::fs::write(
-            tools.path().join("spar.package.spar"),
-            "struct Package: SparPackage {\n    name = \"my-tools\";\n    version = \"1.0.0\";\n    kind = \"library\";\n};\n",
+            tools.path().join("SparManifest.spar"),
+            "var sparConfig: Record = { name: \"my-tools\"; version: \"1.0.0\"; kind: \"library\"; };\n",
         )
         .unwrap();
         std::fs::write(
@@ -125,7 +123,9 @@ mod tests {
             home.path().join("data"),
             home.path().join("cache"),
         ));
-        crate::config_home::prepare(home.path(), &store).unwrap();
+        let environment =
+            crate::environment::EnvironmentService::from_pairs([("HOME", home.path().as_os_str())]);
+        crate::config_home::prepare_for(&environment, &store).unwrap();
         (home, tools, store)
     }
 
@@ -136,12 +136,12 @@ mod tests {
     #[test]
     fn add_writes_manifest_and_lock_and_requests_reload() {
         let (home, tools, store) = fixture();
-        let root = home.path().join(".sparsh");
+        let root = home.path().join(".config/sparsh");
         let request = format!("path:{}", tools.path().display());
         let outcome = run_ok(&root, &store, &["add", "myTools", &request]);
         assert!(outcome.changed);
         assert!(outcome.text.contains("myTools"), "{}", outcome.text);
-        let manifest = std::fs::read_to_string(root.join("spar.package.spar")).unwrap();
+        let manifest = std::fs::read_to_string(root.join("SparManifest.spar")).unwrap();
         assert!(manifest.contains("myTools"), "{manifest}");
         let tree = run_ok(&root, &store, &["tree"]);
         assert!(!tree.changed);
@@ -151,7 +151,7 @@ mod tests {
     #[test]
     fn remove_drops_the_dependency() {
         let (home, tools, store) = fixture();
-        let root = home.path().join(".sparsh");
+        let root = home.path().join(".config/sparsh");
         let request = format!("path:{}", tools.path().display());
         run_ok(&root, &store, &["add", "myTools", &request]);
         let outcome = run_ok(&root, &store, &["remove", "myTools"]);
@@ -162,7 +162,7 @@ mod tests {
     #[test]
     fn install_offline_succeeds_for_a_locked_path_dependency() {
         let (home, tools, store) = fixture();
-        let root = home.path().join(".sparsh");
+        let root = home.path().join(".config/sparsh");
         let request = format!("path:{}", tools.path().display());
         run_ok(&root, &store, &["add", "myTools", &request]);
         let outcome = run_ok(&root, &store, &["install", "--offline"]);
@@ -172,7 +172,7 @@ mod tests {
     #[test]
     fn update_reresolves() {
         let (home, tools, store) = fixture();
-        let root = home.path().join(".sparsh");
+        let root = home.path().join(".config/sparsh");
         let request = format!("path:{}", tools.path().display());
         run_ok(&root, &store, &["add", "myTools", &request]);
         assert!(run_ok(&root, &store, &["update"]).changed);
@@ -182,8 +182,8 @@ mod tests {
     #[test]
     fn add_with_a_bad_request_changes_nothing() {
         let (home, _tools, store) = fixture();
-        let root = home.path().join(".sparsh");
-        let before = std::fs::read_to_string(root.join("spar.package.spar")).unwrap();
+        let root = home.path().join(".config/sparsh");
+        let before = std::fs::read_to_string(root.join("SparManifest.spar")).unwrap();
         let error = run(
             &args(&["add", "x", "not-a-request"]),
             &root,
@@ -194,7 +194,7 @@ mod tests {
         .expect("bad request must fail");
         assert_eq!(error.status, 1);
         assert_eq!(
-            std::fs::read_to_string(root.join("spar.package.spar")).unwrap(),
+            std::fs::read_to_string(root.join("SparManifest.spar")).unwrap(),
             before
         );
     }
@@ -202,7 +202,7 @@ mod tests {
     #[test]
     fn usage_errors() {
         let (home, _tools, store) = fixture();
-        let root = home.path().join(".sparsh");
+        let root = home.path().join(".config/sparsh");
         for bad in [
             vec![],
             vec!["add", "only-alias"],

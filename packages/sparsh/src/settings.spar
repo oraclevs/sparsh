@@ -1,0 +1,30 @@
+export fn isCommandName(value: string) -> bool {
+    return !value.isEmpty()
+        && !value.contains(needle: " ")
+        && !value.contains(needle: "\t")
+        && !value.contains(needle: "\n")
+        && !value.contains(needle: "\r");
+};
+
+export fn isEnvironmentName(value: string) -> bool {
+    if value.isEmpty() {
+        return false;
+    }
+    var first: string = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_";
+    var rest: string = first + "0123456789";
+    var mut index: int = 0;
+    while index < value.length() {
+        var character: string = value.substring(
+            start: index,
+            end: some<int>(value: index + 1),
+        );
+        if index == 0 && first.indexOf(needle: character).isNone() {
+            return false;
+        }
+        if index > 0 && rest.indexOf(needle: character).isNone() {
+            return false;
+        }
+        index = index + 1;
+    }
+    return true;
+};

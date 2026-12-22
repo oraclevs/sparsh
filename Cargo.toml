@@ -3,7 +3,7 @@ members = [".", "crates/sparsh-core", "crates/sparsh-ui"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.0"
+version = "2.0.1-beta.1"
 edition = "2021"
 license = "MIT"
 rust-version = "1.85"
@@ -25,8 +25,9 @@ name = "sparsh"
 path = "src/main.rs"
 
 [dependencies]
-sparsh-core = { path = "crates/sparsh-core", version = "0.1.0" }
-sparsh-ui = { path = "crates/sparsh-ui", version = "0.1.0" }
+sparsh-core = { path = "crates/sparsh-core", version = "2.0.1-beta.1" }
+sparsh-ui = { path = "crates/sparsh-ui", version = "2.0.1-beta.1" }
 
 [dev-dependencies]
 tempfile = "3"
+serde_json = "1"

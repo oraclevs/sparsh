@@ -1,0 +1,74 @@
+.TH SPARSH 1 "November 2026" "Sparsh" "User Commands"
+.SH NAME
+sparsh \- the interactive Spar shell
+.SH SYNOPSIS
+.B sparsh
+.RI [ options ]
+.SH DESCRIPTION
+Run an interactive Sparsh shell, execute a command, or manage its active theme.
+Use one pipe operator, \fB|\fR, for external byte streams and Spar values. Use
+\fBfrom FORMAT\fR and \fBto FORMAT\fR to cross between bytes and values.
+.SH OPTIONS
+.TP
+.BI "-c " command
+Execute one command and exit.
+.TP
+.B --login
+Start as a login shell.
+.TP
+.BI "--remote-command " command
+Execute a remote command.
+.TP
+.B --help
+Show command line help.
+.TP
+.B --version
+Show the installed version.
+.SH COMMANDS
+.TP
+.B theme
+Manage the active shell theme without starting an interactive session.
+.SH BUILTINS
+.TP
+.B completions update [COMMAND]
+Scan installed manual pages (and the --help of rustup, spar and sparsh) and regenerate command, subcommand and option completions.
+.TP
+.B completions list | inspect COMMAND | clear-cache
+Inspect or clear generated completion specifications.
+.TP
+.B completions doctor
+Report which sparsh binary this session runs, whether it is the installed one, the match mode, the specification cache and the state of your completions.spar and its callbacks.
+.TP
+.B completions debug INPUT [CURSOR]
+Explain what Tab would do for INPUT: the command, subcommand and argument, the specification used, the expected value type, the provider, whether files are allowed, candidate counts and timing. Alias: completion.
+.TP
+.B theme list | set NAME | set default
+List or change the active shell theme.
+.TP
+.B prompt layout set compact | twoLine
+Change prompt structure for the current session without changing its palette.
+.TP
+.B cd [DIR|-|NAME]
+Change directory. A relative directory takes precedence over a saved bookmark.
+.TP
+.B cd -s [NAME] | --saved NAME | --list | --forget NAME | --migrate-z
+Save, open, list, remove, or explicitly import directory bookmarks.
+.TP
+.B config status | doctor | migrate | generations | rollback [ID]
+Inspect or recover the typed XDG configuration. Migration copies the legacy
+configuration after validation.
+.SH FILES
+.TP
+.I $XDG_CONFIG_HOME/sparsh/config.spar
+Main shell configuration.
+.TP
+.I $XDG_CONFIG_HOME/sparsh/completions.spar
+Optional Spar completion definitions and callbacks.
+.TP
+.I $XDG_CACHE_HOME/sparsh/.compiled/
+Generated configuration, manual pages and completion specifications.
+.TP
+.I $XDG_STATE_HOME/sparsh/
+Persistent shell history and theme state.
+.SH SEE ALSO
+.BR spar (1)
