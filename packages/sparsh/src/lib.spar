@@ -1,0 +1,1582 @@
+// Sparsh's public configuration and terminal value types live in one package.
+// Shell effects and terminal I/O are implemented by the Sparsh runtime.
+use pkg std::terminal::{ supportsColor, width, height };
+use pkg std::env::{ getOr };
+use mod self::prompt::status::{ durationText, durationMicros, statusText };
+use mod self::prompt::path::{ shortenPath };
+use mod self::color::{ hexPair };
+use mod self::settings::{ isCommandName, isEnvironmentName };
+use mod self::terminal::{ spaces };
+
+export enum ColorRole {
+    Foreground,
+    Muted,
+    Accent,
+    Success,
+    Warning,
+    Error
+};
+
+export enum PromptSegmentKind {
+    Path,
+    Git,
+    Project,
+    Runtime,
+    PackageVersion,
+    Clock,
+    Status,
+    Duration,
+    Literal
+};
+
+export enum PromptAlignment {
+    Left,
+    Right
+};
+
+export enum PathFolding {
+    None,
+    Home,
+    Middle
+};
+
+export struct PromptSegment {
+    kind: PromptSegmentKind = PromptSegmentKind::Path;
+    text: string = "";
+    role: ColorRole = ColorRole::Foreground;
+    visible: bool = true;
+};
+
+export struct PromptRow {
+    segments: List<PromptSegment> = [PromptSegment()];
+    rightSegments: List<PromptSegment> = [];
+    alignment: PromptAlignment = PromptAlignment::Left;
+    separator: string = " ";
+};
+
+export struct PromptLayout {
+    name: string = "custom";
+    rows: List<PromptRow> = [PromptRow()];
+    promptSymbol: string = "❯";
+    continuationSymbol: string = ">";
+    spacing: int = 1;
+    pathFolding: PathFolding = PathFolding::Home;
+    icons: bool = false;
+    nerdFont: bool = true;
+    glyphWidth: int = 1;
+};
+
+impl PromptLayout {
+    export fn singleLine() -> Self {
+        return Self(name: "singleLine");
+    };
+    export fn twoLine() -> Self {
+        return Self(name: "twoLine", rows: [
+            PromptRow(segments: [
+                PromptSegment(kind: PromptSegmentKind::Path),
+                PromptSegment(
+                    kind: PromptSegmentKind::Git,
+                    role: ColorRole::Accent,
+                )
+            ]),
+            PromptRow(segments: [
+                PromptSegment(
+                    kind: PromptSegmentKind::Status,
+                    role: ColorRole::Error,
+                )
+            ])
+        ]);
+    };
+    export fn compact() -> Self {
+        return Self(
+            name: "compact",
+            rows: [
+                PromptRow(segments: [
+                    PromptSegment(kind: PromptSegmentKind::Path)
+                ])
+            ],
+            spacing: 0,
+            pathFolding: PathFolding::Middle,
+        );
+    };
+    export fn withRows(self, rows: List<PromptRow>) -> Self {
+        return Self(
+            name: self.name,
+            rows: rows,
+            promptSymbol: self.promptSymbol,
+            continuationSymbol: self.continuationSymbol,
+            spacing: self.spacing,
+            pathFolding: self.pathFolding,
+            icons: self.icons,
+            nerdFont: self.nerdFont,
+            glyphWidth: self.glyphWidth,
+        );
+    };
+    export fn withNerdFont(self, enabled: bool) -> Self {
+        return Self(
+            name: self.name,
+            rows: self.rows,
+            promptSymbol: self.promptSymbol,
+            continuationSymbol: self.continuationSymbol,
+            spacing: self.spacing,
+            pathFolding: self.pathFolding,
+            icons: self.icons,
+            nerdFont: enabled,
+            glyphWidth: self.glyphWidth,
+        );
+    };
+    export fn powerline() -> Self {
+        return Self(
+            name: "powerline",
+            rows: [
+                PromptRow(
+                    segments: [
+                        PromptSegment(
+                            kind: PromptSegmentKind::Path,
+                            role: ColorRole::Accent,
+                        ),
+                        PromptSegment(
+                            kind: PromptSegmentKind::Git,
+                            role: ColorRole::Success,
+                        ),
+                        PromptSegment(
+                            kind: PromptSegmentKind::Project,
+                            role: ColorRole::Muted,
+                        ),
+                        PromptSegment(
+                            kind: PromptSegmentKind::Runtime,
+                            role: ColorRole::Muted,
+                        ),
+                        PromptSegment(
+                            kind: PromptSegmentKind::Status,
+                            role: ColorRole::Error,
+                        ),
+                        PromptSegment(
+                            kind: PromptSegmentKind::Duration,
+                            role: ColorRole::Muted,
+                        )
+                    ],
+                    separator: "  ",
+                ),
+                PromptRow(segments: [
+                    PromptSegment(kind: PromptSegmentKind::Literal)
+                ])
+            ],
+            pathFolding: PathFolding::Middle,
+            icons: true,
+        );
+    };
+    export fn pure() -> Self {
+        return Self(
+            name: "pure",
+            rows: [
+                PromptRow(
+                    segments: [
+                        PromptSegment(
+                            kind: PromptSegmentKind::Path,
+                            role: ColorRole::Accent,
+                        ),
+                        PromptSegment(
+                            kind: PromptSegmentKind::Git,
+                            role: ColorRole::Muted,
+                        ),
+                        PromptSegment(
+                            kind: PromptSegmentKind::Duration,
+                            role: ColorRole::Muted,
+                        )
+                    ],
+                    separator: "  ",
+                ),
+                PromptRow(segments: [
+                    PromptSegment(kind: PromptSegmentKind::Literal)
+                ])
+            ],
+            pathFolding: PathFolding::Middle,
+            icons: true,
+        );
+    };
+    export fn rightDock() -> Self {
+        return Self(
+            name: "rightDock",
+            rows: [
+                PromptRow(
+                    segments: [
+                        PromptSegment(kind: PromptSegmentKind::Literal)
+                    ],
+                    rightSegments: [
+                        PromptSegment(
+                            kind: PromptSegmentKind::Status,
+                            role: ColorRole::Error,
+                        ),
+                        PromptSegment(
+                            kind: PromptSegmentKind::Duration,
+                            role: ColorRole::Muted,
+                        ),
+                        PromptSegment(
+                            kind: PromptSegmentKind::Path,
+                            role: ColorRole::Accent,
+                        ),
+                        PromptSegment(
+                            kind: PromptSegmentKind::Git,
+                            role: ColorRole::Success,
+                        )
+                    ],
+                    separator: "  ",
+                )
+            ],
+            pathFolding: PathFolding::Middle,
+            icons: true,
+        );
+    };
+    export fn jetpack() -> Self {
+        return Self(
+            name: "jetpack",
+            rows: [PromptRow(
+                segments: [PromptSegment(kind: PromptSegmentKind::Literal)],
+                rightSegments: [
+                    PromptSegment(kind: PromptSegmentKind::Status, role: ColorRole::Error),
+                    PromptSegment(kind: PromptSegmentKind::Duration, role: ColorRole::Muted),
+                    PromptSegment(kind: PromptSegmentKind::Project, text: "□ ", role: ColorRole::Accent),
+                    PromptSegment(kind: PromptSegmentKind::Git, text: "△ ", role: ColorRole::Muted),
+                    PromptSegment(kind: PromptSegmentKind::PackageVersion, role: ColorRole::Warning),
+                    PromptSegment(kind: PromptSegmentKind::Runtime, role: ColorRole::Success),
+                    PromptSegment(kind: PromptSegmentKind::Clock, role: ColorRole::Muted)
+                ],
+                separator: " ",
+            )],
+            promptSymbol: "◉",
+            continuationSymbol: "›",
+            spacing: 0,
+            pathFolding: PathFolding::Middle,
+            icons: true,
+        );
+    };
+    export fn splitBar() -> Self {
+        return Self(
+            name: "splitBar",
+            rows: [
+                PromptRow(
+                    segments: [
+                        PromptSegment(
+                            kind: PromptSegmentKind::Path,
+                            role: ColorRole::Accent,
+                        ),
+                        PromptSegment(
+                            kind: PromptSegmentKind::Git,
+                            role: ColorRole::Success,
+                        )
+                    ],
+                    rightSegments: [
+                        PromptSegment(
+                            kind: PromptSegmentKind::Status,
+                            role: ColorRole::Error,
+                        ),
+                        PromptSegment(
+                            kind: PromptSegmentKind::Duration,
+                            role: ColorRole::Muted,
+                        ),
+                        PromptSegment(
+                            kind: PromptSegmentKind::Project,
+                            role: ColorRole::Accent,
+                        ),
+                        PromptSegment(
+                            kind: PromptSegmentKind::Runtime,
+                            role: ColorRole::Muted,
+                        ),
+                        PromptSegment(
+                            kind: PromptSegmentKind::Clock,
+                            role: ColorRole::Muted,
+                        )
+                    ],
+                    separator: "  ",
+                ),
+                PromptRow(segments: [
+                    PromptSegment(kind: PromptSegmentKind::Literal)
+                ])
+            ],
+            pathFolding: PathFolding::Middle,
+            icons: true,
+        );
+    };
+};
+
+export struct PromptConfig {
+    layout: PromptLayout = PromptLayout();
+    transient: bool = false;
+    showStatus: bool = true;
+    showDuration: bool = true;
+    durationThresholdMs: int = 2000;
+};
+
+impl PromptConfig {
+    export fn withLayout(self, layout: PromptLayout) -> Self {
+        return Self(
+            layout: layout,
+            transient: self.transient,
+            showStatus: self.showStatus,
+            showDuration: self.showDuration,
+            durationThresholdMs: self.durationThresholdMs,
+        );
+    };
+};
+
+export enum ConfigErrorKind {
+    InvalidColor,
+    InvalidSetting
+};
+
+export struct ConfigError {
+    kind: ConfigErrorKind;
+    field: string;
+    message: string;
+};
+
+// The channels are private: callers must use a validated factory.
+export struct Color {
+    private red: int = 0;
+    private green: int = 0;
+    private blue: int = 0;
+};
+
+fn colorError(field: string) -> ConfigError {
+    return ConfigError(
+        kind: ConfigErrorKind::InvalidColor,
+        field: field,
+        message: "color channel must be between 0 and 255",
+    );
+};
+
+impl Color {
+    export fn rgb(
+        red: int,
+        green: int,
+        blue: int,
+    ) -> Result<Self, ConfigError> {
+        if red < 0 || red > 255 {
+            return err<Color, ConfigError>(error: colorError(field: "red"));
+        }
+        if green < 0 || green > 255 {
+            return err<Color, ConfigError>(error: colorError(field: "green"));
+        }
+        if blue < 0 || blue > 255 {
+            return err<Color, ConfigError>(error: colorError(field: "blue"));
+        }
+        return ok<Color, ConfigError>(value: Self(
+            red: red,
+            green: green,
+            blue: blue,
+        ));
+    };
+    export fn fromHex(value: string) -> Result<Self, ConfigError> {
+        var mut start: int = 0;
+        if value.startsWith(prefix: "#") {
+            start = 1;
+        }
+        if value.length() - start != 6 {
+            return err<Color, ConfigError>(error: ConfigError(
+                kind: ConfigErrorKind::InvalidColor,
+                field: "hex",
+                message: "expected six hexadecimal digits",
+            ));
+        }
+        var red: int = hexPair(value: value, index: start);
+        var green: int = hexPair(value: value, index: start + 2);
+        var blue: int = hexPair(value: value, index: start + 4);
+        if red < 0 || green < 0 || blue < 0 {
+            return err<Color, ConfigError>(error: ConfigError(
+                kind: ConfigErrorKind::InvalidColor,
+                field: "hex",
+                message: "invalid hexadecimal digit",
+            ));
+        }
+        return ok<Color, ConfigError>(value: Self(
+            red: red,
+            green: green,
+            blue: blue,
+        ));
+    };
+    export fn red(self) -> int {
+        return self.red;
+    };
+    export fn green(self) -> int {
+        return self.green;
+    };
+    export fn blue(self) -> int {
+        return self.blue;
+    };
+    export fn mix(self, other: Self, percent: int) -> Self {
+        var mut weight: int = percent;
+        if weight < 0 {
+            weight = 0;
+        }
+        if weight > 100 {
+            weight = 100;
+        }
+        return Self(
+            red: (self.red * (100 - weight) + other.red * weight) / 100,
+            green: (self.green * (100 - weight) + other.green * weight) / 100,
+            blue: (self.blue * (100 - weight) + other.blue * weight) / 100,
+        );
+    };
+    export fn lighten(self, percent: int) -> Self {
+        return self.mix(
+            other: Self(red: 255, green: 255, blue: 255),
+            percent: percent,
+        );
+    };
+    export fn darken(self, percent: int) -> Self {
+        return self.mix(other: Self(), percent: percent);
+    };
+};
+
+export struct PromptPalette {
+    foreground: Color = Color(red: 225, green: 230, blue: 235);
+    muted: Color = Color(red: 125, green: 135, blue: 145);
+    accent: Color = Color(red: 90, green: 180, blue: 245);
+    success: Color = Color(red: 105, green: 200, blue: 130);
+    warning: Color = Color(red: 240, green: 195, blue: 85);
+    error: Color = Color(red: 235, green: 105, blue: 105);
+};
+
+export struct ShellPalette {
+    foreground: Color = Color(red: 225, green: 230, blue: 235);
+    accent: Color = Color(red: 90, green: 180, blue: 245);
+};
+
+export struct SyntaxPalette {
+    command: Color = Color(red: 105, green: 200, blue: 130);
+    stringLiteral: Color = Color(red: 240, green: 195, blue: 85);
+    error: Color = Color(red: 235, green: 105, blue: 105);
+};
+
+export struct CompletionPalette {
+    selected: Color = Color(red: 90, green: 180, blue: 245);
+    matched: Color = Color(red: 240, green: 195, blue: 85);
+    description: Color = Color(red: 125, green: 135, blue: 145);
+};
+
+export struct Theme {
+    name: string = "default";
+    prompt: PromptPalette = PromptPalette();
+    shell: ShellPalette = ShellPalette();
+    syntax: SyntaxPalette = SyntaxPalette();
+    completion: CompletionPalette = CompletionPalette();
+};
+
+fn builtInTheme(
+    name: string,
+    foreground: Color,
+    muted: Color,
+    accent: Color,
+    success: Color,
+    warning: Color,
+    error: Color,
+    stringLiteral: Color,
+) -> Theme {
+    return Theme(
+        name: name,
+        prompt: PromptPalette(
+            foreground: foreground,
+            muted: muted,
+            accent: accent,
+            success: success,
+            warning: warning,
+            error: error,
+        ),
+        shell: ShellPalette(foreground: foreground, accent: accent),
+        syntax: SyntaxPalette(
+            command: success,
+            stringLiteral: stringLiteral,
+            error: error,
+        ),
+        completion: CompletionPalette(
+            selected: accent,
+            matched: warning,
+            description: muted,
+        ),
+    );
+};
+
+impl Theme {
+    export fn graphite() -> Self {
+        return builtInTheme(
+            name: "graphite",
+            foreground: Color.fromHex(value: "#dde3eb").unwrap(),
+            muted: Color.fromHex(value: "#8995a5").unwrap(),
+            accent: Color.fromHex(value: "#80aef0").unwrap(),
+            success: Color.fromHex(value: "#8ccca8").unwrap(),
+            warning: Color.fromHex(value: "#e8c07d").unwrap(),
+            error: Color.fromHex(value: "#ed8e91").unwrap(),
+            stringLiteral: Color.fromHex(value: "#d8bb91").unwrap(),
+        );
+    };
+    export fn ocean() -> Self {
+        return builtInTheme(
+            name: "ocean",
+            foreground: Color.fromHex(value: "#d7eaf0").unwrap(),
+            muted: Color.fromHex(value: "#8daab7").unwrap(),
+            accent: Color.fromHex(value: "#55c6c1").unwrap(),
+            success: Color.fromHex(value: "#8ad7a3").unwrap(),
+            warning: Color.fromHex(value: "#e5c47a").unwrap(),
+            error: Color.fromHex(value: "#f08f94").unwrap(),
+            stringLiteral: Color.fromHex(value: "#e6cf9a").unwrap(),
+        );
+    };
+    export fn ember() -> Self {
+        return builtInTheme(
+            name: "ember",
+            foreground: Color.fromHex(value: "#f2dfca").unwrap(),
+            muted: Color.fromHex(value: "#b8a08f").unwrap(),
+            accent: Color.fromHex(value: "#f3a75f").unwrap(),
+            success: Color.fromHex(value: "#afcc8b").unwrap(),
+            warning: Color.fromHex(value: "#edc26c").unwrap(),
+            error: Color.fromHex(value: "#ed867e").unwrap(),
+            stringLiteral: Color.fromHex(value: "#efc18b").unwrap(),
+        );
+    };
+    export fn daylight() -> Self {
+        return builtInTheme(
+            name: "daylight",
+            foreground: Color.fromHex(value: "#263445").unwrap(),
+            muted: Color.fromHex(value: "#596b7e").unwrap(),
+            accent: Color.fromHex(value: "#155f9a").unwrap(),
+            success: Color.fromHex(value: "#237447").unwrap(),
+            warning: Color.fromHex(value: "#946016").unwrap(),
+            error: Color.fromHex(value: "#a93040").unwrap(),
+            stringLiteral: Color.fromHex(value: "#86521e").unwrap(),
+        );
+    };
+    export fn withAccent(self, accent: Color) -> Self {
+        return Self(
+            name: self.name,
+            prompt: PromptPalette(
+                foreground: self.prompt.foreground,
+                muted: self.prompt.muted,
+                accent: accent,
+                success: self.prompt.success,
+                warning: self.prompt.warning,
+                error: self.prompt.error,
+            ),
+            shell: ShellPalette(
+                foreground: self.shell.foreground,
+                accent: accent,
+            ),
+            syntax: self.syntax,
+            completion: self.completion,
+        );
+    };
+};
+
+export enum DetectorRefresh {
+    OnDirectoryChange,
+    Periodic,
+    Manual
+};
+
+export struct GitDetectorConfig {
+    enabled: bool = true;
+    refresh: DetectorRefresh = DetectorRefresh::OnDirectoryChange;
+    timeoutMs: int = 100;
+    cacheTtlMs: int = 1000;
+};
+
+export struct ProjectDetectorConfig {
+    enabled: bool = true;
+    refresh: DetectorRefresh = DetectorRefresh::OnDirectoryChange;
+    timeoutMs: int = 100;
+    cacheTtlMs: int = 1000;
+};
+
+export struct DetectorConfig {
+    git: GitDetectorConfig = GitDetectorConfig();
+    project: ProjectDetectorConfig = ProjectDetectorConfig();
+};
+
+export enum DetectorAvailability {
+    Available,
+    NotApplicable,
+    Unavailable,
+    Failed
+};
+
+export enum DetectorErrorKind {
+    TimedOut,
+    ToolMissing,
+    Failed
+};
+
+export struct DetectorError {
+    kind: DetectorErrorKind;
+    message: string = "";
+};
+
+export struct DetectorContext {
+    workingDirectory: string = "";
+    generation: int = 0;
+};
+
+export enum ProjectKind {
+    Unknown,
+    Rust,
+    Node,
+    Spar,
+    Python,
+    Bun,
+    Deno,
+    Dart,
+    Flutter,
+    Go,
+    Cpp,
+    Java,
+    Kotlin,
+    Zig,
+    Swift,
+    Ruby,
+    Php,
+    DotNet,
+    Other
+};
+
+// These values are runtime snapshots; detector configuration never performs I/O.
+export struct GitState {
+    availability: DetectorAvailability = DetectorAvailability::NotApplicable;
+    context: DetectorContext = DetectorContext();
+    error: Option<DetectorError> = none<DetectorError>();
+    branch: string = "";
+    dirty: bool = false;
+    staged: int = 0;
+    modified: int = 0;
+    untracked: int = 0;
+    conflicts: int = 0;
+    ahead: int = 0;
+    behind: int = 0;
+};
+
+impl GitState {
+    export fn details(self) -> string {
+        var mut parts: List<string> = [];
+        if self.staged > 0 { parts.append(value: "+${self.staged}"); }
+        if self.modified > 0 { parts.append(value: "~${self.modified}"); }
+        if self.untracked > 0 { parts.append(value: "?${self.untracked}"); }
+        if self.conflicts > 0 { parts.append(value: "!${self.conflicts}"); }
+        if self.ahead > 0 { parts.append(value: "↑${self.ahead}"); }
+        if self.behind > 0 { parts.append(value: "↓${self.behind}"); }
+        return parts.join(separator: " ");
+    };
+};
+
+export fn projectKindLabel(kind: ProjectKind) -> string {
+        return match kind {
+            ProjectKind::Rust => "rs", ProjectKind::Python => "py",
+            ProjectKind::Node => "node", ProjectKind::Spar => "spar",
+            ProjectKind::Bun => "bun", ProjectKind::Deno => "deno",
+            ProjectKind::Dart => "dart", ProjectKind::Flutter => "flutter",
+            ProjectKind::Go => "go", ProjectKind::Cpp => "c++",
+            ProjectKind::Java => "java", ProjectKind::Kotlin => "kotlin",
+            ProjectKind::Zig => "zig", ProjectKind::Swift => "swift",
+            ProjectKind::Ruby => "ruby", ProjectKind::Php => "php",
+            ProjectKind::DotNet => ".net", _ => ""
+        };
+};
+export fn projectKindIcon(kind: ProjectKind) -> string {
+        return match kind {
+            ProjectKind::Rust => "", ProjectKind::Python => "",
+            ProjectKind::Node => "", ProjectKind::Spar => "󰫩",
+            ProjectKind::Bun => "󰅰", ProjectKind::Deno => "",
+            ProjectKind::Dart => "", ProjectKind::Flutter => "",
+            ProjectKind::Go => "", ProjectKind::Cpp => "",
+            ProjectKind::Java => "", ProjectKind::Kotlin => "",
+            ProjectKind::Zig => "", ProjectKind::Swift => "",
+            ProjectKind::Ruby => "", ProjectKind::Php => "",
+            ProjectKind::DotNet => "", _ => ""
+        };
+};
+
+export struct ProjectInfo {
+    availability: DetectorAvailability = DetectorAvailability::NotApplicable;
+    context: DetectorContext = DetectorContext();
+    error: Option<DetectorError> = none<DetectorError>();
+    name: string = "";
+    kind: ProjectKind = ProjectKind::Unknown;
+    runtimeVersion: string = "";
+    packageVersion: string = "";
+};
+
+export trait DetectorSnapshot {
+    fn directory(self) -> string;
+    fn epoch(self) -> int;
+};
+
+impl DetectorSnapshot for GitState {
+    fn directory(self) -> string {
+        return self.context.workingDirectory;
+    };
+    fn epoch(self) -> int {
+        return self.context.generation;
+    };
+};
+
+impl DetectorSnapshot for ProjectInfo {
+    fn directory(self) -> string {
+        return self.context.workingDirectory;
+    };
+    fn epoch(self) -> int {
+        return self.context.generation;
+    };
+};
+
+// Reject data produced before a directory change or a newer refresh.
+export fn isFresh<T: DetectorSnapshot>(
+    snapshot: T,
+    workingDirectory: string,
+    generation: int,
+) -> bool {
+    return snapshot.directory() == workingDirectory
+        && snapshot.epoch() == generation;
+};
+
+export struct Alias {
+    name: string;
+    command: string;
+    args: List<string> = [];
+};
+
+export struct Abbreviation {
+    trigger: string;
+    expansion: string;
+    anywhere: bool = false;
+    command: Option<string> = none<string>();
+};
+
+export struct EnvironmentVariable {
+    name: string;
+    value: string;
+};
+
+export enum Key {
+    Character,
+    Enter,
+    Tab,
+    Backspace,
+    Escape,
+    Up,
+    Down,
+    Left,
+    Right
+};
+
+export struct KeyChord {
+    key: Key;
+    character: string = "";
+    ctrl: bool = false;
+    alt: bool = false;
+    shift: bool = false;
+};
+
+export enum EditorAction {
+    AcceptLine,
+    Complete,
+    DeleteBackward,
+    HistoryPrevious,
+    HistoryNext,
+    MoveLeft,
+    MoveRight
+};
+
+export struct KeyBinding {
+    chord: KeyChord;
+    action: EditorAction;
+};
+
+export enum PastePolicy {
+    ConfirmMultiline,
+    AlwaysConfirm,
+    NeverConfirm
+};
+
+export struct EditorSettings {
+    syntaxHighlighting: bool = true;
+};
+
+export struct HistorySettings {
+    enabled: bool = true;
+    maxEntries: int = 10000;
+};
+
+export struct CompletionSettings {
+    enabled: bool = true;
+    maxItems: int = 100;
+};
+
+export struct NavigationSettings {
+    bookmarkCompletion: bool = true;
+};
+
+export struct ShellSettings {
+    aliases: List<Alias> = [];
+    abbreviations: List<Abbreviation> = [];
+    environment: List<EnvironmentVariable> = [];
+    keybindings: List<KeyBinding> = [];
+    editor: EditorSettings = EditorSettings();
+    history: HistorySettings = HistorySettings();
+    completion: CompletionSettings = CompletionSettings();
+    navigation: NavigationSettings = NavigationSettings();
+    pastePolicy: PastePolicy = PastePolicy::ConfirmMultiline;
+};
+
+export enum ColorDepth {
+    NoColor,
+    Ansi16,
+    Ansi256,
+    TrueColor
+};
+
+// A typed rendering instruction; the native terminal layer owns escape sequences.
+export struct TerminalColor {
+    depth: ColorDepth = ColorDepth::NoColor;
+    index: int = -1;
+    red: int = 0;
+    green: int = 0;
+    blue: int = 0;
+};
+
+impl Color {
+    export fn forDepth(self, depth: ColorDepth) -> TerminalColor {
+        if depth == ColorDepth::NoColor {
+            return TerminalColor();
+        }
+        if depth == ColorDepth::TrueColor {
+            return TerminalColor(
+                depth: depth,
+                red: self.red,
+                green: self.green,
+                blue: self.blue,
+            );
+        }
+        if depth == ColorDepth::Ansi256 {
+            var red: int = (self.red * 5 + 127) / 255;
+            var green: int = (self.green * 5 + 127) / 255;
+            var blue: int = (self.blue * 5 + 127) / 255;
+            return TerminalColor(
+                depth: depth,
+                index: 16 + 36 * red + 6 * green + blue,
+            );
+        }
+        var mut index: int = 0;
+        if self.red >= 128 {
+            index = index + 1;
+        }
+        if self.green >= 128 {
+            index = index + 2;
+        }
+        if self.blue >= 128 {
+            index = index + 4;
+        }
+        if self.red >= 192 || self.green >= 192 || self.blue >= 192 {
+            index = index + 8;
+        }
+        return TerminalColor(depth: depth, index: index);
+    };
+};
+
+export struct TerminalSize {
+    columns: int = 80;
+    rows: int = 24;
+};
+
+export struct TerminalCapabilities {
+    colorDepth: ColorDepth = ColorDepth::NoColor;
+    unicode: bool = true;
+    size: TerminalSize = TerminalSize();
+    noColor: bool = false;
+};
+
+impl TerminalCapabilities {
+    // Reports this process's stdout terminal. Config workers may have redirected stdout.
+    export fn current() -> Self {
+        var mut depth: ColorDepth = ColorDepth::NoColor;
+        if supportsColor() {
+            depth = ColorDepth::Ansi16;
+            var term: string = getOr(name: "TERM", fallback: "");
+            var colorTerm: string = getOr(name: "COLORTERM", fallback: "");
+            if term.contains(needle: "256color") {
+                depth = ColorDepth::Ansi256;
+            }
+            if colorTerm == "truecolor" || colorTerm == "24bit" {
+                depth = ColorDepth::TrueColor;
+            }
+        }
+        var mut columns: int = width();
+        var mut rows: int = height();
+        if columns <= 0 {
+            columns = 80;
+        }
+        if rows <= 0 {
+            rows = 24;
+        }
+        return Self(
+            colorDepth: depth,
+            size: TerminalSize(columns: columns, rows: rows),
+            noColor: depth == ColorDepth::NoColor,
+        );
+    };
+};
+
+export struct StyledText {
+    text: string = "";
+    role: ColorRole = ColorRole::Foreground;
+};
+
+export struct TerminalSpan {
+    text: string = "";
+    color: TerminalColor = TerminalColor();
+};
+
+impl Theme {
+    export fn colorFor(self, role: ColorRole) -> Color {
+        if role == ColorRole::Muted {
+            return self.prompt.muted;
+        }
+        if role == ColorRole::Accent {
+            return self.prompt.accent;
+        }
+        if role == ColorRole::Success {
+            return self.prompt.success;
+        }
+        if role == ColorRole::Warning {
+            return self.prompt.warning;
+        }
+        if role == ColorRole::Error {
+            return self.prompt.error;
+        }
+        return self.prompt.foreground;
+    };
+};
+
+impl StyledText {
+    export fn resolve(
+        self,
+        theme: Theme,
+        capabilities: TerminalCapabilities,
+    ) -> TerminalSpan {
+        if capabilities.noColor {
+            return TerminalSpan(text: self.text);
+        }
+        return TerminalSpan(
+            text: self.text,
+            color: theme
+                .colorFor(role: self.role)
+                .forDepth(depth: capabilities.colorDepth),
+        );
+    };
+};
+
+export struct PromptContext {
+    workingDirectory: string = "";
+    homeDirectory: string = "";
+    generation: int = 0;
+    git: GitState = GitState();
+    project: ProjectInfo = ProjectInfo();
+    lastStatus: int = 0;
+    elapsedMs: int = 0;
+    localTime: string = "";
+    outcome: Option<CommandOutcome> = none<CommandOutcome>();
+};
+
+export enum CommandOutcomeKind {
+    Success,
+    Failure,
+    Interrupted,
+    Signaled,
+    ShellError
+};
+
+export struct CommandOutcome {
+    kind: CommandOutcomeKind;
+    code: Option<int> = none<int>();
+    signal: Option<int> = none<int>();
+    elapsedMicros: int = 0;
+    command: string = "";
+};
+
+impl CommandOutcome {
+    export fn isSuccess(self) -> bool { return self.kind == CommandOutcomeKind::Success; };
+    export fn isFailure(self) -> bool { return self.kind != CommandOutcomeKind::Success; };
+    export fn exitCode(self) -> Option<int> { return self.code; };
+    export fn duration(self) -> int { return self.elapsedMicros; };
+    export fn durationText(self) -> string {
+        return durationMicros(elapsedMicros: self.elapsedMicros);
+    };
+    export fn statusText(self) -> string {
+        if self.kind == CommandOutcomeKind::Success { return ""; }
+        if self.kind == CommandOutcomeKind::Interrupted { return "interrupted"; }
+        if self.kind == CommandOutcomeKind::Signaled {
+            if self.signal.isSome() { return "signal ${self.signal.unwrap()}"; }
+            return "signaled";
+        }
+        if self.code.isSome() { return formatExitStatus(exitCode: self.code.unwrap()); }
+        return "error";
+    };
+};
+
+export struct PromptRenderedRow {
+    spans: List<StyledText> = [];
+    rightSpans: List<StyledText> = [];
+    alignment: PromptAlignment = PromptAlignment::Left;
+    columns: int = 0;
+    padding: int = 0;
+};
+
+export struct PromptFrame {
+    rows: List<PromptRenderedRow> = [];
+};
+
+impl PromptFrame {
+    export fn plainText(self) -> string {
+        var mut result: string = "";
+        var mut rowIndex: int = 0;
+        while rowIndex < self.rows.length() {
+            if rowIndex > 0 {
+                result = result + "\n";
+            }
+            var row: PromptRenderedRow = self.rows[rowIndex];
+            if row.rightSpans.isEmpty() {
+                result = result + spaces(count: row.padding);
+            }
+            for span in row.spans {
+                result = result + span.text;
+            }
+            if !row.rightSpans.isEmpty() {
+                result = result + spaces(count: row.padding);
+                for span in row.rightSpans {
+                    result = result + span.text;
+                }
+            }
+            rowIndex = rowIndex + 1;
+        }
+        return result;
+    };
+};
+
+export fn formatDuration(elapsedMs: int) -> string {
+    return durationText(elapsedMs: elapsedMs);
+};
+
+export fn formatExitStatus(exitCode: int) -> string {
+    return statusText(exitCode: exitCode);
+};
+
+fn promptSegmentText(
+    segment: PromptSegment,
+    context: PromptContext,
+    layout: PromptLayout,
+    maxColumns: int,
+    measureColumns: fn(text: string) -> int,
+    showStatus: bool,
+    showDuration: bool,
+    durationThresholdMs: int,
+) -> string {
+    if segment.kind == PromptSegmentKind::Literal {
+        return segment.text;
+    }
+    if segment.kind == PromptSegmentKind::Path {
+        var mut icon: string = "";
+        if layout.icons {
+            if layout.nerdFont {
+                icon = "󰉋 ";
+            } else {
+                icon = "⌂ ";
+            }
+        }
+        var mut home: string = context.homeDirectory;
+        if layout.pathFolding == PathFolding::None {
+            home = "";
+        }
+        var mut budget: int = maxColumns - measureColumns(text: icon);
+        if layout.icons
+            && layout.pathFolding == PathFolding::Middle
+            && budget > 48 {
+            budget = 48;
+        }
+        var shown: string = shortenPath(
+            path: context.workingDirectory,
+            home: home,
+            middle: layout.pathFolding == PathFolding::Middle,
+            maxColumns: budget,
+            measureColumns: measureColumns,
+        );
+        return "${icon}${shown}";
+    }
+    if segment.kind == PromptSegmentKind::Git {
+        if context.git.availability == DetectorAvailability::Available
+            && isFresh(
+                snapshot: context.git,
+                workingDirectory: context.workingDirectory,
+                generation: context.generation,
+            ) {
+            if !layout.icons {
+                return context.git.branch;
+            }
+            var mut prefix: string = " ";
+            if !segment.text.isEmpty() {
+                prefix = segment.text;
+            }
+            var mut dirty: string = " ";
+            if !layout.nerdFont {
+                prefix = "git ";
+                dirty = " *";
+            }
+            if segment.text == "△ " {
+                var details: string = context.git.details();
+                if details.isEmpty() { return "${prefix}${context.git.branch}"; }
+                return "${prefix}${context.git.branch} ${details}";
+            }
+            if context.git.dirty {
+                return "${prefix}${context.git.branch}${dirty}";
+            }
+            return "${prefix}${context.git.branch}";
+        }
+        return "";
+    }
+    if segment.kind == PromptSegmentKind::Project {
+        if context.project.availability == DetectorAvailability::Available
+            && isFresh(
+                snapshot: context.project,
+                workingDirectory: context.workingDirectory,
+                generation: context.generation,
+            ) {
+            if !layout.icons {
+                return context.project.name;
+            }
+            var mut icon: string = "󰫩 ";
+            if !segment.text.isEmpty() {
+                icon = segment.text;
+            }
+            if segment.text.isEmpty() && context.project.kind == ProjectKind::Rust {
+                icon = " ";
+            }
+            if !layout.nerdFont {
+                icon = "project ";
+            }
+            return "${icon}${context.project.name}";
+        }
+        return "";
+    }
+    if segment.kind == PromptSegmentKind::Runtime {
+        if context.project.availability != DetectorAvailability::Available {
+            return "";
+        }
+        var name: string = projectKindLabel(kind: context.project.kind);
+        if name.isEmpty() { return ""; }
+        if context.project.runtimeVersion.isEmpty() { return name; }
+        if layout.icons && layout.nerdFont {
+            return "${name} ${projectKindIcon(kind: context.project.kind)} ${context.project.runtimeVersion}";
+        }
+        return "${name} ${context.project.runtimeVersion}";
+    }
+    if segment.kind == PromptSegmentKind::PackageVersion {
+        if context.project.availability == DetectorAvailability::Available
+            && !context.project.packageVersion.isEmpty() {
+            if layout.icons && layout.nerdFont {
+                return "pkg 󰏗 ${context.project.packageVersion}";
+            }
+            return "pkg ${context.project.packageVersion}";
+        }
+        return "";
+    }
+    if segment.kind == PromptSegmentKind::Clock {
+        if context.localTime.isEmpty() { return ""; }
+        return "◷ ${context.localTime}";
+    }
+    if segment.kind == PromptSegmentKind::Status {
+        if showStatus && context.outcome.isSome() {
+            return context.outcome.unwrap().statusText();
+        }
+        if showStatus && context.lastStatus != 0 {
+            if layout.icons {
+                return formatExitStatus(exitCode: context.lastStatus);
+            }
+            return context.lastStatus.toString();
+        }
+        return "";
+    }
+    if segment.kind == PromptSegmentKind::Duration
+        && showDuration
+        && (context.outcome.isSome() || context.elapsedMs > 0) {
+        var mut elapsed: string = "";
+        if context.outcome.isSome() {
+            var actual: CommandOutcome = context.outcome.unwrap();
+            if actual.elapsedMicros >= durationThresholdMs * 1000 {
+                elapsed = actual.durationText();
+            }
+        } else if context.elapsedMs >= durationThresholdMs {
+            elapsed = formatDuration(elapsedMs: context.elapsedMs);
+        }
+        if elapsed.isEmpty() { return ""; }
+        var mut icon: string = "";
+        if layout.icons {
+            if layout.nerdFont {
+                icon = "󰔚 ";
+            } else {
+                icon = "time ";
+            }
+        }
+        return "${icon}${elapsed}";
+    }
+    return "";
+};
+
+export struct PromptRenderer {
+};
+
+fn renderRegion(
+    segments: List<PromptSegment>,
+    separator: string,
+    context: PromptContext,
+    layout: PromptLayout,
+    budget: int,
+    measureColumns: fn(text: string) -> int,
+    showStatus: bool,
+    showDuration: bool,
+    durationThresholdMs: int,
+) -> PromptRenderedRow {
+    var mut spans: List<StyledText> = [];
+    var mut used: int = 0;
+    for segment in segments {
+        if !segment.visible {
+            continue;
+        }
+        var mut joiner: string = "";
+        if !spans.isEmpty() {
+            joiner = separator;
+        }
+        var available: int = budget - used - measureColumns(text: joiner);
+        if available <= 0 {
+            continue;
+        }
+        var value: string = promptSegmentText(
+            segment: segment,
+            context: context,
+            layout: layout,
+            maxColumns: available,
+            measureColumns: measureColumns,
+            showStatus: showStatus,
+            showDuration: showDuration,
+            durationThresholdMs: durationThresholdMs,
+        );
+        if value.isEmpty() || measureColumns(text: value) > available {
+            continue;
+        }
+        if !joiner.isEmpty() {
+            spans.append(value: StyledText(text: joiner));
+        }
+        spans.append(value: StyledText(text: value, role: segment.role));
+        used = used + measureColumns(text: joiner) + measureColumns(
+            text: value,
+        );
+    }
+    return PromptRenderedRow(spans: spans, columns: used);
+};
+
+impl PromptRenderer {
+    // `measureColumns` is supplied by the native renderer and must report Unicode display columns.
+    export fn render(
+        prompt: PromptConfig,
+        context: PromptContext,
+        maxColumns: int,
+        measureColumns: fn(text: string) -> int,
+    ) -> PromptFrame {
+        if maxColumns <= 0 {
+            return PromptFrame();
+        }
+        var mut rendered: List<PromptRenderedRow> = [];
+        var mut rowIndex: int = 0;
+        while rowIndex < prompt.layout.rows.length() {
+            var source: PromptRow = prompt.layout.rows[rowIndex];
+            var mut separator: string = source.separator;
+            if !prompt.layout.nerdFont && separator == "  " {
+                separator = " | ";
+            }
+            var last: bool = rowIndex == prompt.layout.rows.length() - 1;
+            var mut symbol: string = "";
+            if last {
+                symbol = prompt.layout.promptSymbol;
+            }
+            if last && measureColumns(text: symbol) > maxColumns {
+                symbol = ">";
+            }
+            var reserve: int = measureColumns(text: symbol);
+            var right: PromptRenderedRow = renderRegion(
+                segments: source.rightSegments,
+                separator: separator,
+                context: context,
+                layout: prompt.layout,
+                budget: maxColumns - reserve - 1,
+                measureColumns: measureColumns,
+                showStatus: prompt.showStatus,
+                showDuration: prompt.showDuration,
+                durationThresholdMs: prompt.durationThresholdMs,
+            );
+            var left: PromptRenderedRow = renderRegion(
+                segments: source.segments,
+                separator: separator,
+                context: context,
+                layout: prompt.layout,
+                budget: maxColumns - reserve - right.columns - 1,
+                measureColumns: measureColumns,
+                showStatus: prompt.showStatus,
+                showDuration: prompt.showDuration,
+                durationThresholdMs: prompt.durationThresholdMs,
+            );
+            var mut spans: List<StyledText> = left.spans;
+            var mut used: int = left.columns;
+            if last {
+                var mut spacing: string = "";
+                if !spans.isEmpty() {
+                    spacing = spaces(count: prompt.layout.spacing);
+                }
+                if used + measureColumns(text: spacing) + reserve > maxColumns {
+                    spacing = "";
+                }
+                if !spacing.isEmpty() {
+                    spans.append(value: StyledText(text: spacing));
+                    used = used + measureColumns(text: spacing);
+                }
+                var mut symbolRole: ColorRole = ColorRole::Accent;
+                if (context.outcome.isSome() && context.outcome.unwrap().isFailure())
+                    || (context.outcome.isNone() && context.lastStatus != 0) {
+                    symbolRole = ColorRole::Error;
+                }
+                spans.append(
+                    value: StyledText(text: symbol, role: symbolRole),
+                );
+                used = used + reserve;
+            }
+            var mut padding: int = 0;
+            if !right.spans.isEmpty() {
+                padding = maxColumns - used - right.columns;
+            } else if source.alignment == PromptAlignment::Right
+                && used < maxColumns {
+                padding = maxColumns - used;
+            }
+            rendered.append(value: PromptRenderedRow(
+                spans: spans,
+                rightSpans: right.spans,
+                alignment: source.alignment,
+                columns: used + right.columns,
+                padding: padding,
+            ));
+            rowIndex = rowIndex + 1;
+        }
+        return PromptFrame(rows: rendered);
+    };
+};
+
+export struct ShellConfig {
+    prompt: PromptConfig = PromptConfig(layout: PromptLayout.splitBar());
+    theme: Theme = Theme.graphite();
+    detectors: DetectorConfig = DetectorConfig();
+    settings: ShellSettings = ShellSettings();
+};
+
+fn settingError(field: string, message: string) -> ConfigError {
+    return ConfigError(
+        kind: ConfigErrorKind::InvalidSetting,
+        field: field,
+        message: message,
+    );
+};
+
+fn sameChord(left: KeyChord, right: KeyChord) -> bool {
+    return left.key == right.key
+        && left.character == right.character
+        && left.ctrl == right.ctrl
+        && left.alt == right.alt
+        && left.shift == right.shift;
+};
+
+impl ShellConfig {
+    export fn default() -> Self {
+        return Self();
+    };
+    export fn validate(self) -> Result<Self, ConfigError> {
+        if self.prompt.durationThresholdMs < 0
+            || self.prompt.layout.glyphWidth < 1
+            || self.prompt.layout.glyphWidth > 2 {
+            return err<ShellConfig, ConfigError>(error: settingError(
+                field: "prompt",
+                message: "invalid duration threshold or glyph width",
+            ));
+        }
+        if self.prompt.layout.spacing < 0 {
+            return err<ShellConfig, ConfigError>(error: settingError(
+                field: "prompt.layout.spacing",
+                message: "spacing cannot be negative",
+            ));
+        }
+        if self.prompt.layout.rows.isEmpty() {
+            return err<ShellConfig, ConfigError>(error: settingError(
+                field: "prompt.layout.rows",
+                message: "prompt requires at least one row",
+            ));
+        }
+        if self.prompt.layout.promptSymbol.isEmpty()
+            || self.prompt.layout.continuationSymbol.isEmpty() {
+            return err<ShellConfig, ConfigError>(error: settingError(
+                field: "prompt.layout",
+                message: "prompt symbols cannot be empty",
+            ));
+        }
+        for row in self.prompt.layout.rows {
+            if row.segments.isEmpty() {
+                return err<ShellConfig, ConfigError>(error: settingError(
+                    field: "prompt.layout.rows",
+                    message: "prompt rows require at least one segment",
+                ));
+            }
+        }
+        if self.detectors.git.timeoutMs <= 0
+            || self.detectors.git.cacheTtlMs < 0 {
+            return err<ShellConfig, ConfigError>(error: settingError(
+                field: "detectors.git",
+                message: "timeout must be positive and cache lifetime nonnegative",
+            ));
+        }
+        if self.detectors.project.timeoutMs <= 0
+            || self.detectors.project.cacheTtlMs < 0 {
+            return err<ShellConfig, ConfigError>(error: settingError(
+                field: "detectors.project",
+                message: "timeout must be positive and cache lifetime nonnegative",
+            ));
+        }
+        if self.settings.history.maxEntries <= 0
+            || self.settings.completion.maxItems <= 0 {
+            return err<ShellConfig, ConfigError>(error: settingError(
+                field: "settings",
+                message: "numeric setting is outside its valid range",
+            ));
+        }
+        var mut i: int = 0;
+        while i < self.settings.aliases.length() {
+            var alias: Alias = self.settings.aliases[i];
+            if !isCommandName(value: alias.name) || alias.command.isEmpty() {
+                return err<ShellConfig, ConfigError>(error: settingError(
+                    field: "settings.aliases",
+                    message: "alias name must be one word and command is required",
+                ));
+            }
+            var mut j: int = i + 1;
+            while j < self.settings.aliases.length() {
+                if alias.name == self.settings.aliases[j].name {
+                    return err<ShellConfig, ConfigError>(error: settingError(
+                        field: "settings.aliases",
+                        message: "duplicate alias name",
+                    ));
+                }
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        i = 0;
+        while i < self.settings.abbreviations.length() {
+            var abbreviation: Abbreviation = self.settings.abbreviations[i];
+            if !isCommandName(value: abbreviation.trigger)
+                || abbreviation.expansion.isEmpty() {
+                return err<ShellConfig, ConfigError>(error: settingError(
+                    field: "settings.abbreviations",
+                    message: "abbreviation trigger must be one word and expansion is required",
+                ));
+            }
+            var mut j: int = i + 1;
+            while j < self.settings.abbreviations.length() {
+                if abbreviation.trigger == self.settings.abbreviations[j].trigger {
+                    return err<ShellConfig, ConfigError>(error: settingError(
+                        field: "settings.abbreviations",
+                        message: "duplicate abbreviation trigger",
+                    ));
+                }
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        i = 0;
+        while i < self.settings.environment.length() {
+            var name: string = self.settings.environment[i].name;
+            if !isEnvironmentName(value: name) {
+                return err<ShellConfig, ConfigError>(error: settingError(
+                    field: "settings.environment",
+                    message: "invalid environment variable name",
+                ));
+            }
+            var mut j: int = i + 1;
+            while j < self.settings.environment.length() {
+                if name == self.settings.environment[j].name {
+                    return err<ShellConfig, ConfigError>(error: settingError(
+                        field: "settings.environment",
+                        message: "duplicate environment variable name",
+                    ));
+                }
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        i = 0;
+        while i < self.settings.keybindings.length() {
+            var chord: KeyChord = self.settings.keybindings[i].chord;
+            if (chord.key == Key::Character && chord.character.length() != 1)
+                || (chord.key != Key::Character && !chord.character.isEmpty()) {
+                return err<ShellConfig, ConfigError>(error: settingError(
+                    field: "settings.keybindings",
+                    message: "character key requires exactly one character",
+                ));
+            }
+            var mut j: int = i + 1;
+            while j < self.settings.keybindings.length() {
+                if sameChord(
+                    left: chord,
+                    right: self.settings.keybindings[j].chord,
+                ) {
+                    return err<ShellConfig, ConfigError>(error: settingError(
+                        field: "settings.keybindings",
+                        message: "duplicate key chord",
+                    ));
+                }
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        return ok<ShellConfig, ConfigError>(value: self);
+    };
+    export fn withTheme(self, theme: Theme) -> Self {
+        return Self(
+            prompt: self.prompt,
+            theme: theme,
+            detectors: self.detectors,
+            settings: self.settings,
+        );
+    };
+    export fn withPrompt(self, prompt: PromptConfig) -> Self {
+        return Self(
+            prompt: prompt,
+            theme: self.theme,
+            detectors: self.detectors,
+            settings: self.settings,
+        );
+    };
+    export fn withDetectors(self, detectors: DetectorConfig) -> Self {
+        return Self(
+            prompt: self.prompt,
+            theme: self.theme,
+            detectors: detectors,
+            settings: self.settings,
+        );
+    };
+    export fn withSettings(self, settings: ShellSettings) -> Self {
+        return Self(
+            prompt: self.prompt,
+            theme: self.theme,
+            detectors: self.detectors,
+            settings: settings,
+        );
+    };
+};

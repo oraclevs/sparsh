@@ -1,0 +1,161 @@
+use pkg sparsh::{
+    ShellConfig,
+    PromptConfig,
+    PromptLayout,
+    PromptRenderer,
+    PromptContext,
+    Theme,
+    GitState,
+    ProjectInfo,
+    ProjectKind,
+    DetectorContext,
+    DetectorAvailability,
+    formatDuration,
+    formatExitStatus,
+    CommandOutcome,
+    CommandOutcomeKind
+};
+
+fn columns(text: string) -> int {
+    return text.replace(from: "界", to: "界界").length();
+};
+
+fn main() -> int {
+    var layouts: List<PromptLayout> = [
+        PromptLayout.powerline(),
+        PromptLayout.pure(),
+        PromptLayout.jetpack(),
+        PromptLayout.splitBar()
+    ];
+    var themes: List<Theme> = [
+        Theme.graphite(),
+        Theme.ocean(),
+        Theme.ember(),
+        Theme.daylight()
+    ];
+    var path: string = "/home/me/.local/share/sparsh/releases/20261202194536/packages/sparsh";
+    var detector: DetectorContext = DetectorContext(workingDirectory: path);
+    var context: PromptContext = PromptContext(
+        workingDirectory: path,
+        homeDirectory: "/home/me",
+        git: GitState(
+            availability: DetectorAvailability::Available,
+            context: detector,
+            branch: "main",
+            dirty: true,
+            untracked: 1,
+        ),
+        project: ProjectInfo(
+            availability: DetectorAvailability::Available,
+            context: detector,
+            name: "sparsh",
+            kind: ProjectKind::Rust,
+            runtimeVersion: "1.74.1",
+            packageVersion: "0.1.0",
+        ),
+        lastStatus: 7,
+        elapsedMs: 4250,
+        localTime: "12:00",
+        outcome: some<CommandOutcome>(value: CommandOutcome(
+            kind: CommandOutcomeKind::Failure,
+            code: some<int>(value: 7),
+            elapsedMicros: 4250000,
+            command: "false",
+        )),
+    );
+    if formatDuration(elapsedMs: 42) != "42ms"
+        || formatDuration(elapsedMs: 4250) != "4.25s"
+        || formatDuration(elapsedMs: 75000) != "1m 15s"
+        || formatDuration(elapsedMs: 3728000) != "1h 2m 8s"
+        || formatExitStatus(exitCode: 7) != "✕ 7" {
+        return 1;
+    }
+    var actual: CommandOutcome = context.outcome.unwrap();
+    if !actual.isFailure() || actual.isSuccess() || actual.exitCode().unwrap() != 7
+        || actual.durationText() != "4.25s" || actual.statusText() != "✕ 7" {
+        return 18;
+    }
+    if ShellConfig.default().prompt.layout.rows.length() != 2 {
+        return 2;
+    }
+    var mut rendered: int = 0;
+    for layout in layouts {
+        var mut baseline: string = "";
+        for theme in themes {
+            var config: ShellConfig = ShellConfig
+                .default()
+                .withPrompt(prompt: PromptConfig(layout: layout))
+                .withTheme(theme: theme);
+            if !config.validate().isOk() {
+                return 3;
+            }
+            if config.withTheme(theme: Theme.ember()).prompt.layout.rows.length() != layout.rows.length() {
+                return 4;
+            }
+            if config.withPrompt(prompt: PromptConfig(
+                layout: PromptLayout.pure(),
+            )).theme.prompt.accent.red() != theme.prompt.accent.red() {
+                return 5;
+            }
+            for width in [40, 80, 120] {
+                var frame = PromptRenderer.render(
+                    prompt: config.prompt,
+                    context: context,
+                    maxColumns: width,
+                    measureColumns: columns,
+                );
+                for row in frame.rows {
+                    if row.columns + row.padding > width {
+                        return 6;
+                    }
+                }
+                if width == 80 {
+                    if baseline.isEmpty() {
+                        baseline = frame.plainText();
+                    }
+                    if frame.plainText() != baseline {
+                        return 7;
+                    }
+                    if layout.name != "jetpack"
+                        && !frame.plainText().contains(needle: "~/…/packages/sparsh") {
+                        return 8;
+                    }
+                    if layout.name == "jetpack"
+                        && !frame.plainText().contains(needle: "1.74.1") {
+                        return 19;
+                    }
+                }
+                if layout.name == "jetpack" && width == 120
+                    && !frame.plainText().contains(needle: "?1") {
+                    return 20;
+                }
+                rendered = rendered + 1;
+            }
+        }
+    }
+    if rendered != 48 {
+        return 9;
+    }
+    for layout in [PromptLayout.jetpack(), PromptLayout.splitBar()] {
+        var frame = PromptRenderer.render(
+            prompt: PromptConfig(layout: layout),
+            context: context,
+            maxColumns: 80,
+            measureColumns: columns,
+        );
+        if frame.rows[0].rightSpans.isEmpty() || frame.rows[0].padding <= 0 {
+            return 10;
+        }
+        var fallback = PromptRenderer.render(
+            prompt: PromptConfig(layout: layout.withNerdFont(enabled: false)),
+            context: context,
+            maxColumns: 80,
+            measureColumns: columns,
+        );
+        if fallback.plainText().contains(needle: "")
+            || fallback.plainText().contains(needle: "") {
+            return 11;
+        }
+    }
+    return 0;
+};

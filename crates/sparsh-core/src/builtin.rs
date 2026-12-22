@@ -49,6 +49,7 @@ pub(crate) struct BuiltinContext<'a> {
     pub requested_reload_config: bool,
     pub requested_exec: Option<Vec<String>>,
     pub requested_source: Option<SourceRequest>,
+    pub requested_theme: Option<Vec<String>>,
     pub stdin: Vec<u8>,
     pub stdin_available: bool,
     pub login_shell: bool,
@@ -93,12 +94,21 @@ impl BuiltinRegistry {
             entries: vec![
                 builtin!(
                     "cd",
-                    "Change directory",
-                    "cd [directory]",
+                    "Change directory or manage saved bookmarks",
+                    "cd [directory|-|NAME] | cd -s [NAME] | cd --saved NAME | cd --list | cd --forget NAME | cd --migrate-z",
                     "directory",
                     true,
-                    false,
+                    true,
                     cd
+                ),
+                builtin!(
+                    "repl",
+                    "Edit this session's imports, variables and functions as a file",
+                    "repl [--editor]",
+                    "session",
+                    false,
+                    false,
+                    repl
                 ),
                 builtin!(
                     "pwd",
@@ -282,12 +292,21 @@ impl BuiltinRegistry {
                 ),
                 builtin!(
                     "history",
-                    "List or clear command history",
-                    "history [N|-c]",
+                    "List, search, or remove command history",
+                    "history [N|--search TEXT|--delete LINE|--delete-matching TEXT|--delete-exact COMMAND|--clear]",
                     "history",
                     true,
                     true,
                     history::history
+                ),
+                builtin!(
+                    "stealth",
+                    "Control private command-history mode",
+                    "stealth [on|off|status]",
+                    "history",
+                    true,
+                    true,
+                    history::stealth
                 ),
                 builtin!(
                     "echo",
@@ -297,6 +316,24 @@ impl BuiltinRegistry {
                     false,
                     true,
                     io::echo
+                ),
+                builtin!(
+                    "ls",
+                    "List directory contents (plain text in chains and pipes)",
+                    "ls [-a] [-l] [--sizes] [path ...]",
+                    "io",
+                    false,
+                    true,
+                    io::ls
+                ),
+                builtin!(
+                    "ll",
+                    "Long directory listing (plain text in chains and pipes)",
+                    "ll [-a] [--sizes] [path ...]",
+                    "io",
+                    false,
+                    true,
+                    io::ll
                 ),
                 builtin!(
                     "printf",
@@ -385,13 +422,13 @@ impl BuiltinRegistry {
                     deactivate
                 ),
                 builtin!(
-                    "repl",
-                    "Enter multiline Spar REPL mode",
-                    "repl",
+                    "srepl",
+                    "Private multiline Spar REPL: nothing is saved, everything is discarded on exit",
+                    "srepl",
                     "session",
-                    true,
                     false,
-                    repl
+                    false,
+                    srepl
                 ),
                 builtin!(
                     "pkg",
@@ -403,8 +440,53 @@ impl BuiltinRegistry {
                     pkg::pkg
                 ),
                 builtin!(
+                    "completions",
+                    "Manage command completion specifications",
+                    "completions update [COMMAND] | rebuild [COMMAND] | list | inspect COMMAND | clear-cache | doctor | debug INPUT [CURSOR]",
+                    "session",
+                    false,
+                    true,
+                    completions
+                ),
+                builtin!(
+                    "completion",
+                    "Same as completions: manage and explain command completion",
+                    "completions update [COMMAND] | rebuild [COMMAND] | list | inspect COMMAND | clear-cache | doctor | debug INPUT [CURSOR]",
+                    "session",
+                    false,
+                    true,
+                    completions
+                ),
+                builtin!(
+                    "abbr",
+                    "Manage editor abbreviations",
+                    "abbr [list | show NAME | add [--anywhere] NAME EXPANSION | set [--anywhere] NAME EXPANSION | remove NAME | rename OLD NEW]",
+                    "session",
+                    true,
+                    true,
+                    abbr
+                ),
+                builtin!(
+                    "theme",
+                    "Show and manage colors",
+                    "theme [list | set NAME | set default | set --accent #rrggbb | import pywal|FILE | export FILE]",
+                    "session",
+                    true,
+                    true,
+                    theme
+                ),
+                builtin!(
+                    "config",
+                    "Inspect, roll back, disable or diagnose the compiled shell configuration",
+                    "config [status | generations | rollback [ID] | disable | enable | doctor [--compile|--no-compile]]",
+                    "session",
+                    true,
+                    true,
+                    config
+                ),
+                builtin!(
                     "reload",
-                    "Reload ~/.sparsh/src/config.spar transactionally",
+                    "Reload the XDG config.spar transactionally",
                     "reload",
                     "session",
                     true,
@@ -465,25 +547,182 @@ impl Default for BuiltinRegistry {
 }
 
 fn cd(args: &[String], context: &mut BuiltinContext<'_>, _: &BuiltinRegistry) -> BuiltinResult {
-    if args.len() > 1 {
-        return Err(usage_error("cd [directory]"));
-    }
-    let target = match args.first() {
-        Some(target) => target.clone(),
-        None => context
-            .services
-            .environment
-            .get("HOME")
-            .ok_or_else(|| error("cd: HOME is not set"))?
-            .to_string_lossy()
-            .into_owned(),
+    const USAGE: &str = "cd [directory|-|NAME] | cd -s [NAME] | cd --saved NAME | cd --list | cd --forget NAME | cd --migrate-z";
+    let history = context.services.history.clone();
+    let bookmarks = || {
+        history
+            .clone()
+            .ok_or_else(|| error("cd: bookmark storage is unavailable"))
     };
-    context
+    match args {
+        [flag] if flag == "-s" => {
+            let name = context
+                .services
+                .directories
+                .current()
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| {
+                    error("cd: current directory has no usable basename; specify a bookmark name")
+                })?
+                .to_string();
+            save_cd_bookmark(&name, context)
+        }
+        [flag, name] if flag == "-s" => save_cd_bookmark(name, context),
+        [flag] if flag == "--list" => {
+            let mut text = String::new();
+            for (name, path) in bookmarks()?.bookmarks().map_err(error)? {
+                text.push_str(&format!("{name}\t{}\n", path.display()));
+            }
+            Ok(success(Some(text)))
+        }
+        [flag, name] if flag == "--forget" => {
+            if bookmarks()?.forget_bookmark(name).map_err(error)? {
+                Ok(success(None))
+            } else {
+                Err(error(format!("cd: no saved bookmark `{name}`")))
+            }
+        }
+        [flag] if flag == "--migrate-z" => {
+            let history = bookmarks()?;
+            let legacy = history.dir_aliases().map_err(error)?;
+            let visits = history.directories().map_err(error)?.len();
+            let existing = history.bookmarks().map_err(error)?;
+            for (name, path) in &legacy {
+                validate_bookmark_name(name)?;
+                if let Some((_, saved)) = existing.iter().find(|(saved_name, _)| saved_name == name)
+                {
+                    if saved != path {
+                        return Err(error(format!("cd: bookmark `{name}` already points elsewhere; resolve it before migrating")));
+                    }
+                }
+                if !path.is_dir() {
+                    return Err(error(format!(
+                        "cd: legacy bookmark `{name}` points to a missing directory: {}",
+                        path.display()
+                    )));
+                }
+            }
+            let mut imported = 0;
+            for (name, path) in &legacy {
+                if !existing.iter().any(|(saved_name, _)| saved_name == name) {
+                    history.save_bookmark(name, path).map_err(error)?;
+                    imported += 1;
+                }
+            }
+            Ok(success(Some(format!(
+                "Imported {imported} legacy z aliases. {visits} historical visits remain in history; old data was preserved.\n"
+            ))))
+        }
+        [flag, name] if flag == "--saved" => {
+            let path = bookmarks()?
+                .bookmarks()
+                .map_err(error)?
+                .into_iter()
+                .find(|(saved, _)| saved == name)
+                .map(|(_, path)| path)
+                .ok_or_else(|| error(format!("cd: no saved bookmark `{name}`")))?;
+            context
+                .services
+                .directories
+                .set_current_path(&path, &mut context.services.environment)
+                .map_err(error)?;
+            Ok(success(None))
+        }
+        [flag] if flag.starts_with('-') && flag != "-" => Err(usage_error(USAGE)),
+        [] | [_] => {
+            let target = match args.first() {
+                Some(target) => target.clone(),
+                None => context
+                    .services
+                    .environment
+                    .get("HOME")
+                    .ok_or_else(|| error("cd: HOME is not set"))?
+                    .to_string_lossy()
+                    .into_owned(),
+            };
+            if target != "-" && !target.starts_with('-') && !target.contains('/') {
+                let local = context.services.directories.current().join(&target);
+                let local_missing = match std::fs::symlink_metadata(&local) {
+                    Ok(_) => false,
+                    Err(io_error) if io_error.kind() == std::io::ErrorKind::NotFound => true,
+                    Err(io_error) => {
+                        return Err(error(format!("cd: {}: {io_error}", local.display())))
+                    }
+                };
+                if local_missing {
+                    if let Some(history) = &context.services.history {
+                        if let Some((_, path)) = history
+                            .bookmarks()
+                            .map_err(error)?
+                            .into_iter()
+                            .find(|(name, _)| name == &target)
+                        {
+                            context
+                                .services
+                                .directories
+                                .set_current_path(&path, &mut context.services.environment)
+                                .map_err(error)?;
+                            return Ok(success(None));
+                        }
+                    }
+                }
+            }
+            context
+                .services
+                .directories
+                .change(&target, &mut context.services.environment)
+                .map_err(error)?;
+            Ok(success(None))
+        }
+        _ => Err(usage_error(USAGE)),
+    }
+}
+
+fn validate_bookmark_name(name: &str) -> Result<(), BuiltinError> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.starts_with('-')
+        || name.contains(|ch: char| ch == '/' || ch == '\\' || ch.is_control())
+    {
+        Err(error(format!("cd: invalid bookmark name `{name}`")))
+    } else {
+        Ok(())
+    }
+}
+
+fn save_cd_bookmark(name: &str, context: &mut BuiltinContext<'_>) -> BuiltinResult {
+    validate_bookmark_name(name)?;
+    let history = context
         .services
-        .directories
-        .change(&target, &mut context.services.environment)
-        .map_err(error)?;
-    Ok(success(None))
+        .history
+        .clone()
+        .ok_or_else(|| error("cd: bookmark storage is unavailable"))?;
+    let path = context.services.directories.current();
+    if let Some((_, existing)) = history
+        .bookmarks()
+        .map_err(error)?
+        .into_iter()
+        .find(|(saved, _)| saved == name)
+    {
+        if existing == path {
+            return Ok(success(Some(format!(
+                "{name} -> {} (already saved)\n",
+                path.display()
+            ))));
+        }
+        return Err(error(format!("cd: bookmark `{name}` already points to {}; run `cd --forget {name}` before saving it again", existing.display())));
+    }
+    history.save_bookmark(name, path).map_err(error)?;
+    Ok(success(Some(format!("{name} -> {}\n", path.display()))))
+}
+
+fn repl(args: &[String], _: &mut BuiltinContext<'_>, _: &BuiltinRegistry) -> BuiltinResult {
+    if !(args.is_empty() || args == ["--editor"]) {
+        return Err(usage_error("repl [--editor]"));
+    }
+    Err(error("repl is available in interactive sessions"))
 }
 
 fn deactivate(
@@ -868,10 +1107,106 @@ fn wrapper(_: &[String], _: &mut BuiltinContext<'_>, _: &BuiltinRegistry) -> Bui
     Err(error("internal wrapper dispatch failure"))
 }
 
-fn repl(args: &[String], context: &mut BuiltinContext<'_>, _: &BuiltinRegistry) -> BuiltinResult {
-    require_empty(args, "repl")?;
+fn srepl(args: &[String], context: &mut BuiltinContext<'_>, _: &BuiltinRegistry) -> BuiltinResult {
+    require_empty(args, "srepl")?;
     context.requested_editor_mode = Some(crate::session::EditorMode::Repl);
     Ok(success(None))
+}
+
+fn completions(
+    args: &[String],
+    context: &mut BuiltinContext<'_>,
+    _: &BuiltinRegistry,
+) -> BuiltinResult {
+    const USAGE: &str = "completions update [COMMAND] | rebuild [COMMAND] | list | inspect COMMAND | clear-cache | doctor | debug INPUT [CURSOR]";
+    let text = match args {
+        [action] if action == "list" => {
+            crate::completion_cache_entries()
+                .map_err(io_error)?
+                .join("\n")
+                + "\n"
+        }
+        [action, command] if action == "inspect" => crate::inspect_completion_spec(command)
+            .ok_or_else(|| error(format!("no completion specification for `{command}`")))?,
+        [action] if action == "clear-cache" => format!(
+            "cleared {} specifications\n",
+            crate::clear_completion_cache().map_err(io_error)?
+        ),
+        [action] if action == "update" || action == "rebuild" => format!(
+            "updated {} specifications\n",
+            crate::update_man_completions(None).map_err(io_error)?
+        ),
+        [action, command] if action == "update" || action == "rebuild" => format!(
+            "updated {} specifications\n",
+            crate::update_man_completions(Some(command)).map_err(io_error)?
+        ),
+        [action] if action == "doctor" => {
+            let home = context
+                .services
+                .environment
+                .get("HOME")
+                .map(std::path::PathBuf::from);
+            crate::completion_doctor(home.as_deref(), context.services.environment.get("PATH"))
+                .to_text()
+        }
+        [action, input, rest @ ..] if action == "debug" && rest.len() <= 1 => {
+            let cursor = match rest.first() {
+                Some(value) => Some(value.parse::<usize>().map_err(|_| usage_error(USAGE))?),
+                None => None,
+            };
+            let snapshot = crate::CompletionSnapshot::for_session(
+                context.services.directories.current().to_path_buf(),
+                "",
+                &[],
+            );
+            let snapshot = crate::CompletionSnapshot {
+                home: context
+                    .services
+                    .environment
+                    .get("HOME")
+                    .map(std::path::PathBuf::from),
+                ..snapshot
+            };
+            crate::completion_debug(&snapshot, input, cursor).to_text()
+        }
+        _ => return Err(usage_error(USAGE)),
+    };
+    Ok(success(Some(text)))
+}
+
+fn abbr(args: &[String], context: &mut BuiltinContext<'_>, _: &BuiltinRegistry) -> BuiltinResult {
+    let root = crate::config_home::root_for(&context.services.environment)
+        .ok_or_else(|| error("XDG_CONFIG_HOME or HOME is required"))?;
+    let (text, changed) = crate::abbreviation::run(args, &root).map_err(error)?;
+    context.requested_reload_config = changed;
+    Ok(success(Some(text)))
+}
+
+fn theme(args: &[String], context: &mut BuiltinContext<'_>, _: &BuiltinRegistry) -> BuiltinResult {
+    context.requested_theme = Some(args.to_vec());
+    Ok(success(None))
+}
+
+/// Text fallback for `config` where the session cannot answer with a table
+/// (inside a command list or a function body). Direct invocations are handled
+/// by the session itself.
+fn config(args: &[String], context: &mut BuiltinContext<'_>, _: &BuiltinRegistry) -> BuiltinResult {
+    let environment = &context.services.environment;
+    let root = crate::config_home::root_for(environment);
+    let state = crate::config_home::state_root_for(environment);
+    let cache = crate::config_home::cache_root_for(environment);
+    let (stdout, stderr, status) = crate::recovery::run_text(
+        args,
+        root.as_deref(),
+        state.as_deref(),
+        cache.as_deref(),
+        context.services.path.directories(),
+    );
+    Ok(BuiltinOutput {
+        stdout: stdout.into_bytes(),
+        stderr: stderr.into_bytes(),
+        status,
+    })
 }
 
 fn reload(args: &[String], context: &mut BuiltinContext<'_>, _: &BuiltinRegistry) -> BuiltinResult {
@@ -955,6 +1290,7 @@ mod tests {
         let registry = BuiltinRegistry::new();
         let expected = [
             "cd",
+            "repl",
             "pwd",
             "pushd",
             "popd",
@@ -976,7 +1312,10 @@ mod tests {
             "disown",
             "kill",
             "history",
+            "stealth",
             "echo",
+            "ls",
+            "ll",
             "printf",
             "read",
             "umask",
@@ -986,8 +1325,13 @@ mod tests {
             "logout",
             "source",
             "deactivate",
-            "repl",
             "reload",
+            "config",
+            "theme",
+            "abbr",
+            "completions",
+            "completion",
+            "srepl",
             "pkg",
             "exit",
         ];

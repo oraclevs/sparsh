@@ -1,0 +1,50 @@
+export fn durationText(elapsedMs: int) -> string {
+    if elapsedMs <= 0 {
+        return "";
+    }
+    if elapsedMs < 1000 {
+        return "${elapsedMs}ms";
+    }
+    if elapsedMs < 60000 {
+        var seconds: int = elapsedMs / 1000;
+        var hundredths: int = (elapsedMs % 1000) / 10;
+        if hundredths == 0 {
+            return "${seconds}s";
+        }
+        if hundredths % 10 == 0 {
+            var tenth: int = hundredths / 10;
+            return "${seconds}.${tenth}s";
+        }
+        if hundredths < 10 {
+            return "${seconds}.0${hundredths}s";
+        }
+        return "${seconds}.${hundredths}s";
+    }
+    var total: int = elapsedMs / 1000;
+    var days: int = total / 86400;
+    var hours: int = total / 3600;
+    if days > 0 {
+        var remainingHours: int = (total % 86400) / 3600;
+        if remainingHours > 0 { return "${days}d ${remainingHours}h"; }
+        return "${days}d";
+    }
+    var minutes: int = (total % 3600) / 60;
+    var seconds: int = total % 60;
+    if hours > 0 {
+        return "${hours}h ${minutes}m ${seconds}s";
+    }
+    return "${minutes}m ${seconds}s";
+};
+
+export fn durationMicros(elapsedMicros: int) -> string {
+    if elapsedMicros <= 0 { return ""; }
+    if elapsedMicros < 1000 { return "${elapsedMicros}µs"; }
+    return durationText(elapsedMs: elapsedMicros / 1000);
+};
+
+export fn statusText(exitCode: int) -> string {
+    if exitCode == 0 {
+        return "";
+    }
+    return "✕ ${exitCode}";
+};

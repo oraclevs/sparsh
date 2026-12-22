@@ -80,6 +80,8 @@ fn leaf(value: &Value) -> Option<Line> {
     Some(match value {
         Value::Void => Line::of(null, "null"),
         Value::Int(value) => Line::of(number, value.to_string()),
+        Value::UInt(value) => Line::of(number, value.to_string()),
+        Value::Fixed(value) => Line::of(number, value.display()),
         Value::Float(value) => Line::of(number, value.to_string()),
         Value::Bool(value) => Line::of(Some(SemanticRole::DataBool), value.to_string()),
         Value::String(value) if value.contains('\n') => return None,
@@ -92,14 +94,12 @@ fn leaf(value: &Value) -> Option<Line> {
             Some(SemanticRole::Error),
             format!("Err({})", crate::structured::plain_text(inner)),
         ),
-        Value::Error {
-            message,
-            kind,
-            code,
-            ..
-        } => Line::of(
+        Value::Error(error) => Line::of(
             Some(SemanticRole::Error),
-            sanitize(&format!("error[{kind}:{code}] {message}")),
+            sanitize(&format!(
+                "error[{}:{}] {}",
+                error.kind, error.code, error.message
+            )),
         ),
         Value::Object(_) | Value::List(_) | Value::Map(_) | Value::Table(_) => return None,
         other => Line::of(null, sanitize(&crate::structured::plain_text(other))),
@@ -172,7 +172,9 @@ fn value_lines(value: &Value, depth: usize) -> Vec<Line> {
             let mut entries = fields.iter().collect::<Vec<_>>();
             entries.sort_by_key(|(name, _)| *name);
             entries_lines(
-                entries.into_iter().map(|(key, value)| (key.clone(), value)),
+                entries
+                    .into_iter()
+                    .map(|(key, value)| (key.to_string(), value)),
                 depth,
             )
         }
@@ -186,7 +188,7 @@ fn value_lines(value: &Value, depth: usize) -> Vec<Line> {
             entries_lines(
                 entries
                     .iter()
-                    .map(|(key, value)| (crate::structured::plain_text(key), value)),
+                    .map(|(key, value)| (crate::structured::plain_text(&key), value)),
                 depth,
             )
         }
@@ -250,6 +252,15 @@ struct Cell {
 
 impl Cell {
     fn of(value: &Value) -> Self {
+        // Stored timestamps are ISO 8601; people see `9 October 2026, 10:54 AM`.
+        if let Value::String(stamp) = value {
+            if let Some(then) = sparsh_core::listing::parse_iso8601(stamp) {
+                return Self::text(
+                    Some(SemanticRole::DataString),
+                    sparsh_core::listing::human_datetime(then),
+                );
+            }
+        }
         Self::from_lines(value_lines(value, 0))
     }
 
@@ -472,7 +483,12 @@ fn index_column(rows: usize, offset: usize) -> Column {
     Column {
         header: Some(Line::of(Some(SemanticRole::TableHeader), "#")),
         cells: (0..rows)
-            .map(|row| Cell::text(Some(SemanticRole::TableIndex), (offset + row).to_string()))
+            .map(|row| {
+                Cell::text(
+                    Some(SemanticRole::TableIndex),
+                    (offset + row + 1).to_string(),
+                )
+            })
             .collect(),
         index: true,
     }
@@ -588,10 +604,10 @@ const LISTING_KINDS: [&str; 8] = [
     "dir", "file", "exe", "symlink", "fifo", "socket", "block", "char",
 ];
 
-/// A table shaped like the output of the native `ls`: `name`, `type` and
-/// `size` columns whose `type` values are file kinds.
+/// A table shaped like the output of the native `ls`: `name` and `type`
+/// columns whose `type` values are file kinds.
 fn is_listing(names: &[String], rows: &[Value]) -> bool {
-    ["name", "type", "size"]
+    ["name", "type"]
         .iter()
         .all(|required| names.iter().any(|name| name == required))
         && !rows.is_empty()
@@ -614,6 +630,50 @@ fn kind_role(kind: &str) -> Role {
     }
 }
 
+/// A Nerd Font glyph for a listing row, `eza --icons`-style: the file name
+/// (or, for a handful of exact dotfile/lockfile names, the whole name) wins
+/// over the entry kind, so an executable script still shows its language
+/// rather than a bare gear.
+fn file_icon(name: &str, kind: &str) -> char {
+    if let Some(icon) = name_icon(name) {
+        return icon;
+    }
+    match kind {
+        "dir" => '\u{f07b}',                                // nf-fa-folder
+        "symlink" => '\u{f0c1}',                            // nf-fa-link
+        "exe" => '\u{f013}',                                // nf-fa-cog
+        "fifo" | "socket" | "block" | "char" => '\u{f1e6}', // nf-fa-plug
+        _ => '\u{f016}',                                    // nf-fa-file-o
+    }
+}
+
+fn name_icon(name: &str) -> Option<char> {
+    let lower = name.to_ascii_lowercase();
+    match lower.as_str() {
+        ".gitignore" | ".gitattributes" | ".gitmodules" | ".git" => return Some('\u{f1d3}'), // nf-fa-git
+        "cargo.lock" | "package-lock.json" | "yarn.lock" | "pnpm-lock.yaml" => {
+            return Some('\u{f023}'); // nf-fa-lock
+        }
+        _ => {}
+    }
+    let extension = lower.rsplit_once('.').map(|(_, extension)| extension)?;
+    Some(match extension {
+        "rs" => '\u{e7a8}',                                                 // nf-dev-rust
+        "py" => '\u{e73c}',                                                 // nf-dev-python
+        "go" => '\u{e627}',                                                 // nf-dev-go
+        "dart" => '\u{e798}',                                               // nf-dev-dart
+        "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" | "json" => '\u{e718}', // nf-dev-nodejs
+        "spar" => '\u{f1c9}',                                               // nf-fa-file-code-o
+        "md" | "markdown" | "txt" => '\u{f0f6}',                            // nf-fa-file-text-o
+        "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "bmp" | "ico" => '\u{f1c5}', // nf-fa-file-image-o
+        "zip" | "tar" | "gz" | "xz" | "7z" | "bz2" | "rar" => '\u{f1c6}', // nf-fa-file-archive-o
+        "toml" | "yaml" | "yml" | "ini" | "env" | "cfg" | "conf" => '\u{f085}', // nf-fa-cogs
+        "lock" => '\u{f023}',                                             // nf-fa-lock
+        "sh" | "bash" | "zsh" | "fish" => '\u{f120}',                     // nf-fa-terminal
+        _ => return None,
+    })
+}
+
 /// Decimal units, like `ls -l --si`: 4096 bytes is "4.1 KB".
 fn human_size(bytes: i64) -> String {
     const UNITS: [&str; 5] = ["KB", "MB", "GB", "TB", "PB"];
@@ -634,13 +694,16 @@ fn human_size(bytes: i64) -> String {
 
 /// Type-aware cell for a directory-listing column, or `None` to render the
 /// stored value as-is.
-fn listing_cell(column: &str, fields: &indexmap::IndexMap<String, Value>) -> Option<Cell> {
+fn listing_cell(column: &str, fields: &spar::Record) -> Option<Cell> {
     let kind = match fields.get("type") {
         Some(Value::String(kind)) => kind.as_str(),
         _ => return None,
     };
     match (column, fields.get(column)?) {
-        ("name", Value::String(name)) => Some(Cell::text(kind_role(kind), name.clone())),
+        ("name", Value::String(name)) => Some(Cell::text(
+            kind_role(kind),
+            format!("{} {name}", file_icon(name, kind)),
+        )),
         ("type", Value::String(kind)) => Some(Cell::text(None, kind.clone())),
         ("size", Value::Int(bytes)) => Some(Cell::text(
             Some(SemanticRole::DataNumber),
@@ -650,7 +713,7 @@ fn listing_cell(column: &str, fields: &indexmap::IndexMap<String, Value>) -> Opt
             let then = sparsh_core::listing::parse_iso8601(stamp)?;
             Some(Cell::text(
                 Some(SemanticRole::DataString),
-                sparsh_core::listing::relative_age(then, sparsh_core::listing::now_seconds()),
+                sparsh_core::listing::human_datetime(then),
             ))
         }
         _ => None,
@@ -665,7 +728,7 @@ fn list_view(items: &[Value], theme: &Theme, options: &RenderOptions) -> String 
         let mut names = BTreeSet::new();
         for item in items {
             if let Value::Object(fields) = item {
-                names.extend(fields.keys().cloned());
+                names.extend(fields.keys().map(|key| key.to_string()));
             }
         }
         return records_view(
@@ -695,11 +758,7 @@ fn list_view(items: &[Value], theme: &Theme, options: &RenderOptions) -> String 
     )
 }
 
-fn record_view(
-    fields: &indexmap::IndexMap<String, Value>,
-    theme: &Theme,
-    options: &RenderOptions,
-) -> String {
+fn record_view(fields: &spar::Record, theme: &Theme, options: &RenderOptions) -> String {
     if fields.is_empty() {
         return theme.paint(SemanticRole::Secondary, "(empty record)");
     }
@@ -711,7 +770,7 @@ fn record_view(
             header: None,
             cells: entries[..shown]
                 .iter()
-                .map(|(name, _)| Cell::text(Some(SemanticRole::DataKey), name.as_str()))
+                .map(|(name, _)| Cell::text(Some(SemanticRole::DataKey), &***name))
                 .collect(),
             index: false,
         },
@@ -780,27 +839,33 @@ mod tests {
     use spar::{TableValue, Value};
     use unicode_width::UnicodeWidthStr;
 
-    use super::{render_table, render_value_view, RenderOptions};
+    use super::{file_icon, render_table, render_value_view, RenderOptions};
     use crate::{SemanticRole, Theme};
 
     fn sample_table() -> TableValue {
-        TableValue::from_records(vec![Value::Object(IndexMap::from([
-            ("name".into(), Value::String("Obi".into())),
-            ("age".into(), Value::Int(24)),
-            ("active".into(), Value::Bool(true)),
-            ("note".into(), Value::Option(None)),
-        ]))])
+        TableValue::from_records(vec![Value::Object(
+            IndexMap::from([
+                ("name".into(), Value::String("Obi".into())),
+                ("age".into(), Value::Int(24)),
+                ("active".into(), Value::Bool(true)),
+                ("note".into(), Value::Option(None)),
+            ])
+            .into(),
+        )])
         .unwrap()
     }
 
     fn listing_table() -> TableValue {
         let row = |name: &str, kind: &str, size: i64, modified: &str| {
-            Value::Object(IndexMap::from([
-                ("name".into(), Value::String(name.into())),
-                ("type".into(), Value::String(kind.into())),
-                ("size".into(), Value::Int(size)),
-                ("modified".into(), Value::String(modified.into())),
-            ]))
+            Value::Object(
+                IndexMap::from([
+                    ("name".into(), Value::String(name.into())),
+                    ("type".into(), Value::String(kind.into())),
+                    ("size".into(), Value::Int(size)),
+                    ("modified".into(), Value::String(modified.into())),
+                ])
+                .into(),
+            )
         };
         let mut table = TableValue::from_records(vec![
             row("assets", "dir", 4096, "2020-01-01T00:00:00Z"),
@@ -823,10 +888,13 @@ mod tests {
     fn unbounded_rendering_keeps_every_row_and_column_for_the_pager() {
         let rows = (0..300)
             .map(|n| {
-                Value::Object(IndexMap::from([
-                    ("id".into(), Value::Int(n)),
-                    ("wide".into(), Value::String("x".repeat(200))),
-                ]))
+                Value::Object(
+                    IndexMap::from([
+                        ("id".into(), Value::Int(n)),
+                        ("wide".into(), Value::String("x".repeat(200))),
+                    ])
+                    .into(),
+                )
             })
             .collect::<Vec<_>>();
         let table = TableValue::from_records(rows).unwrap();
@@ -841,7 +909,7 @@ mod tests {
     #[test]
     fn truncated_tables_point_at_the_pager_not_at_underscore() {
         let rows = (0..60)
-            .map(|n| Value::Object(IndexMap::from([("n".into(), Value::Int(n))])))
+            .map(|n| Value::Object(IndexMap::from([("n".into(), Value::Int(n))]).into()))
             .collect::<Vec<_>>();
         let table = TableValue::from_records(rows).unwrap();
         let output = render_table(&table, &Theme::plain(), &RenderOptions::new(80));
@@ -861,7 +929,7 @@ mod tests {
     }
 
     #[test]
-    fn listing_tables_show_human_sizes_and_relative_dates() {
+    fn listing_tables_show_human_sizes_and_readable_dates() {
         let output = render_table(&listing_table(), &Theme::plain(), &RenderOptions::new(100));
         let header = output.lines().nth(1).unwrap();
         let positions = ["name", "type", "size", "modified"].map(|name| header.find(name).unwrap());
@@ -871,7 +939,11 @@ mod tests {
         );
         assert!(output.contains("4.1 KB"), "{output}");
         assert!(output.contains("35.1 KB"), "{output}");
-        assert!(output.contains(" years ago"), "{output}");
+        assert!(output.contains("AM") || output.contains("PM"), "{output}");
+        assert!(
+            output.contains(" 2020, ") || output.contains(" 2019, "),
+            "{output}"
+        );
         assert!(!output.contains("2020-01-01"), "{output}");
     }
 
@@ -879,15 +951,39 @@ mod tests {
     fn listing_names_are_colored_by_kind() {
         let theme = Theme::colored();
         let output = render_table(&listing_table(), &theme, &RenderOptions::new(100));
-        for (name, role) in [
-            ("assets", Some(SemanticRole::FileDirectory)),
-            ("tauon.py", Some(SemanticRole::FileExecutable)),
-            ("link", Some(SemanticRole::FileSymlink)),
-            ("LICENSE", None),
+        for (name, kind, role) in [
+            ("assets", "dir", Some(SemanticRole::FileDirectory)),
+            ("tauon.py", "exe", Some(SemanticRole::FileExecutable)),
+            ("link", "symlink", Some(SemanticRole::FileSymlink)),
+            ("LICENSE", "file", None),
         ] {
-            let painted = role.map_or_else(|| name.to_string(), |role| theme.paint(role, name));
+            let text = format!("{} {name}", file_icon(name, kind));
+            let painted = role.map_or_else(|| text.clone(), |role| theme.paint(role, &text));
             assert!(output.contains(&painted), "{name}: {output:?}");
         }
+    }
+
+    #[test]
+    fn listing_names_get_a_nerd_font_icon() {
+        let output = render_table(&listing_table(), &Theme::plain(), &RenderOptions::new(100));
+        assert!(
+            output.contains(&format!("{} assets", file_icon("assets", "dir"))),
+            "{output}"
+        );
+        assert!(
+            output.contains(&format!("{} tauon.py", file_icon("tauon.py", "exe"))),
+            "{output}"
+        );
+        assert_eq!(
+            file_icon("tauon.py", "exe"),
+            '\u{e73c}',
+            "extension wins over exe kind"
+        );
+        assert_eq!(
+            file_icon("README", "file"),
+            '\u{f016}',
+            "no extension falls back to a generic file icon"
+        );
     }
 
     #[test]
@@ -909,16 +1005,15 @@ mod tests {
         let name = output.find("name").unwrap();
         let note = output.find("note").unwrap();
         assert!(active < age && age < name && name < note, "{output}");
-        assert!(output.contains("│ 0 "), "{output}");
+        assert!(output.contains("│ 1 "), "{output}");
         assert!(!output.contains("\x1b["));
     }
 
     #[test]
     fn void_values_in_a_record_show_as_null_not_blank() {
-        let record = Value::Object(IndexMap::from([
-            ("id".into(), Value::Int(5)),
-            ("meta".into(), Value::Void),
-        ]));
+        let record = Value::Object(
+            IndexMap::from([("id".into(), Value::Int(5)), ("meta".into(), Value::Void)]).into(),
+        );
         let output = render_value_view(&record, &Theme::plain(), &RenderOptions::new(60));
         assert!(output.contains("null"), "{output}");
     }
@@ -965,10 +1060,9 @@ mod tests {
 
     #[test]
     fn wide_unicode_cells_keep_valid_width_and_utf8() {
-        let table = TableValue::from_records(vec![Value::Object(IndexMap::from([(
-            "name".into(),
-            Value::String("猫🙂東京🙂猫".repeat(8)),
-        )]))])
+        let table = TableValue::from_records(vec![Value::Object(
+            IndexMap::from([("name".into(), Value::String("猫🙂東京🙂猫".repeat(8)))]).into(),
+        )])
         .unwrap();
         let output = render_table(
             &table,
@@ -987,19 +1081,28 @@ mod tests {
 
     #[test]
     fn nested_values_are_readable_instead_of_one_long_dump() {
-        let value = Value::Object(IndexMap::from([(
-            "user".into(),
-            Value::Object(IndexMap::from([
-                ("name".into(), Value::String("Obi".into())),
-                (
-                    "tags".into(),
-                    Value::List(vec![
-                        Value::String("rust".into()),
-                        Value::String("flutter".into()),
-                    ]),
+        let value = Value::Object(
+            IndexMap::from([(
+                "user".into(),
+                Value::Object(
+                    IndexMap::from([
+                        ("name".into(), Value::String("Obi".into())),
+                        (
+                            "tags".into(),
+                            Value::List(
+                                vec![
+                                    Value::String("rust".into()),
+                                    Value::String("flutter".into()),
+                                ]
+                                .into(),
+                            ),
+                        ),
+                    ])
+                    .into(),
                 ),
-            ])),
-        )]));
+            )])
+            .into(),
+        );
         let output = render_value_view(&value, &Theme::plain(), &RenderOptions::new(80));
         assert!(output.lines().count() > 3, "{output}");
         assert!(output.contains("user"));
@@ -1010,7 +1113,7 @@ mod tests {
     #[test]
     fn large_table_is_bounded_and_reports_remaining_rows() {
         let rows = (0..225)
-            .map(|n| Value::Object(IndexMap::from([("n".into(), Value::Int(n))])))
+            .map(|n| Value::Object(IndexMap::from([("n".into(), Value::Int(n))]).into()))
             .collect();
         let table = TableValue::from_records(rows).unwrap();
         let output = render_table(
@@ -1026,15 +1129,14 @@ mod tests {
             output.contains("… 175 more rows (225 total), type `view` to page through all of them"),
             "{output}"
         );
-        assert!(!output.contains("│ 50 "), "{output}");
+        assert!(!output.contains("│ 51 "), "{output}");
     }
 
     #[test]
     fn multiline_strings_keep_the_data_string_role() {
-        let table = TableValue::from_records(vec![Value::Object(IndexMap::from([(
-            "message".into(),
-            Value::String("hello\nworld".into()),
-        )]))])
+        let table = TableValue::from_records(vec![Value::Object(
+            IndexMap::from([("message".into(), Value::String("hello\nworld".into()))]).into(),
+        )])
         .unwrap();
         let theme = Theme::colored();
         let output = render_table(&table, &theme, &RenderOptions::new(80));

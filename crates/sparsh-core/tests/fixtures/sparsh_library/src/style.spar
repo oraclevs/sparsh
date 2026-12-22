@@ -1,0 +1,139 @@
+use mod self::color::{Color};
+
+/// How one piece of text is drawn. Unset fields inherit from the theme below.
+export struct TextStyle {
+    fg: Option<Color> = none();
+    bg: Option<Color> = none();
+    bold: Option<bool> = none();
+    dim: Option<bool> = none();
+    italic: Option<bool> = none();
+    underline: Option<bool> = none();
+    /// Replaces the icon the module gave its segment; an empty string removes it.
+    icon: Option<string> = none();
+};
+
+/// The classic (non-native) prompt.
+export struct ClassicPromptStyles {
+    cwd: Option<TextStyle> = none();
+    success: Option<TextStyle> = none();
+    time: Option<TextStyle> = none();
+    failure: Option<TextStyle> = none();
+    duration: Option<TextStyle> = none();
+    promptMarker: Option<TextStyle> = none();
+    secondary: Option<TextStyle> = none();
+    virtualEnvironment: Option<TextStyle> = none();
+    projectPython: Option<TextStyle> = none();
+    projectRust: Option<TextStyle> = none();
+    projectFlutter: Option<TextStyle> = none();
+    projectDart: Option<TextStyle> = none();
+    projectNode: Option<TextStyle> = none();
+    projectGo: Option<TextStyle> = none();
+};
+
+/// Command-line syntax highlighting.
+export struct SyntaxStyles {
+    warning: Option<TextStyle> = none();
+    error: Option<TextStyle> = none();
+    builtin: Option<TextStyle> = none();
+    alias: Option<TextStyle> = none();
+    externalCommand: Option<TextStyle> = none();
+    unknownCommand: Option<TextStyle> = none();
+    argument: Option<TextStyle> = none();
+    path: Option<TextStyle> = none();
+    functionName: Option<TextStyle> = none();
+    parameter: Option<TextStyle> = none();
+    option: Option<TextStyle> = none();
+    quotedString: Option<TextStyle> = none();
+    operator: Option<TextStyle> = none();
+    sparSyntax: Option<TextStyle> = none();
+    comment: Option<TextStyle> = none();
+    typeName: Option<TextStyle> = none();
+};
+
+/// Completion menu and hints.
+export struct CompletionStyles {
+    completionFunction: Option<TextStyle> = none();
+    completionVariable: Option<TextStyle> = none();
+    completionType: Option<TextStyle> = none();
+    completionKeyword: Option<TextStyle> = none();
+    completionPath: Option<TextStyle> = none();
+    completionDirectory: Option<TextStyle> = none();
+    completionCommand: Option<TextStyle> = none();
+    menuBorder: Option<TextStyle> = none();
+    menuText: Option<TextStyle> = none();
+    menuSelected: Option<TextStyle> = none();
+    menuDetail: Option<TextStyle> = none();
+    menuFooter: Option<TextStyle> = none();
+    menuCount: Option<TextStyle> = none();
+    menuMatch: Option<TextStyle> = none();
+    hintHistory: Option<TextStyle> = none();
+    hintSignature: Option<TextStyle> = none();
+    hintActive: Option<TextStyle> = none();
+};
+
+/// Structured data, tables and file listings.
+export struct DataStyles {
+    dataKey: Option<TextStyle> = none();
+    dataString: Option<TextStyle> = none();
+    dataNumber: Option<TextStyle> = none();
+    dataBool: Option<TextStyle> = none();
+    dataNull: Option<TextStyle> = none();
+    dataPunct: Option<TextStyle> = none();
+    tableHeader: Option<TextStyle> = none();
+    tableIndex: Option<TextStyle> = none();
+    tableBorder: Option<TextStyle> = none();
+    fileDirectory: Option<TextStyle> = none();
+    fileExecutable: Option<TextStyle> = none();
+    fileSymlink: Option<TextStyle> = none();
+    fileSpecial: Option<TextStyle> = none();
+};
+
+/// Git status colors.
+export struct GitStyles {
+    gitBranch: Option<TextStyle> = none();
+    gitDirty: Option<TextStyle> = none();
+    gitClean: Option<TextStyle> = none();
+    gitStaged: Option<TextStyle> = none();
+    gitModified: Option<TextStyle> = none();
+    gitUntracked: Option<TextStyle> = none();
+    gitConflict: Option<TextStyle> = none();
+    gitAhead: Option<TextStyle> = none();
+    gitBehind: Option<TextStyle> = none();
+};
+
+/// Help pages.
+export struct HelpStyles {
+    title: Option<TextStyle> = none();
+    heading: Option<TextStyle> = none();
+    body: Option<TextStyle> = none();
+    option: Option<TextStyle> = none();
+    example: Option<TextStyle> = none();
+    crossReference: Option<TextStyle> = none();
+};
+
+/// The line editor chrome.
+export struct EditorStyles {
+    header: Option<TextStyle> = none();
+    position: Option<TextStyle> = none();
+    status: Option<TextStyle> = none();
+    selection: Option<TextStyle> = none();
+};
+
+/// The pager.
+export struct PagerStyles {
+    status: Option<TextStyle> = none();
+    search: Option<TextStyle> = none();
+    selected: Option<TextStyle> = none();
+};
+
+/// Styles for the shell itself. Anything left unset is derived from the theme's color scheme.
+export struct ShellStyles {
+    classicPrompt: Option<ClassicPromptStyles> = none();
+    syntax: Option<SyntaxStyles> = none();
+    completion: Option<CompletionStyles> = none();
+    data: Option<DataStyles> = none();
+    git: Option<GitStyles> = none();
+    help: Option<HelpStyles> = none();
+    editor: Option<EditorStyles> = none();
+    pager: Option<PagerStyles> = none();
+};

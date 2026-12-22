@@ -173,8 +173,8 @@ mod tests {
     #[test]
     fn keeps_path_shape_while_shortening_parents() {
         let path = fold_path(
-            Path::new("/home/occ/Projects/Spar/phase0-showcase/src"),
-            Some(Path::new("/home/occ")),
+            Path::new("/home/tester/Projects/Spar/phase0-showcase/src"),
+            Some(Path::new("/home/tester")),
             30,
             2,
             24,
@@ -188,8 +188,8 @@ mod tests {
     #[test]
     fn keeps_full_path_when_it_fits_the_available_budget() {
         let path = fold_path(
-            Path::new("/home/occ/Projects/Spar/phase0-showcase/src"),
-            Some(Path::new("/home/occ")),
+            Path::new("/home/tester/Projects/Spar/phase0-showcase/src"),
+            Some(Path::new("/home/tester")),
             80,
             2,
             24,

@@ -7,10 +7,10 @@ fn plan3_acceptance_structured_preview_renders_and_becomes_underscore() {
     let result = session
         .submit_spar(
             r#"
-            import pkg { collectTable } from "std/data";
-            struct User { name: str = ""; age: int = 0; };
+            use pkg std::data::{ collectTable };
+            struct User { name: string = ""; age: int = 0; };
             [User(name: "Obi", age: 24), User(name: "Ada", age: 31)]
-                |> collectTable()
+                | collectTable()
             "#,
         )
         .expect("structured Plan 3 preview should succeed");
@@ -38,12 +38,9 @@ fn plan3_acceptance_structured_preview_renders_and_becomes_underscore() {
 
 #[test]
 fn plan3_acceptance_structured_pipeline_completeness_is_parser_driven() {
+    assert_eq!(input_completeness("users |"), InputCompleteness::Incomplete);
     assert_eq!(
-        input_completeness("users |>"),
-        InputCompleteness::Incomplete
-    );
-    assert_eq!(
-        input_completeness("users |> take(2)"),
+        input_completeness("users | take(2)"),
         InputCompleteness::Complete
     );
 }

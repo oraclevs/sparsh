@@ -1,8 +1,6 @@
 //! How the prompt shows an `HttpResponse` from `std/http`: a status line, then
 //! the body decoded as JSON (a table or tree) when it is JSON, otherwise as text.
 
-use indexmap::IndexMap;
-
 use spar::Value;
 
 use crate::data_view::{render_value_view, RenderOptions};
@@ -10,7 +8,7 @@ use crate::styled::sanitize;
 use crate::{SemanticRole, Theme};
 
 /// A record with exactly the fields of `std/http`'s `HttpResponse`.
-pub(crate) fn is_http_response(fields: &IndexMap<String, Value>) -> bool {
+pub(crate) fn is_http_response(fields: &spar::Record) -> bool {
     fields.len() == 3
         && matches!(fields.get("status"), Some(Value::Int(_)))
         && matches!(fields.get("body"), Some(Value::String(_)))
@@ -67,7 +65,7 @@ fn decode_json(body: &str, content_type: &str) -> Option<Value> {
 }
 
 pub(crate) fn render_http_response(
-    fields: &IndexMap<String, Value>,
+    fields: &spar::Record,
     theme: &Theme,
     options: &RenderOptions,
 ) -> String {
@@ -131,19 +129,17 @@ pub(crate) fn render_http_response(
 
 #[cfg(test)]
 mod tests {
-    use indexmap::IndexMap;
-
-    use spar::Value;
+    use spar::{Record, Value};
 
     use super::{is_http_response, render_http_response};
     use crate::data_view::RenderOptions;
     use crate::Theme;
 
-    fn response(status: i64, content_type: &str, body: &str) -> IndexMap<String, Value> {
-        IndexMap::from([
-            ("status".into(), Value::Int(status)),
-            ("contentType".into(), Value::String(content_type.into())),
-            ("body".into(), Value::String(body.into())),
+    fn response(status: i64, content_type: &str, body: &str) -> Record {
+        Record::from([
+            ("status", Value::Int(status)),
+            ("contentType", Value::String(content_type.into())),
+            ("body", Value::String(body.into())),
         ])
     }
 
@@ -151,10 +147,10 @@ mod tests {
     fn only_the_exact_http_response_shape_is_recognized() {
         assert!(is_http_response(&response(200, "", "")));
         let mut extra = response(200, "", "");
-        extra.insert("headers".into(), Value::Int(1));
+        extra.insert("headers", Value::Int(1));
         assert!(!is_http_response(&extra));
-        assert!(!is_http_response(&IndexMap::from([(
-            "status".into(),
+        assert!(!is_http_response(&Record::from([(
+            "status",
             Value::Int(1)
         )])));
     }

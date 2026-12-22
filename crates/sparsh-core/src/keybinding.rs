@@ -19,6 +19,7 @@ pub const KEYBINDING_ACTION_NAMES: &[&str] = &[
     "toStart",
     "toEnd",
     "pager",
+    "deleteBackward",
 ];
 
 pub const PAGER_ACTION_NAMES: &[&str] = &[
@@ -226,6 +227,7 @@ pub enum KeybindingAction {
     Right,
     ToStart,
     ToEnd,
+    DeleteBackward,
     /// Opens the pager over the last structured value (runs `view`).
     Pager,
 }
@@ -251,6 +253,7 @@ impl KeybindingAction {
             "toStart" => Ok(Self::ToStart),
             "toEnd" => Ok(Self::ToEnd),
             "pager" => Ok(Self::Pager),
+            "deleteBackward" => Ok(Self::DeleteBackward),
             _ => Err(format!(
                 "unknown keybinding action `{name}`; supported actions: {}",
                 KEYBINDING_ACTION_NAMES.join(", ")

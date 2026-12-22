@@ -97,6 +97,7 @@ impl ShellServices {
 
         let path = PathService::from_environment(environment.get("PATH"));
 
+        crate::set_match_mode(config.completion.match_mode);
         self.aliases = aliases;
         self.environment = environment;
         self.path = path;
@@ -247,16 +248,14 @@ fn expand_environment_references(
         }
 
         if bytes.get(index + 1) == Some(&b'(') {
-            return Err(format!(
-                "command substitution is not supported in environment config: `{input}`; use startup() for dynamic values"
-            ));
+            return Err("command substitution is not supported in environment config; use startup() for dynamic values".to_string());
         }
 
         let (name, consumed) = if bytes.get(index + 1) == Some(&b'{') {
             let remainder = &input[index + 2..];
             let end = remainder
                 .find('}')
-                .ok_or_else(|| format!("unterminated environment reference in `{input}`"))?;
+                .ok_or_else(|| "unterminated environment reference".to_string())?;
             (&remainder[..end], end + 3)
         } else {
             let mut end = index + 1;
@@ -316,6 +315,15 @@ fn restore_environment(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn environment_errors_do_not_echo_secret_values() {
+        let environment = EnvironmentService::from_pairs([("HOME", "/tmp")]);
+        for value in ["secret-token$(whoami)", "secret-token${UNFINISHED"] {
+            let error = expand_environment_references(value, &environment).unwrap_err();
+            assert!(!error.contains("secret-token"), "{error}");
+        }
+    }
 
     #[test]
     fn apply_config_replaces_only_previous_config_overlay() {
