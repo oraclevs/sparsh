@@ -48,8 +48,8 @@ jobs:
         working-directory: sparsh
       - run: bash build-toolchain.sh
         working-directory: sparsh
-      - run: sha256sum -c dist/*.sha256
-        working-directory: sparsh
+      - run: sha256sum -c *.sha256
+        working-directory: sparsh/dist
       - uses: actions/upload-artifact@v4
         with:
           name: spar-beta-toolchain-linux-x86_64
