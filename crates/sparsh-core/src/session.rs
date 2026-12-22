@@ -4564,8 +4564,9 @@ fn configure() -> SparshConfig {
 
     #[test]
     fn reload_without_home_uses_defaults_instead_of_current_directory_rc() {
+        let _lock = PROCESS_STATE.lock().unwrap();
         let mut session = ShellSession::new();
-        session.submit("unset HOME").unwrap();
+        session.submit("unset HOME XDG_CONFIG_HOME").unwrap();
 
         session.reload_config().unwrap();
 
