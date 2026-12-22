@@ -1,5 +1,7 @@
 //! The XDG Sparsh configuration package, with explicit migration from `~/.sparsh`.
 
+use std::fs::OpenOptions;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
 use spar::package::{
@@ -148,6 +150,23 @@ pub(crate) fn prepare_for(
 ) -> Result<Prepared, PrepareError> {
     let root =
         root_for(environment).ok_or_else(|| step_error("locate XDG config", "HOME is unset"))?;
+    // Keep manifest creation and lockfile installation atomic across shell starts.
+    let parent = root
+        .parent()
+        .ok_or_else(|| step_error("locate XDG config", "invalid root"))?;
+    std::fs::create_dir_all(parent).map_err(|error| step_error("create XDG config", error))?;
+    let _prepare_lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(parent.join(".sparsh-prepare.lock"))
+        .map_err(|error| step_error("lock XDG config", error))?;
+    if unsafe { libc::flock(_prepare_lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(step_error(
+            "lock XDG config",
+            std::io::Error::last_os_error(),
+        ));
+    }
     if root.join(PACKAGE_MANIFEST_FILE).is_file() {
         if !root.join("config.spar").is_file() {
             return Err(step_error(
